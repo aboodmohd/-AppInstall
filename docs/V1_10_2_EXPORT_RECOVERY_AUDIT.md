@@ -148,6 +148,57 @@ command and arguments. Recovery also uses icon-name matching, which does not
 by itself prove ownership. Manual OpenCode acceptance does not close these
 review findings.
 
+The follow-up independent static review found that Distrobox writes desktop
+files and icons directly into the host's shared directories, before
+AppInstall can check collisions. The installed exporter hard-codes the host
+home destination; changing `XDG_DATA_HOME` alone does not stage its output.
+A before/after scan cannot distinguish exporter output from a concurrent
+writer. The review also found an interruption window between writing the
+wrapped desktop entry and recording its digest in both registries. This was
+a read-only review, not a passing regression run.
+
+Read-only checks in the already-running `fedora-apps` container confirmed
+that RPM owns both `/usr/share/applications/ai.opencode.desktop.desktop` and
+`/opt/OpenCode/ai.opencode` under `opencode-2.4.3-1.x86_64`. The installed
+desktop entry specifies `Exec=/opt/OpenCode/ai.opencode %U`, has no desktop
+actions, and declares `Icon=ai.opencode`. This is source evidence for a
+disposable recovery test, not proof of who wrote any host file.
+
+## Transactional replacement (in verification)
+
+`container_backend.py` no longer invokes `distrobox-export`. It verifies the
+source desktop and each action executable against RPM or dpkg, generates
+standalone scripts and a desktop entry, and durably records the source,
+container ID, package version, previous desktop digest and intended output
+digests before publication. New files use atomic no-clobber publication.
+Replay revalidates the installed source and reconciles both registries; it
+does not claim arbitrary files found in the desktop or icon directory.
+`launch_monitor.py` and `diagnostics_core.py` keep transactional launchers
+out of the legacy rewrite and detach paths.
+
+Shared icons are never installed or removed by this exporter. A named theme
+icon is used only if the host already provides it; otherwise the desktop may
+show a generic icon. For a conflicting legacy or changed launcher, back up
+the path in the error, move it outside the applications directory, then retry
+export with the package still installed. No file is moved automatically.
+
+`tests/test_transactional_export.py` covers missing native ownership,
+modified and untracked launchers, action argument preservation in emitted
+desktop text, shared icons, dangling symlinks, the operation lock, malformed
+journals, a failed desktop publication, and process exit between registry
+writes with both registries subsequently missing. It uses disposable XDG
+profiles and mocked container responses. Separately, DNF installed the
+genuine OpenCode RPM in an ephemeral Fedora 44 Podman container and RPM
+confirmed ownership of the original desktop entry and executable. That
+probe did not launch OpenCode or exercise AppInstall's Distrobox lifecycle.
+
+The first independent review of the implementation flagged concurrent
+replacement, legacy maintenance and replay identity. The no-clobber path,
+transactional record routing and replay revalidation address those paths in
+the working tree; final independent verification is still required. GUI
+argument parity, the complete real lifecycle matrix, and a final ARM64 and
+artifact run are not established by the focused tests.
+
 ## Regression tests
 
 `tests/test_containers.py` now covers: broken symlink export, partial-export

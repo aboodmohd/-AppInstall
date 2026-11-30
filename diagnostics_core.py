@@ -62,6 +62,8 @@ def open_application(key,files=()):
 
 def repair_launcher(key):
     spec=monitor.registry()[key]
+    if spec.get('export_transaction'):
+        return reexport(key)
     engine=None
     try:
         if spec['format'] in ('deb','rpm'):

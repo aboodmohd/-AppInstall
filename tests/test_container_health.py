@@ -253,10 +253,11 @@ class RepairTests(unittest.TestCase):
         engine = self.engine()
         apps = Path(os.environ['XDG_DATA_HOME']) / 'applications'
         apps.mkdir(parents=True)
-        predicted = apps / 'debian-apps-example-example.desktop'
+        predicted = apps / 'debian-apps-example.desktop'
         predicted.write_text('user-modified launcher content')
         spec = self._spec()
-        spec.update(desktop='/usr/share/applications/example.desktop',
+        spec.update(kind='deb', name='example', container='debian-apps',
+                     desktop='/usr/share/applications/example.desktop',
                     desktop_hash='stale-hash',
                     exports=[dict(path=str(predicted), sha256='stale-hash')])
         engine.registry['deb:example'] = spec
