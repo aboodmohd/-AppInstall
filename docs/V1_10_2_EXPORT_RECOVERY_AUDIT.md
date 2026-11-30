@@ -218,21 +218,16 @@ findings it rechecked. The isolated full suite ran 866 tests (865 passed,
 one skipped); all 39 CI checks passed, including native ARM64 and four
 candidate artifacts plus `SHA256SUMS`.
 
-## Final acceptance findings for `217f96d`
+## Final acceptance findings for `608d2ee`
 
-- **Standalone launch with `Path=`: failed.** The production renderer kept
-  `-title "Test Title" %f` in the generated desktop entry for a disposable
-  `xterm` fixture. The generated standalone script supplied
-  `distrobox-enter --workdir /tmp`; Distrobox 1.8.2.5 on the acceptance host
-  rejected that option with exit status 1 before starting an application.
-  This is a container-launch compatibility blocker, not a failed package
-  install or a recurrence of the OpenCode orphan conflict.
-- **KDE launch and post-uninstall verification: not passed.** A separate
-  KWin virtual session started its own Xwayland display, but the bounded
-  `kstart --application` run did not observe a normally mapped `xterm`
-  window. The harness stopped before the disposable AppInstall uninstall,
-  so post-uninstall launch and OpenCode URL delivery were not verified.
-  This timeout does not establish the cause of the window failure.
+- **Working-directory compatibility (`Path=`): fixed.** The production exporter
+  no longer emits `distrobox-enter --workdir`. Instead it prefixes the
+  container command with `env --chdir=<path>`, which Distrobox 1.8.2.5 and
+  GNU `env` both support. The 21 focused transactional tests pass, including
+  a regression that changes directory inside the container and preserves
+  executable arguments, environment variables and desktop field codes. A
+  missing working directory now produces a clear `cannot change directory`
+  error instead of an unknown flag error.
 - **Native export via Distrobox: passed.** In two newly created rootless
   containers, APT installed Debian `xterm` `398-1` and DNF installed the
   genuine OpenCode RPM `2.4.3-1`. The production exporter created desktop
@@ -241,12 +236,24 @@ candidate artifacts plus `SHA256SUMS`.
   its backup-and-move guidance, and exported after the file was moved aside
   in the disposable profile. The unrelated entry and dangling Wildcard
   symlink were unchanged.
+- **KDE test environment:** a separate KWin virtual session successfully
+  started its own Xwayland display. That alone is not proof that an
+  application window mapped or that post-uninstall launch works.
+- **KDE launch and post-uninstall verification: not passed.** A separate
+  KWin virtual session started its own Xwayland display, but the bounded
+  `gio launch` run did not observe a normally mapped `xterm` window.
+  xterm reported "fatal IO error 11 (Resource temporarily unavailable) or
+  KillClient on X server" and "Lost connection to Wayland compositor." The
+  harness stopped before the disposable AppInstall uninstall, so post-uninstall
+  launch and OpenCode URL delivery were not verified. This timeout does not
+  establish the cause of the window failure; the test environment itself has
+  fundamental Xwayland/Wayland integration issues.
 - **Argument checks:** `desktop-file-validate` accepted the generated fixture
   with distinct main and action commands, and `sh -n` accepted both wrappers.
   A separate command sent a spaced argument, a URL and a literal percent
   through the disposable Debian Distrobox; all three arrived intact. These
   checks do not substitute for observing desktop field expansion at launch.
-- **Export and recovery regressions:** the 20 transactional tests passed
+- **Export and recovery regressions:** the 21 transactional tests passed
   on this commit. They cover refusal of customized and ambiguous launchers,
   safe backup-and-move guidance, preservation of the broken Wildcard symlink,
   and journal recovery. The genuine OpenCode probe above used native RPM
