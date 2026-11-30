@@ -121,7 +121,7 @@ def desktop_quote(value, fields=False):
     result = str(value).replace('\\','\\\\')
     for char in ('"','`','$'):
         result = result.replace(char,'\\'+char)
-    result=result.replace('\\','\\\\').replace('\n',r'\n').replace('\t',r'\t').replace('\r',r'\r')
+    result=result.replace('\n',r'\n').replace('\t',r'\t').replace('\r',r'\r')
     return '"'+(result if fields else result.replace('%','%%'))+'"'
 
 
@@ -211,6 +211,10 @@ def wrap_desktop(key, path, format, **extra):
     old = registry().get(key)
     if meta.get('X-AppInstall-LaunchID') == key:
         if not old: raise RuntimeError('The monitored launcher has lost its registry record.')
+        script = old.get('standalone_launcher', '')
+        if script and not Path(script).is_file():
+            standalone_launcher(old)
+            rewrite_launcher(old)
         return old
     actions = {}
     parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -242,7 +246,7 @@ def wrap_desktop(key, path, format, **extra):
 
 
 
-def standalone_launcher(spec):
+def standalone_launcher(spec, action=None):
     """Write a self-contained launcher that works without AppInstall files.
 
     The script prefers the monitored helper while it exists and otherwise
@@ -250,9 +254,13 @@ def standalone_launcher(spec):
     user-owned launchers directory, never in AppInstall program files.
     """
     root = data_root()/'launchers'
+    if root.is_symlink():
+        raise RuntimeError('The launcher directory is a symbolic link and cannot be used safely.')
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = root/(hashlib.sha256(spec['key'].encode()).hexdigest()+'.sh')
-    command = desktop_values(spec['original_text']).get('Exec', '')
+    os.chmod(root, 0o700)
+    digest_key = spec['key'] + (('\0' + action) if action else '')
+    path = root/(hashlib.sha256(digest_key.encode()).hexdigest()+'.sh')
+    command = spec.get('command') or desktop_values(spec['original_text']).get('Exec', '')
     try:
         tokens = shlex.split(command)
     except ValueError as error:
@@ -264,9 +272,12 @@ def standalone_launcher(spec):
     monitor = str(Path(__file__).resolve())
     lines = ['#!/bin/sh',
              'monitor='+shlex.quote(monitor),
-             'if [ -f "$monitor" ]; then',
+             'registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"',
+             'if [ -f "$monitor" ] && [ -f "$registry" ] && '
+             'grep -Fq '+shlex.quote(spec['key'])+' "$registry"; then',
              '  exec '+shlex.quote(sys.executable)+' "$monitor" --launch '+
-             shlex.quote(spec['key'])+' -- "$@"',
+             shlex.quote(spec['key'])+
+             ((' --action '+shlex.quote(action)) if action else '')+' -- "$@"',
              'fi',
              'exec '+' '.join(shlex.quote(token) for token in tokens)+' "$@"']
     fd, name = tempfile.mkstemp(dir=root, prefix='.launch-', suffix='.tmp')
@@ -297,7 +308,11 @@ def rewrite_launcher(spec):
                 line = 'Exec='+desktop_quote(launcher)+' %U'
                 spec['standalone_launcher'] = str(launcher)
             else:
-                line='Exec='+desktop_quote(sys.executable)+' '+desktop_quote(Path(__file__).resolve())+' --launch '+desktop_quote(spec['key'])+action+' -- %U'
+                name = section[15:]
+                action_spec = dict(spec)
+                action_spec['command'] = spec.get('actions', {}).get(name, '')
+                launcher = standalone_launcher(action_spec, action=name)
+                line = 'Exec='+desktop_quote(launcher)+' %U'
         lines.append(line)
         if line == '[Desktop Entry]':
             lines.extend(['X-AppInstall-LaunchID='+spec['key'],'DBusActivatable=false'])

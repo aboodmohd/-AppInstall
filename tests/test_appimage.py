@@ -399,7 +399,7 @@ exit "$result"
             launcher_script = Path(shlex.split(exec_value)[0].strip('"'))
             self.assertTrue(launcher_script.is_file())
             self.assertIn('launch_monitor.py', launcher_script.read_text())
-            self.assertIn('--run', launcher_script.read_text())
+            self.assertIn('download.AppImage', launcher_script.read_text())
 
     def test_passive_metadata_ignores_symlinks_outside_appdir(self):
         with tempfile.TemporaryDirectory() as temp:

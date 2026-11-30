@@ -16,6 +16,11 @@ def source(name):
 
 
 class AppImageQuoteTests(unittest.TestCase):
+    def test_desktop_quote_handles_quotes_in_paths(self):
+        import shlex
+        from launch_monitor import desktop_quote
+        self.assertEqual(shlex.split(desktop_quote('/tmp/a"b')), ['/tmp/a"b'])
+
     def test_quote_uses_the_shared_desktop_escaper(self):
         import appimage_backend
         from launch_monitor import desktop_quote
@@ -110,6 +115,42 @@ class StandaloneLauncherTests(unittest.TestCase):
                 argv = [arg for arg in argv if not arg.startswith('%')]
                 subprocess.run(argv, check=True, timeout=10)
                 self.assertEqual(marker.read_text().strip(), 'ALIVE')
+            finally:
+                env.stop()
+
+
+    def test_fallback_uses_recorded_override_not_appinstall_backend(self):
+        import shlex
+        import subprocess
+        import launch_monitor as lm
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = patch.dict(os.environ, {
+                'XDG_DATA_HOME': str(root/'data'),
+                'XDG_STATE_HOME': str(root/'state'),
+                'HOME': str(root),
+            })
+            env.start()
+            try:
+                desktop = root/'data/applications/override.desktop'
+                desktop.parent.mkdir(parents=True)
+                desktop.write_text('[Desktop Entry]\nName=Override\n'
+                                   'Exec=/usr/lib/abood-appinstall/appimage_backend.py '
+                                   '--run /gone.json %U\n')
+                spec = lm.wrap_desktop('appimage:override', desktop, 'appimage',
+                                       command_override='/bin/echo SAFE_OVERRIDE')
+                script = Path(spec['standalone_launcher'])
+                text = script.read_text()
+                text = text.replace(lm.__file__, '/removed/launch_monitor.py')
+                text = text.replace('/usr/lib/abood-appinstall/appimage_backend.py',
+                                    '/removed/appimage_backend.py')
+                script.write_text(text)
+                self.assertNotIn('/removed/appimage_backend.py',
+                                 script.read_text().split('fi\n', 1)[1])
+                exec_value = lm.desktop_values(desktop.read_text())['Exec']
+                argv = [a for a in shlex.split(exec_value) if not a.startswith('%')]
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.stdout.strip(), 'SAFE_OVERRIDE')
             finally:
                 env.stop()
 

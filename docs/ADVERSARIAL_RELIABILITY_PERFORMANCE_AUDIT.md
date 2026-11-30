@@ -346,6 +346,29 @@ re-opening the same DEB/RPM crashed with `FileExistsError`. Fixed by reusing an
 existing regular cached icon and refusing symlinked cache paths; regression:
 `tests/test_containers.py::test_deb_icon_cache_reuses_cached_preview`.
 
+## Final review of the standalone launcher design
+
+The reviewer attempted injection through desktop Exec fields, symlink races in
+`$XDG_DATA_HOME/appinstall/launchers/`, missing registries, repeated wrap and
+restore, and multi-user paths. Injection, script permissions, symlink overwrite
+of the `.sh`, monitor invocation and restore idempotency held. Four functional
+gaps were found and corrected:
+
+- the fallback used the original desktop Exec instead of the recorded
+  `command_override`, so AppImage installs still called AppInstall's own
+  `appimage_backend.py --run`; it now uses the override (a real AppImage path);
+- a missing `launchers.json` still invoked the monitor and failed; the script
+  now requires the registry to contain the key before invoking the monitor;
+- Desktop Action Exec lines still pointed only at the monitor; each action now
+  gets its own standalone fallback script;
+- a pre-existing `launchers/` directory was not hardened and symlinks were
+  followed; the directory is now rejected if it is a symlink and chmod'ed to
+  0700; re-wrapping regenerates a deleted script.
+
+Also corrected `desktop_quote()` double-escaping backslashes, which made a
+path containing `"` unparseable. Regression tests cover all of the above,
+including a real recorded override executed after the monitor path is removed.
+
 ## Remaining risks and limitations
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and

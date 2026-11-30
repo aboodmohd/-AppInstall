@@ -325,7 +325,12 @@ class MonitorTests(unittest.TestCase):
     def test_desktop_actions_and_metadata_preserved(self):
         path=self.root/'a.desktop';path.write_text('[Desktop Entry]\nType=Application\nName=Example\nIcon=example\nCategories=Development;\nExec=true %U\nPath=/missing\nTryExec=/missing\nActions=New;\n[Desktop Action New]\nName=New\nExec=true --new %u\n')
         spec=m.wrap_desktop('test:actions',path,'test')
-        text=path.read_text();self.assertIn('Categories=Development;',text);self.assertIn('--action',text)
+        text=path.read_text();self.assertIn('Categories=Development;',text)
+        import shlex
+        exes=[line[5:] for line in text.splitlines() if line.startswith('Exec=')]
+        self.assertEqual(len(exes),2)
+        action_script=Path(shlex.split(exes[1])[0].strip('"'))
+        self.assertIn('--action New', action_script.read_text())
         self.assertEqual(spec['cwd'],'/missing');self.assertIn('TryExec=/missing',text);self.assertEqual(spec['actions']['New'],'true --new %u')
 
     def test_upgrade_skips_stale_appimage_manifest_without_deleting_launcher(self):
