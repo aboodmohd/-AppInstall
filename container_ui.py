@@ -264,7 +264,12 @@ class Workflow(QDialog):
     def verify_launch(self):
         verified=QMessageBox.question(self,'Verify launch','Did the application window open correctly?')==QMessageBox.StandardButton.Yes
         self.info['launch_verified']=verified
-        self.engine.registry[self.engine.key(self.info)]=self.info; self.engine.save()
+        engine = self.engine or Engine()
+        try:
+            engine.registry[engine.key(self.info)]=self.info; engine.save()
+        finally:
+            if engine is not self.engine:
+                engine.close()
         self.description.setText('Launch verified by you.' if verified else 'Launch not verified. Check container compatibility and application requirements.')
 
     def finished_message(self,text):

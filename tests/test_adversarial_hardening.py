@@ -81,10 +81,12 @@ class NativeRemovalSafetyTests(unittest.TestCase):
     def test_all_native_removal_paths_detach_launchers(self):
         self.assertIn('pre_remove()', source('appinstall.install'))
         self.assertIn('detach-native-launchers.sh', source('appinstall.install'))
+        self.assertIn('read -r user _ _ _ _ home _',
+                      source('tools/detach_native_launchers.sh'))
         self.assertIn('%preun', source('packaging/appinstall.spec.in'))
         self.assertIn('detach-native-launchers.sh', source('packaging/appinstall.spec.in'))
         deb = source('tools/build_deb.sh')
-        self.assertIn('postrm', deb)
+        self.assertIn('prerm', deb)
         self.assertIn('detach-native-launchers.sh', deb)
         self.assertIn('detach_native_launchers.sh', source('PKGBUILD'))
 

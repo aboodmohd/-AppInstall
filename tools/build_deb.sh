@@ -31,12 +31,12 @@ Description: $pkgdesc
  Review and install Linux application packages from the desktop.
 CONTROL
 
-cat > "$pkgdir/DEBIAN/postrm" <<'POSTRM'
+cat > "$pkgdir/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 if [ "$1" = remove ] || [ "$1" = purge ]; then
   [ -x /usr/lib/abood-appinstall/detach-native-launchers.sh ] &&
     /usr/lib/abood-appinstall/detach-native-launchers.sh || true
 fi
 POSTRM
-chmod 0755 "$pkgdir/DEBIAN/postrm"
+chmod 0755 "$pkgdir/DEBIAN/prerm"
 dpkg-deb --root-owner-group --build "$pkgdir" "$output_dir/${pkgname}_${pkgver}-${pkgrel}_all.deb"

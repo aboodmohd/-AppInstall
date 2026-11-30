@@ -217,6 +217,33 @@ checks. Those remain limitations, not passed tests.
 - All GitHub checks must be green before this branch is marked ready; results
   are recorded in the draft PR.
 
+## Independent re-review and bypass attempts
+
+A second reviewer attempted to defeat each new protection on disposable
+profiles. Results against the first fix set, and the corrective follow-up:
+
+- **BYPASSED (critical)** — `tools/detach_native_launchers.sh` and
+  `appinstall.install` read `home` from passwd field 5 (GECOS) instead of field
+  6, so no desktop user was processed. Corrected to
+  `read -r user _ _ _ _ home _` in both files. Debian `postrm` also runs after
+  package files are removed; the hook is now `prerm`.
+- **BYPASSED** — registry recovery required a matching private backup; a lost
+  backup left a wrapped launcher. Recovery now falls back to
+  `X-AppInstall-Exec` recorded in the AppImage desktop entry.
+- **BYPASSED** — `container_backend.py` preview icon `write_bytes()` followed
+  symlinks. Now written with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+- **BYPASSED (regression)** — `container_ui.verify_launch()` ran after the
+  engine was released and crashed on `None`. It now reacquires an engine and
+  closes it after saving.
+- **HELD** — generation path validation, QML refresh guard, install timeout,
+  lock release on success/failure/close, and modified-launcher uninstall all
+  withstood the attempted bypasses.
+- **Not independently bypassed** — deb/rpm `diagnostics_core.uninstall()`
+  delegates to `engine.uninstall()` and has no modified-launcher check;
+  TOCTOU on the generation path was not tested.
+
+Corrective commit: `3efac8f` plus the follow-up hardening on this branch.
+
 ## Remaining risks and limitations
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and

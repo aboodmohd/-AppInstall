@@ -1,6 +1,6 @@
 _repair_desktop_entries() {
   getent passwd | awk -F: '$3 >= 1000 && $7 !~ /(nologin|false)$/' |
-  while IFS=: read -r user _ _ _ home _; do
+  while IFS=: read -r user _ _ _ _ home _; do
     [ -n "$user" ] && [ -d "$home" ] || continue
     runuser -u "$user" -- env XDG_DATA_HOME="$home/.local/share" \
       python3 /usr/lib/abood-appinstall/install_mode.py \

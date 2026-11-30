@@ -75,13 +75,21 @@ def recover_registry_from_backups():
         if not key:
             continue
         backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
-        if not backup.is_file():
-            continue
-        original = backup.read_text()
+        if backup.is_file():
+            original = backup.read_text()
+            command = desktop_values(original).get('Exec', '')
+        else:
+            # AppImage launchers retain the original command in the entry
+            # itself, so a lost backup need not abandon a wrapped launcher.
+            command = values.get('X-AppInstall-Exec', '')
+            if not command:
+                continue
+            original = re.sub(r'^Exec=.*$', lambda _: 'Exec='+command,
+                              path.read_text(), flags=re.MULTILINE)
         spec = dict(key=key, name=values.get('Name', key), format='recovered',
                     desktop=str(path), original_text=original,
                     desktop_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
-                    command=desktop_values(original).get('Exec', ''), cwd='',
+                    command=command, cwd='',
                     icon=values.get('Icon', ''), terminal=False, actions={},
                     backup=str(backup))
         update_registry(key, spec)
