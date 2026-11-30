@@ -65,6 +65,26 @@ median of three runs: **0.1233 s**. After the single-scan change:
 **0.1054 s** (~14% faster). The dominant cost of the original live first
 attempt was the package-manager transaction itself, not launcher export.
 
+## Independent review corrections
+
+An independent adversarial review of the first fix found three HIGH defects,
+all reproduced and corrected:
+
+- forged launchers containing the strings `distrobox-enter` and the container
+  name in a comment or a shell pipeline were adopted as owned; verification now
+  parses `Exec`, requires `distrobox-enter -n <container>` as the exact command,
+  and rejects shell metacharacters;
+- recovery laundered a tampered hash by replacing recorded exports with the
+  current file hash; recovery now only adopts untracked launchers or ones whose
+  hash still matches the record;
+- an interrupted export before the icon baseline was set claimed every
+  pre-existing icon, and uninstall then deleted unrelated icons — real data
+  loss. The baseline is now captured at the start of export, and icons are
+  claimed only when a verified launcher was recovered;
+- a fresh install aborted because `rpm -q` exits non-zero when the package is
+  absent and `command()` raised `RuntimeError`; `_installed_version()` now
+  catches it and validates the single-line version output.
+
 ## Regression tests
 
 `tests/test_containers.py` now covers: broken symlink export, partial-export

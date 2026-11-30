@@ -563,8 +563,9 @@ class Engine:
                 # An export can fail after the launcher was produced but before
                 # ownership was recorded. Recover only launchers that carry our
                 # verified container command; never touch unrelated entries.
-                recovered, recovered_icons = self._recover_partial_export(info, desktop)
-                record['exports'] = recovered or record.get('exports', [])
+                recovered, recovered_icons = self._recover_partial_export(info, desktop, record)
+                if recovered:
+                    record['exports'] = recovered
                 if recovered_icons:
                     previous = {item['path']: item for item in record.get('icons', [])}
                     previous.update({item['path']: item for item in recovered_icons})
@@ -574,23 +575,46 @@ class Engine:
 
     @staticmethod
     def _verified_generated(path, info):
+        """Only accept an exact Distrobox export command for this container."""
         try:
             text = path.read_text()
-        except OSError:
+        except (OSError, UnicodeError):
             return False
-        return 'distrobox-enter' in text and info['container'] in text
+        if any(ch in text for ch in ('|', ';', '`', '$(', '>', '<')):
+            return False
+        try:
+            import configparser as _cp
+            parser = _cp.ConfigParser(interpolation=None, strict=False)
+            parser.optionxform = str
+            parser.read_string(text)
+            value = parser['Desktop Entry'].get('Exec', '')
+            tokens = __import__('shlex').split(value)
+        except Exception:
+            return False
+        if len(tokens) < 4 or Path(tokens[0]).name not in ('distrobox-enter', 'distrobox'):
+            return False
+        try:
+            index = tokens.index('-n') if '-n' in tokens else tokens.index('--name')
+        except ValueError:
+            return False
+        return index + 1 < len(tokens) and tokens[index + 1] == info['container']
 
-    def _recover_partial_export(self, info, desktop):
+    def _recover_partial_export(self, info, desktop, record=None):
         apps = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'applications'
         predicted = apps/(info['container']+'-'+Path(desktop).name)
         exports = []
+        owned = {item['path']: item['sha256'] for item in (record or {}).get('exports', [])}
         if predicted.is_file() and not predicted.is_symlink() and \
                 self._verified_generated(predicted, info):
             try:
-                exports = [dict(path=str(predicted),
-                                sha256=hashlib.sha256(predicted.read_bytes()).hexdigest())]
+                digest = hashlib.sha256(predicted.read_bytes()).hexdigest()
+                if str(predicted) not in owned or owned[str(predicted)] == digest:
+                    exports = [dict(path=str(predicted), sha256=digest)]
             except OSError:
                 pass
+        if not exports:
+            # No verified launcher: never claim icons from this failed attempt.
+            return [], []
         icons = []
         iconroot = apps.parent/'icons'
         before = getattr(self, '_partial_icons_before', {})
@@ -614,12 +638,20 @@ class Engine:
                 value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
                                           info['name']])
             return value.decode(errors='replace').strip().splitlines()[0].strip()
-        except (OSError, ValueError, IndexError, AttributeError):
+        except (OSError, ValueError, IndexError, AttributeError, TypeError, RuntimeError):
             return ''
+        lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]
+        if len(lines) != 1 or not re.fullmatch(r'[0-9][A-Za-z0-9._+~:^:-]{0,159}', lines[0].strip()):
+            return ''
+        return lines[0].strip()
 
     def _export(self, info, desktop):
         apps = Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'applications'
         apps.mkdir(parents=True,exist_ok=True)
+        iconroot0 = apps.parent/'icons'
+        self._partial_icons_before = (
+            {str(p): p.read_bytes() for p in iconroot0.rglob('*') if p.is_file()}
+            if iconroot0.exists() else {})
         # Supported Distrobox exporter prefixes its desktop ID with the container.
         predicted = apps/(info['container']+'-'+Path(desktop).name)
         owned = {p['path']:p['sha256'] for p in self.registry.get(self.key(info),{}).get('exports',[])}
