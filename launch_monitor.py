@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -240,6 +241,42 @@ def wrap_desktop(key, path, format, **extra):
     return registry()[key]
 
 
+
+def standalone_launcher(spec):
+    """Write a self-contained launcher that works without AppInstall files.
+
+    The script prefers the monitored helper while it exists and otherwise
+    executes the originally recorded command directly. It lives in the
+    user-owned launchers directory, never in AppInstall program files.
+    """
+    root = data_root()/'launchers'
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = root/(hashlib.sha256(spec['key'].encode()).hexdigest()+'.sh')
+    command = desktop_values(spec['original_text']).get('Exec', '')
+    try:
+        tokens = shlex.split(command)
+    except ValueError as error:
+        raise RuntimeError('Cannot preserve an invalid launcher command: '+str(error)) from error
+    tokens = [re.sub(r'%(?:[fFuUdDnNickvm])', '', token) for token in tokens]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        raise RuntimeError('The managed launcher has no command to preserve.')
+    monitor = str(Path(__file__).resolve())
+    lines = ['#!/bin/sh',
+             'monitor='+shlex.quote(monitor),
+             'if [ -f "$monitor" ]; then',
+             '  exec '+shlex.quote(sys.executable)+' "$monitor" --launch '+
+             shlex.quote(spec['key'])+' -- "$@"',
+             'fi',
+             'exec '+' '.join(shlex.quote(token) for token in tokens)+' "$@"']
+    fd, name = tempfile.mkstemp(dir=root, prefix='.launch-', suffix='.tmp')
+    os.chmod(name, 0o700)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(lines)+'\n')
+    os.replace(name, path)
+    return path
+
+
 def rewrite_launcher(spec):
     path = Path(spec['desktop'])
     if path.is_symlink():
@@ -255,7 +292,12 @@ def rewrite_launcher(spec):
             continue
         if line.startswith('Exec=') and (section=='Desktop Entry' or section.startswith('Desktop Action ')):
             action = ' --action '+desktop_quote(section[15:]) if section.startswith('Desktop Action ') else ''
-            line='Exec='+desktop_quote(sys.executable)+' '+desktop_quote(Path(__file__).resolve())+' --launch '+desktop_quote(spec['key'])+action+' -- %U'
+            if section == 'Desktop Entry':
+                launcher = standalone_launcher(spec)
+                line = 'Exec='+desktop_quote(launcher)+' %U'
+                spec['standalone_launcher'] = str(launcher)
+            else:
+                line='Exec='+desktop_quote(sys.executable)+' '+desktop_quote(Path(__file__).resolve())+' --launch '+desktop_quote(spec['key'])+action+' -- %U'
         lines.append(line)
         if line == '[Desktop Entry]':
             lines.extend(['X-AppInstall-LaunchID='+spec['key'],'DBusActivatable=false'])

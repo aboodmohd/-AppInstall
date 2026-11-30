@@ -77,6 +77,43 @@ class UninstallSafetyTests(unittest.TestCase):
         self.assertTrue(Path(spec['desktop']).is_file())
 
 
+class StandaloneLauncherTests(unittest.TestCase):
+    def test_launcher_runs_without_appinstall_program_files(self):
+        import shlex
+        import subprocess
+        import launch_monitor as lm
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = patch.dict(os.environ, {
+                'XDG_DATA_HOME': str(root/'data'),
+                'XDG_STATE_HOME': str(root/'state'),
+                'HOME': str(root),
+            })
+            env.start()
+            try:
+                marker = root/'alive'
+                desktop = root/'data/applications/standalone.desktop'
+                desktop.parent.mkdir(parents=True)
+                command = '/bin/sh -c ' + shlex.quote(
+                    'echo ALIVE > ' + shlex.quote(str(marker)))
+                desktop.write_text('[Desktop Entry]\nName=Standalone\nExec=' +
+                                   command + '\n')
+                spec = lm.wrap_desktop('appimage:standalone', desktop, 'appimage')
+                script = Path(spec['standalone_launcher'])
+                self.assertTrue(script.is_file())
+                # Simulate complete removal of AppInstall program files.
+                text = script.read_text()
+                text = text.replace(lm.__file__, '/removed/launch_monitor.py')
+                script.write_text(text)
+                exec_value = lm.desktop_values(desktop.read_text())['Exec']
+                argv = shlex.split(exec_value)
+                argv = [arg for arg in argv if not arg.startswith('%')]
+                subprocess.run(argv, check=True, timeout=10)
+                self.assertEqual(marker.read_text().strip(), 'ALIVE')
+            finally:
+                env.stop()
+
+
 class NativeRemovalSafetyTests(unittest.TestCase):
     def test_all_native_removal_paths_detach_launchers(self):
         self.assertIn('pre_remove()', source('appinstall.install'))
