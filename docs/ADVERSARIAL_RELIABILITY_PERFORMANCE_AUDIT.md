@@ -302,6 +302,22 @@ profiles. Results against the first fix set, and the corrective follow-up:
 
 Corrective commit: `3efac8f` plus the follow-up hardening on this branch.
 
+## Final independent re-review (3313d94)
+
+All seven areas were re-reviewed with executed probes in disposable profiles:
+passwd-field/home selection (HELD: correct users, parent XDG overridden,
+symlinks skipped), `prerm` ordering and syntax (HELD), recovery and manifest
+metadata injection (HELD; no shell, field codes rejected), deb/rpm modified
+launcher guard (HELD; no false block), manual re-check (HELD; no loop), icon
+`O_NOFOLLOW` (HELD), and `lru_cache` staleness (HELD in practice; only caller
+is a one-time Bridge construction, all other callers are fresh processes).
+
+The review found one new HIGH regression: `container_backend.inspect_package()`
+used `O_EXCL` for the SHA-named preview icon without an existence check, so
+re-opening the same DEB/RPM crashed with `FileExistsError`. Fixed by reusing an
+existing regular cached icon and refusing symlinked cache paths; regression:
+`tests/test_containers.py::test_deb_icon_cache_reuses_cached_preview`.
+
 ## Remaining risks and limitations
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and

@@ -180,10 +180,14 @@ def inspect_package(file):
         icon = cache/(info['sha256']+Path(icons[0]).suffix)
         imagebytes = archive(payload,'-xOf',icons[0])
         if len(imagebytes) < 8*1024*1024:
-            fd = os.open(icon, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-            with os.fdopen(fd, 'wb') as handle:
-                handle.write(imagebytes)
-            info['icon'] = str(icon)
+            if icon.is_symlink():
+                pass  # never follow a planted link in the shared cache
+            elif not icon.exists():
+                fd = os.open(icon, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(imagebytes)
+            if icon.is_file() and not icon.is_symlink():
+                info['icon'] = str(icon)
     return info
 
 
