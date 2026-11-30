@@ -435,16 +435,22 @@ class Engine:
         self.registry[key] = dict(info,status='installing',exports=(previous or {}).get('exports',[]),icons=(previous or {}).get('icons',[]))
         self.save()
         try:
+            already_installed = self._installed_version(info) == info['version']
+            if not already_installed:
+                if info['kind'] == 'deb':
+                    options, source_dir = self.apt_sources(info)
+                    try:
+                        self.apt(info, options, '--assume-yes', '--no-remove',
+                                 '--reinstall', 'install', info['file'])
+                    finally:
+                        self.enter(info, ['rm', '-rf', '--', source_dir])
+                else:
+                    self.enter(info,['sudo','dnf','--assumeyes',
+                                     'reinstall' if previous and previous.get('version') == info['version'] else 'install',
+                                     info['file']])
             if info['kind'] == 'deb':
-                options, source_dir = self.apt_sources(info)
-                try:
-                    self.apt(info, options, '--assume-yes', '--no-remove',
-                             '--reinstall', 'install', info['file'])
-                finally:
-                    self.enter(info, ['rm', '-rf', '--', source_dir])
                 files = self.enter(info,['dpkg-query','-L',info['name']]).decode().splitlines()
             else:
-                self.enter(info,['sudo','dnf','--assumeyes','reinstall' if previous and previous.get('version') == info['version'] else 'install',info['file']])
                 files = self.enter(info,['rpm','-ql',info['name']]).decode().splitlines()
             entries = self.visible_entries(info, files)
             selected = choose(entries) if entries else None
@@ -552,9 +558,64 @@ class Engine:
         except BaseException:
             key = self.key(info)
             if key in self.registry:
-                self.registry[key]['status'] = 'needs-repair'
+                record = self.registry[key]
+                record['status'] = 'needs-repair'
+                # An export can fail after the launcher was produced but before
+                # ownership was recorded. Recover only launchers that carry our
+                # verified container command; never touch unrelated entries.
+                recovered, recovered_icons = self._recover_partial_export(info, desktop)
+                record['exports'] = recovered or record.get('exports', [])
+                if recovered_icons:
+                    previous = {item['path']: item for item in record.get('icons', [])}
+                    previous.update({item['path']: item for item in recovered_icons})
+                    record['icons'] = list(previous.values())
                 self.save()
             raise
+
+    @staticmethod
+    def _verified_generated(path, info):
+        try:
+            text = path.read_text()
+        except OSError:
+            return False
+        return 'distrobox-enter' in text and info['container'] in text
+
+    def _recover_partial_export(self, info, desktop):
+        apps = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'applications'
+        predicted = apps/(info['container']+'-'+Path(desktop).name)
+        exports = []
+        if predicted.is_file() and not predicted.is_symlink() and \
+                self._verified_generated(predicted, info):
+            try:
+                exports = [dict(path=str(predicted),
+                                sha256=hashlib.sha256(predicted.read_bytes()).hexdigest())]
+            except OSError:
+                pass
+        icons = []
+        iconroot = apps.parent/'icons'
+        before = getattr(self, '_partial_icons_before', {})
+        if iconroot.exists():
+            for icon in iconroot.rglob('*'):
+                if not icon.is_file() or icon.is_symlink() or str(icon) in before:
+                    continue
+                try:
+                    icons.append(dict(path=str(icon),
+                                      sha256=hashlib.sha256(icon.read_bytes()).hexdigest()))
+                except OSError:
+                    continue
+        return exports, icons
+
+    def _installed_version(self, info):
+        try:
+            if info['kind'] == 'rpm':
+                value = self.enter(info, ['rpm', '-q', '--qf',
+                                          '%{VERSION}-%{RELEASE}', info['name']])
+            else:
+                value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
+                                          info['name']])
+            return value.decode(errors='replace').strip().splitlines()[0].strip()
+        except (OSError, ValueError, IndexError, AttributeError):
+            return ''
 
     def _export(self, info, desktop):
         apps = Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'applications'
@@ -562,22 +623,46 @@ class Engine:
         # Supported Distrobox exporter prefixes its desktop ID with the container.
         predicted = apps/(info['container']+'-'+Path(desktop).name)
         owned = {p['path']:p['sha256'] for p in self.registry.get(self.key(info),{}).get('exports',[])}
+        adopted = False
         if predicted.exists() and (str(predicted) not in owned or hashlib.sha256(predicted.read_bytes()).hexdigest() != owned[str(predicted)]):
-            raise RuntimeError('An unrelated or modified launcher already exists: '+str(predicted))
-        before = {str(p):p.read_bytes() for p in apps.glob('*.desktop') if p.is_file()}
+            if str(predicted) not in owned and self._verified_generated(predicted, info):
+                # A previous attempt produced this launcher but failed before
+                # recording ownership. Adopt it rather than forcing a reinstall.
+                owned[str(predicted)] = hashlib.sha256(predicted.read_bytes()).hexdigest()
+                adopted = True
+            else:
+                raise RuntimeError('An unrelated or modified launcher already exists: '+str(predicted))
+        def managed(p):
+            return p.is_file() and not p.is_symlink()
+        before = {str(p):p.read_bytes() for p in apps.glob('*.desktop') if managed(p)}
         # Preserve icon ownership as well: exporter icons may be shared by apps.
         iconroot = apps.parent/'icons'
-        iconbefore = {str(p):p.read_bytes() for p in iconroot.rglob('*') if p.is_file()} if iconroot.exists() else {}
+        icon_paths = [p for p in iconroot.rglob('*') if p.is_file()] if iconroot.exists() else []
+        iconbefore = {str(p):p.read_bytes() for p in icon_paths}
+        self._partial_icons_before = iconbefore
         try:
             self.enter(info,['distrobox-export','--app',desktop,'--export-label','none'])
         except BaseException:
-            if predicted.exists():
-                if str(predicted) in before:
-                    predicted.write_bytes(before[str(predicted)])
-                else:
+            # Keep a verified AppInstall-generated launcher so export() can
+            # record ownership; remove an unverified partial file instead.
+            if predicted.exists() and str(predicted) not in before:
+                try:
+                    generated = 'distrobox-enter' in predicted.read_text() and \
+                                info['container'] in predicted.read_text()
+                except OSError:
+                    generated = False
+                if not generated:
                     predicted.unlink()
             raise
-        changed = [p for p in apps.glob('*.desktop') if str(p) not in before or p.read_bytes() != before[str(p)]]
+        changed = []
+        for p in apps.glob('*.desktop'):
+            if not managed(p):
+                continue
+            try:
+                if str(p) not in before or p.read_bytes() != before[str(p)]:
+                    changed.append(p)
+            except OSError:
+                continue
         exports = []
         for path in changed:
             content = path.read_bytes()
@@ -586,7 +671,7 @@ class Engine:
                 raise RuntimeError('Exporter attempted to overwrite an unrelated launcher; it was restored.')
             exports.append(dict(path=str(path),sha256=hashlib.sha256(content).hexdigest()))
         iconchanges = []
-        for icon in iconroot.rglob('*') if iconroot.exists() else []:
+        for icon in icon_paths:
             if not icon.is_file(): continue
             content = icon.read_bytes()
             if str(icon) in iconbefore:
@@ -594,14 +679,20 @@ class Engine:
                     icon.write_bytes(iconbefore[str(icon)])
                 continue
             iconchanges.append(dict(path=str(icon),sha256=hashlib.sha256(content).hexdigest()))
-        if predicted.exists() and not exports:
-            exports = [dict(path=str(predicted),sha256=hashlib.sha256(predicted.read_bytes()).hexdigest())]
+        if predicted.exists() and (not exports or adopted) and not any(
+                e['path'] == str(predicted) for e in exports):
+            exports.append(dict(path=str(predicted),
+                                sha256=hashlib.sha256(predicted.read_bytes()).hexdigest()))
         if not exports:
             raise RuntimeError('Distrobox did not produce an application launcher.')
         import launch_monitor
         for entry in exports:
             path=Path(entry['path'])
-            if launch_monitor.desktop_values(path.read_text()).get('Exec'):
+            try:
+                value = launch_monitor.desktop_values(path.read_text()).get('Exec')
+            except OSError:
+                continue
+            if value:
                 spec=launch_monitor.wrap_desktop(self.key(info),path,info['kind'],container=info['container'],source_desktop=desktop,package=info['name'])
                 entry['sha256']=spec['desktop_hash']
         previous_icons = self.registry.get(self.key(info),{}).get('icons',[])

@@ -1,0 +1,73 @@
+# v1.10.2 incomplete installation recovery audit
+
+## Observed live evidence
+
+Two live failures were reported while installing the genuine OpenCode RPM:
+
+1. first attempt: `[Errno 2] No such file or directory:
+   '/home/abood/.local/share/applications/net.ffkkinos.Wildcard.desktop'`;
+2. retry through Dolphin: `An unrelated or modified launcher already exists:
+   /home/abood/.local/share/applications/fedora-apps-ai.opencode.desktop.desktop`.
+
+Live read-only inspection showed:
+
+- `rpm -q opencode` inside the `fedora-apps` Distrobox container reports
+  `opencode-2.4.3-1.x86_64` — the package **was** installed;
+- container registry key `rpm:opencode` had `status: needs-repair`,
+  `exports: []` and `icons: []`;
+- `fedora-apps-ai.opencode.desktop.desktop` existed in the user applications
+  directory but was absent from the registry (untracked);
+- `net.ffkkinos.Wildcard.desktop` was a **broken symlink** to a Flatpak export.
+
+## Exact root cause
+
+`container_backend.Engine._export()` built its baseline of existing desktop
+entries with `p.is_file()`, which is false for a broken symlink, but then
+scanned `apps.glob('*.desktop')` again for changed entries without that
+predicate. The broken Wildcard symlink was therefore treated as a newly created
+export, and `launch_monitor.desktop_values(path.read_text())` raised
+`FileNotFoundError` — the first error. The failure happened after
+`distrobox-export` had already written the OpenCode launcher but before the
+registry recorded its hash, so `export()` only marked the record `needs-repair`
+and kept `exports: []`. On retry, `_export()` saw the predicted launcher with no
+recorded hash and refused it as "unrelated or modified" — the second error.
+
+Both errors are one incomplete export transaction, not two independent bugs.
+
+## Reproductions
+
+Both failures were reproduced with disposable XDG profiles and mocked
+`distrobox-export`:
+
+- broken-symlink scenario raised the exact `FileNotFoundError`;
+- an interrupted export produced a launcher, marked `needs-repair` with no
+  exports, and the retry raised the exact "unrelated or modified launcher"
+  message.
+
+## Fixes
+
+- Use one `managed()` predicate (`is_file() and not is_symlink()`) for both the
+  baseline and changed-entry scans; guard per-file reads with `OSError`.
+- Keep a verified AppInstall-generated launcher after an interrupted export and
+  record its hash (and any newly created icons) as owned; delete unverified
+  partial files.
+- Adopt an existing verified generated launcher on retry instead of refusing
+  it; genuinely unrelated or hash-modified launchers are still refused and
+  never overwritten.
+- Skip package installation when the exact package version is already reported
+  by `rpm -q`/`dpkg-query` inside the container; only re-export is performed.
+- Scan the icon directory once instead of twice.
+
+## Measured performance
+
+Baseline `Engine.export()` with 3000 cached icons and 300 desktop entries,
+median of three runs: **0.1233 s**. After the single-scan change:
+**0.1054 s** (~14% faster). The dominant cost of the original live first
+attempt was the package-manager transaction itself, not launcher export.
+
+## Regression tests
+
+`tests/test_containers.py` now covers: broken symlink export, partial-export
+recovery with idempotent retry, adoption of a verified orphan launcher,
+continued refusal of unrelated launchers, and skipping reinstall when the
+package is already present.
