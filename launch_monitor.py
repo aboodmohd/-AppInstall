@@ -102,7 +102,10 @@ def read_export_file(path):
 
 def registry():
     path = data_root()/'launchers.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    try:
+        return json.loads(read_export_file(path))
+    except FileNotFoundError:
+        return {}
 
 
 def recover_registry_from_backups():
@@ -270,6 +273,10 @@ def wrap_desktop(key, path, format, **extra):
     if meta.get('X-AppInstall-LaunchID') == key:
         if not old: raise RuntimeError('The monitored launcher has lost its registry record.')
         script = old.get('standalone_launcher', '')
+        if old.get('export_transaction'):
+            if not script or not Path(script).is_file():
+                raise RuntimeError('Use container re-export to repair the missing standalone launcher.')
+            return old
         if script and not Path(script).is_file():
             standalone_launcher(old)
             rewrite_launcher(old)
@@ -776,20 +783,28 @@ def synchronize():
     errors.extend('Skipped customized launcher: '+name for name in migration['skipped'])
     container_file=data_root()/'containers/registry.json'
     if container_file.exists():
-        lock=(container_file.parent/'operation.lock').open('a')
+        with export_directory(container_file.parent) as directory:
+            fd = os.open('operation.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+        lock=os.fdopen(fd,'w')
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            records=json.loads(container_file.read_text())
+            records=json.loads(read_export_file(container_file))
+            changed = False
             for key,info in records.items():
                 for entry in info.get('exports',[]):
                     path=Path(entry['path'])
-                    if not path.is_file():continue
-                    if hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:continue
                     try:
+                        content=read_export_file(path)
+                        if hashlib.sha256(content).hexdigest()!=entry['sha256']:continue
+                        if desktop_values(content.decode()).get('X-AppInstall-ExportTransaction'):
+                            continue
                         spec=wrap_desktop(key,path,info['kind'],container=info['container'],source_desktop=info.get('desktop',''),package=info['name'])
+                        changed |= entry['sha256'] != spec['desktop_hash']
                         entry['sha256']=spec['desktop_hash']
                     except Exception as error:errors.append(str(error))
-            atomic_json(container_file,records)
+            if changed:
+                atomic_json(container_file,records)
         except BlockingIOError:
             errors.append('Container launchers were not migrated because another package operation is active. Close it and run the user installer again.')
         finally:

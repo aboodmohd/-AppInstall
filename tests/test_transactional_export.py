@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import container_backend as backend
+import diagnostics_core
 import launch_monitor
 
 
@@ -172,8 +173,6 @@ class TransactionalExportTests(unittest.TestCase):
         self.assertEqual(os.waitstatus_to_exitcode(status), 73)
         self.assertTrue(self.path.exists())
         self.assertIn('rpm:opencode', launch_monitor.registry())
-        self.engine.file.unlink()
-        (launch_monitor.data_root()/'launchers.json').unlink()
         self.engine.close()
         with patch.object(backend.Engine, 'enter', side_effect=self.enter):
             recovered = backend.Engine()
@@ -189,7 +188,39 @@ class TransactionalExportTests(unittest.TestCase):
         before = self.path.read_bytes()
         self.engine.close()
         with patch.object(backend.Engine, '_installed_version', return_value='3.0-1'):
-            with self.assertRaisesRegex(RuntimeError, 'version could not be verified'):
-                backend.Engine()
+            recovered = backend.Engine()
+        self.addCleanup(recovered.close)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(launch_monitor.registry(), {})
+        self.assertEqual(recovered.registry['rpm:opencode']['status'], 'needs-repair')
+        self.assertTrue(Path(recovered.registry['rpm:opencode']['export_quarantine']).is_file())
+        self.assertFalse(recovered._export_journal.exists())
+        other = dict(self.info, name='other')
+        recovered.registry['rpm:other'] = dict(other, exports=[])
+        recovered.enter = lambda *_: b''
+        recovered.uninstall('rpm:other')
+        self.assertNotIn('rpm:other', recovered.registry)
+
+    def test_manager_repair_uses_persisted_transaction_records(self):
+        self.export()
+        self.engine.close()
+        with patch.object(backend.Engine, 'ensure') as ensure, \
+                patch.object(backend.Engine, 'enter', side_effect=self.enter), \
+                patch.object(diagnostics_core, 'start_container'):
+            self.assertIn('healthy', diagnostics_core.repair_container('rpm:opencode'))
+            self.assertEqual(ensure.call_args.args[0]['kind'], 'rpm')
+            self.assertIn('re-exported', diagnostics_core.repair_export('rpm:opencode'))
+
+    def test_synchronize_does_not_rewrite_transactional_launcher(self):
+        self.export()
+        spec = launch_monitor.registry()['rpm:opencode']
+        script = Path(spec['standalone_launcher'])
+        script.unlink()
+        desktop = self.path.read_bytes()
+        registry = self.engine.file.read_bytes()
+        self.engine.close()
+        launch_monitor.synchronize()
+        self.assertEqual(launch_monitor.registry()['rpm:opencode'], spec)
+        self.assertEqual(self.path.read_bytes(), desktop)
+        self.assertEqual(self.engine.file.read_bytes(), registry)
+        self.assertFalse(script.exists())

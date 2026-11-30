@@ -189,13 +189,23 @@ journals, a failed desktop publication, and process exit between registry
 writes with both registries subsequently missing. It uses disposable XDG
 profiles and mocked container responses. Separately, DNF installed the
 genuine OpenCode RPM in an ephemeral Fedora 44 Podman container and RPM
-confirmed ownership of the original desktop entry and executable. That
-probe did not launch OpenCode or exercise AppInstall's Distrobox lifecycle.
+confirmed ownership of the original desktop entry and executable. With
+native queries passed through a disposable Podman adapter, the production
+backend refused an untracked launcher, recovered after the launcher was
+moved aside, skipped reinstall, removed OpenCode, and preserved a dangling
+Wildcard symlink. Debian 13 `xterm` passed native install, reinstall and
+removal; a separate adapter run passed AppInstall export, unchanged
+re-export and removal. Neither probe exercised the KDE GUI or Distrobox
+launch transport.
 
 The first independent review of the implementation flagged concurrent
 replacement, legacy maintenance and replay identity. The no-clobber path,
-transactional record routing and replay revalidation address those paths in
-the working tree; final independent verification is still required. GUI
+transactional record routing and replay revalidation addressed those paths.
+The follow-up found that stale journals blocked unrelated apps and that
+manager repair looked for the wrong field in the launch registry. The
+implementation now preserves conflicting journals in a quarantine file and
+marks the affected record for repair; manager repair uses the container
+record for package metadata. Final independent verification is still required. GUI
 argument parity, the complete real lifecycle matrix, and a final ARM64 and
 artifact run are not established by the focused tests.
 

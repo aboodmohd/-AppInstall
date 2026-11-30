@@ -84,7 +84,10 @@ def reexport(key):
     engine=Engine()
     try:
         info=engine.registry[key]
-        start_container(key)
+        if key in monitor.registry():
+            start_container(key)
+        else:
+            engine.enter(info, ['true'])
         if not info.get('desktop'):raise RuntimeError('No primary desktop entry is recorded.')
         info['exports']=engine.export(info,info['desktop']);info['status']='installed';engine.save()
         return 'The container application was re-exported.'
@@ -98,21 +101,24 @@ def repair_container(key):
     validates the enabled package sources. Returns a status message.
     """
     spec = monitor.registry()[key]
-    if spec['kind'] not in ('deb', 'rpm'):
+    if spec.get('format') not in ('deb', 'rpm'):
         raise RuntimeError('Container repair is only supported for DEB/RPM applications.')
     from container_backend import Engine
     engine = Engine()
     try:
-        engine.ensure(spec)
-        return 'Container '+spec['container']+' is healthy.'
+        record = engine.registry.get(key, {})
+        if record.get('kind') != spec['format'] or record.get('container') != spec.get('container'):
+            raise RuntimeError('The container package record could not be verified.')
+        engine.ensure(record)
+        return 'Container '+record['container']+' is healthy.'
     finally:
         engine.close()
 
 
 def repair_export(key):
     """Re-export the application launcher for a deb/rpm app."""
-    spec = monitor.registry()[key]
-    if spec['kind'] not in ('deb', 'rpm'):
+    spec = monitor.registry().get(key, {})
+    if spec.get('format', key.partition(':')[0]) not in ('deb', 'rpm'):
         raise RuntimeError('Launcher re-export is only supported for DEB/RPM applications.')
     return reexport(key)
 
