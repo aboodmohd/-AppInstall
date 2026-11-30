@@ -1,7 +1,0 @@
-#!/bin/sh
-monitor=/home/abood/Projects/AppInstall-collision-fix/launch_monitor.py
-registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"
-if [ -f "$monitor" ] && [ -f "$registry" ] && grep -Fq appimage:60b24ec5bbf04d5ea64a0f41f60a2cc3 "$registry"; then
-  exec /usr/bin/python3 "$monitor" --launch appimage:60b24ec5bbf04d5ea64a0f41f60a2cc3 -- "$@"
-fi
-exec '/tmp/tmp1snhjyc_/Applications/.appinstall-6eg7242d/Same Name.AppImage' "$@"
