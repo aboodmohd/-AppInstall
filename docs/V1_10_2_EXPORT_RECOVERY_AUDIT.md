@@ -85,6 +85,11 @@ all reproduced and corrected:
   absent and `command()` raised `RuntimeError`; `_installed_version()` now
   catches it and validates the single-line version output.
 
+The full suite briefly segfaulted in shiboken during interpreter shutdown:
+`QmlManagerBase` left bridge wrappers to garbage collection after the test
+application had finished. The teardown now deletes the bridge and anchor while
+the `QApplication` is still alive; 852 tests then pass without disabling GC.
+
 ## Regression tests
 
 `tests/test_containers.py` now covers: broken symlink export, partial-export
