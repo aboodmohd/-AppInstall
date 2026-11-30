@@ -1,6 +1,6 @@
 _repair_desktop_entries() {
   getent passwd | awk -F: '$3 >= 1000 && $7 !~ /(nologin|false)$/' |
-  while IFS=: read -r user _ _ _ home _; do
+  while IFS=: read -r user _ _ _ _ home _; do
     [ -n "$user" ] && [ -d "$home" ] || continue
     runuser -u "$user" -- env XDG_DATA_HOME="$home/.local/share" \
       python3 /usr/lib/abood-appinstall/install_mode.py \
@@ -8,5 +8,21 @@ _repair_desktop_entries() {
   done
 }
 
-post_install() { _repair_desktop_entries; }
-post_upgrade() { _repair_desktop_entries; }
+_migrate_launchers() {
+  getent passwd | awk -F: '$3 >= 1000 && $7 !~ /(nologin|false)$/' |
+  while IFS=: read -r user _ _ _ _ home _; do
+    [ -n "$user" ] && [ -d "$home" ] || continue
+    runuser -u "$user" -- env XDG_DATA_HOME="$home/.local/share" \
+      XDG_STATE_HOME="$home/.local/state" python3 \
+      /usr/lib/abood-appinstall/launch_monitor.py --migrate-standalone \
+      >/dev/null 2>&1 || true
+  done
+}
+
+post_install() { _repair_desktop_entries; _migrate_launchers; }
+post_upgrade() { _repair_desktop_entries; _migrate_launchers; }
+
+pre_remove() {
+  [ -x /usr/lib/abood-appinstall/detach-native-launchers.sh ] || return 0
+  /usr/lib/abood-appinstall/detach-native-launchers.sh || true
+}

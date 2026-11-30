@@ -128,6 +128,82 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(path.is_symlink())
         self.assertEqual(m.desktop_values(path.read_text())['Name'], 'Updated')
 
+    def test_detach_retry_is_idempotent(self):
+        path = self.root/'retry.desktop'
+        path.write_text('[Desktop Entry]\nName=Retry App\nExec=/bin/true %U\n')
+        m.wrap_desktop('test:retry', path, 'test')
+        first = m.restore_launchers(preserve_records=True)
+        self.assertEqual(first['restored'], ['Retry App'])
+        second = m.restore_launchers(preserve_records=True)
+        self.assertEqual(second['skipped_modified'], [])
+
+    def test_missing_registry_recovers_launchers_from_backups(self):
+        path = self.root/'data/applications/lost.desktop'
+        path.parent.mkdir(parents=True)
+        path.write_text('[Desktop Entry]\nName=Lost App\nExec=/bin/true %U\n')
+        m.wrap_desktop('test:lost', path, 'test')
+        (m.data_root()/'launchers.json').unlink()
+        result = m.restore_launchers(preserve_records=True)
+        self.assertEqual(result['restored'], ['Lost App'])
+        self.assertEqual(m.desktop_values(path.read_text())['Exec'], '/bin/true %U')
+
+    def test_extracted_appimage_restores_runner_environment(self):
+        root = self.root/'data/applications'
+        root.mkdir(parents=True, exist_ok=True)
+        path = root/'extracted.desktop'
+        path.write_text('[Desktop Entry]\nName=Extracted\nExec=/bin/true %U\n')
+        fallback = self.root/'Applications'/'appdir'
+        fallback.mkdir(parents=True)
+        (fallback/'AppRun').write_text('#!/bin/sh\nexit 0\n')
+        manifest = self.root/'data/appinstall/extracted.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'target': str(self.root/'app.AppImage'),
+                                        'fallback': str(fallback), 'args': []}))
+        m.wrap_desktop('appimage:extracted', path, 'appimage',
+                       manifest=str(manifest))
+        m.restore_launchers(preserve_records=True)
+        text = path.read_text()
+        self.assertIn('Env=APPDIR='+str(fallback), text)
+        self.assertIn('Env=APPIMAGELAUNCHER_DISABLE=1', text)
+        self.assertIn('Path='+str(fallback), text)
+
+    def test_failed_monitored_launch_is_not_retried_automatically(self):
+        spec = self.spec("import sys; sys.exit(7)")
+        result = m.monitor(spec, notify=False, startup=0.5)
+        self.assertIn(result['status'], ('failed', 'exited_after_startup_unverified'))
+        self.assertEqual(len(m.history(spec['key'])), 1)
+
+    def test_legacy_monitored_launcher_migrates_and_customized_is_skipped(self):
+        import hashlib
+        root = self.root/'data/applications'
+        root.mkdir(parents=True, exist_ok=True)
+        legacy = root/'legacy.desktop'
+        legacy.write_text('[Desktop Entry]\nName=Legacy\nExec=/bin/echo LEGACY %U\n')
+        spec = m.wrap_desktop('appimage:legacy', legacy, 'appimage')
+        # Recreate the v1.10.0 direct-monitor Exec while keeping our hash.
+        old_exec = ('Exec='+m.desktop_quote(sys.executable)+' '+
+                    m.desktop_quote(ROOT/'launch_monitor.py')+
+                    ' --launch "appimage:legacy" -- %U')
+        text = '\n'.join(old_exec if l.startswith('Exec=') else l
+                         for l in legacy.read_text().splitlines())+'\n'
+        legacy.write_text(text)
+        spec['desktop_hash'] = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        m.update_registry('appimage:legacy', spec)
+        custom = root/'custom.desktop'
+        custom.write_text('[Desktop Entry]\nName=Custom\nExec=/bin/echo CUSTOM %U\n')
+        custom_spec = m.wrap_desktop('appimage:custom', custom, 'appimage')
+        custom_exec = ('Exec='+m.desktop_quote(sys.executable)+' '+
+                       m.desktop_quote(ROOT/'launch_monitor.py')+
+                       ' --launch "appimage:custom" -- %U')
+        custom_text = '\n'.join(custom_exec if l.startswith('Exec=') else l
+                                for l in custom.read_text().splitlines())+'\n'
+        custom.write_text(custom_text.replace('Name=Custom', 'Name=Renamed'))
+        result = m.migrate_standalone_launchers()
+        self.assertIn('Legacy', result['migrated'])
+        self.assertIn('Custom', result['skipped'])
+        self.assertIn('/launchers/', m.desktop_values(legacy.read_text())['Exec'])
+        self.assertNotIn('/launchers/', m.desktop_values(custom.read_text())['Exec'])
+
     def test_incomplete_registry_record_does_not_abort_uninstall(self):
         path = self.root/'broken.desktop'
         path.write_text('[Desktop Entry]\nName=Broken\nExec=true\n')
@@ -286,7 +362,12 @@ class MonitorTests(unittest.TestCase):
     def test_desktop_actions_and_metadata_preserved(self):
         path=self.root/'a.desktop';path.write_text('[Desktop Entry]\nType=Application\nName=Example\nIcon=example\nCategories=Development;\nExec=true %U\nPath=/missing\nTryExec=/missing\nActions=New;\n[Desktop Action New]\nName=New\nExec=true --new %u\n')
         spec=m.wrap_desktop('test:actions',path,'test')
-        text=path.read_text();self.assertIn('Categories=Development;',text);self.assertIn('--action',text)
+        text=path.read_text();self.assertIn('Categories=Development;',text)
+        import shlex
+        exes=[line[5:] for line in text.splitlines() if line.startswith('Exec=')]
+        self.assertEqual(len(exes),2)
+        action_script=Path(shlex.split(exes[1])[0].strip('"'))
+        self.assertIn('--action New', action_script.read_text())
         self.assertEqual(spec['cwd'],'/missing');self.assertIn('TryExec=/missing',text);self.assertEqual(spec['actions']['New'],'true --new %u')
 
     def test_upgrade_skips_stale_appimage_manifest_without_deleting_launcher(self):

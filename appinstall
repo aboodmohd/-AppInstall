@@ -10,7 +10,7 @@
 set -u
 IFS=$'\n\t'
 
-VERSION="1.10.0"
+VERSION="1.10.1"
 _repair_desktop_launcher() {
   local marker
   marker="$(dirname -- "$(realpath -- "$0")")/install_mode.py"
@@ -587,6 +587,7 @@ main() {
     [ -f "$monitor" ] || monitor="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launch_monitor.py"
     if [ -f "$monitor" ] && python3 "$monitor" --help 2>/dev/null | grep -q -- '--migrate-flatpak'; then
       python3 "$monitor" --migrate-flatpak >/dev/null 2>&1 || true
+      python3 "$monitor" --migrate-standalone >/dev/null 2>&1 || true
     fi
     if [ "$USE_WIDGETS" -eq 1 ]; then
       manager="$(dirname -- "$(realpath -- "$0")")/manager.py"

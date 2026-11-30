@@ -5,6 +5,7 @@ import io
 import sys
 import json
 import os
+import shlex
 import struct
 from pathlib import Path
 import subprocess
@@ -161,7 +162,7 @@ class AppImageTests(unittest.TestCase):
                 # old manifest, launcher and payload must survive together.
                 real_replace = Path.replace
                 def fail_launcher(path, target):
-                    if path.parent == entry.parent and path.suffix == '.new':
+                    if path.parent == entry.parent and path.suffix == '.tmp':
                         raise OSError(errno.ENOSPC, 'simulated full filesystem')
                     return real_replace(path, target)
                 with patch.object(Path, 'replace', fail_launcher):
@@ -394,7 +395,11 @@ exit "$result"
             self.assertEqual(text.count('\nActions='), 0)
             self.assertNotIn('\nExec=/bin/false', text)
             self.assertIn('StartupWMClass=example', text)
-            self.assertIn('launch_monitor.py', backend.desktop(launcher)['Exec'])
+            exec_value = backend.desktop(launcher)['Exec']
+            launcher_script = Path(shlex.split(exec_value)[0].strip('"'))
+            self.assertTrue(launcher_script.is_file())
+            self.assertIn('launch_monitor.py', launcher_script.read_text())
+            self.assertIn('download.AppImage', launcher_script.read_text())
 
     def test_passive_metadata_ignores_symlinks_outside_appdir(self):
         with tempfile.TemporaryDirectory() as temp:

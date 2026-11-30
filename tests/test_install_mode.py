@@ -9,6 +9,15 @@ import install_mode as mode
 
 
 class InstallModeTests(unittest.TestCase):
+    def test_native_detection_is_memoized_per_process(self):
+        mode.native_installation.cache_clear()
+        with patch.object(mode, 'owner', return_value='abood-appinstall') as owner, \
+             patch.object(Path, 'is_file', return_value=True):
+            self.assertTrue(mode.native_installation())
+            self.assertTrue(mode.native_installation())
+        self.assertEqual(owner.call_count, 1)
+        mode.native_installation.cache_clear()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

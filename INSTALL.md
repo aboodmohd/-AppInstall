@@ -58,6 +58,15 @@ cd -- -AppInstall
 bash ./install-user.sh
 ```
 
+Managed application launchers are standalone scripts under
+`~/.local/share/appinstall/launchers/`. They need Python 3 (the system
+`/usr/bin/python3` is used when available) and the application's own runtime:
+Flatpak for Flatpak apps, Podman and Distrobox for container DEB/RPM apps,
+FUSE 2 or an extracted AppImage directory for AppImages. Qt/PySide6 is only
+required for AppInstall's own manager UI. Removing AppInstall's program files
+does not remove managed applications or their launchers; native package
+removal additionally detaches any older monitored launchers before deletion.
+
 The portable route is user-local. Uninstall it using
 `~/.local/bin/abood-appinstall-uninstall`, not `sudo dnf/pacman/apt remove`.
 It warns and requests interactive permission if a native AppInstall is

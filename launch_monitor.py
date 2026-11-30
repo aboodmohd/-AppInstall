@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -52,6 +53,51 @@ def registry():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def recover_registry_from_backups():
+    """Rebuild lost records from preserved launcher metadata and backups.
+
+    Detached launchers keep X-AppInstall-LaunchID and the original text is
+    stored in the private backup at install time, so a missing registry need
+    not abandon them. Only AppInstall-marked launchers are considered.
+    """
+    root = Path(os.environ.get('XDG_DATA_HOME',
+                               Path.home()/'.local/share'))/'applications'
+    if not root.is_dir():
+        return 0
+    recovered = 0
+    for path in root.glob('*.desktop'):
+        if path.is_symlink():
+            continue
+        try:
+            values = desktop_values(path.read_text())
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        key = values.get('X-AppInstall-LaunchID', '')
+        if not key:
+            continue
+        backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
+        if backup.is_file():
+            original = backup.read_text()
+            command = desktop_values(original).get('Exec', '')
+        else:
+            # AppImage launchers retain the original command in the entry
+            # itself, so a lost backup need not abandon a wrapped launcher.
+            command = values.get('X-AppInstall-Exec', '')
+            if not command:
+                continue
+            original = re.sub(r'^Exec=.*$', lambda _: 'Exec='+command,
+                              path.read_text(), flags=re.MULTILINE)
+        spec = dict(key=key, name=values.get('Name', key), format='recovered',
+                    desktop=str(path), original_text=original,
+                    desktop_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    command=command, cwd='',
+                    icon=values.get('Icon', ''), terminal=False, actions={},
+                    backup=str(backup))
+        update_registry(key, spec)
+        recovered += 1
+    return recovered
+
+
 def update_registry(key, value=None):
     root = data_root(); root.mkdir(parents=True, exist_ok=True)
     with (root/'launchers.lock').open('a') as lock:
@@ -75,7 +121,7 @@ def desktop_quote(value, fields=False):
     result = str(value).replace('\\','\\\\')
     for char in ('"','`','$'):
         result = result.replace(char,'\\'+char)
-    result=result.replace('\\','\\\\').replace('\n',r'\n').replace('\t',r'\t').replace('\r',r'\r')
+    result=result.replace('\n',r'\n').replace('\t',r'\t').replace('\r',r'\r')
     return '"'+(result if fields else result.replace('%','%%'))+'"'
 
 
@@ -165,6 +211,10 @@ def wrap_desktop(key, path, format, **extra):
     old = registry().get(key)
     if meta.get('X-AppInstall-LaunchID') == key:
         if not old: raise RuntimeError('The monitored launcher has lost its registry record.')
+        script = old.get('standalone_launcher', '')
+        if script and not Path(script).is_file():
+            standalone_launcher(old)
+            rewrite_launcher(old)
         return old
     actions = {}
     parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -195,6 +245,62 @@ def wrap_desktop(key, path, format, **extra):
     return registry()[key]
 
 
+
+def standalone_launcher(spec, action=None):
+    """Write a self-contained launcher that works without AppInstall files.
+
+    The script prefers the monitored helper while it exists and otherwise
+    executes the originally recorded command directly. It lives in the
+    user-owned launchers directory, never in AppInstall program files.
+    """
+    root = data_root()/'launchers'
+    if root.is_symlink():
+        raise RuntimeError('The launcher directory is a symbolic link and cannot be used safely.')
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(root, 0o700)
+    digest_key = spec['key'] + (('\0' + action) if action else '')
+    path = root/(hashlib.sha256(digest_key.encode()).hexdigest()+'.sh')
+    command = spec.get('command') or desktop_values(spec['original_text']).get('Exec', '')
+    try:
+        tokens = shlex.split(command)
+    except ValueError as error:
+        raise RuntimeError('Cannot preserve an invalid launcher command: '+str(error)) from error
+    tokens = [re.sub(r'%(?:[fFuUdDnNickvm])', '', token) for token in tokens]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        raise RuntimeError('The managed launcher has no command to preserve.')
+    env_lines = []
+    manifest = Path(spec.get('manifest', ''))
+    if manifest.is_file():
+        try:
+            details = json.loads(manifest.read_text())
+            appdir = details.get('fallback', '')
+            if appdir and (Path(appdir)/'AppRun').is_file():
+                env_lines = ['export APPIMAGELAUNCHER_DISABLE=1',
+                             'export APPDIR='+shlex.quote(str(appdir)),
+                             'export APPIMAGE='+shlex.quote(str(details.get('target',''))),
+                             'cd '+shlex.quote(str(appdir))]
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+    monitor = str(Path(__file__).resolve())
+    lines = ['#!/bin/sh'] + env_lines + [
+             'monitor='+shlex.quote(monitor),
+             'registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"',
+             'if [ -f "$monitor" ] && [ -f "$registry" ] && '
+             'grep -Fq '+shlex.quote(spec['key'])+' "$registry"; then',
+             '  exec '+shlex.quote(sys.executable)+' "$monitor" --launch '+
+             shlex.quote(spec['key'])+
+             ((' --action '+shlex.quote(action)) if action else '')+' -- "$@"',
+             'fi',
+             'exec '+' '.join(shlex.quote(token) for token in tokens)+' "$@"']
+    fd, name = tempfile.mkstemp(dir=root, prefix='.launch-', suffix='.tmp')
+    os.chmod(name, 0o700)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(lines)+'\n')
+    os.replace(name, path)
+    return path
+
+
 def rewrite_launcher(spec):
     path = Path(spec['desktop'])
     if path.is_symlink():
@@ -210,7 +316,16 @@ def rewrite_launcher(spec):
             continue
         if line.startswith('Exec=') and (section=='Desktop Entry' or section.startswith('Desktop Action ')):
             action = ' --action '+desktop_quote(section[15:]) if section.startswith('Desktop Action ') else ''
-            line='Exec='+desktop_quote(sys.executable)+' '+desktop_quote(Path(__file__).resolve())+' --launch '+desktop_quote(spec['key'])+action+' -- %U'
+            if section == 'Desktop Entry':
+                launcher = standalone_launcher(spec)
+                line = 'Exec='+desktop_quote(launcher)+' %U'
+                spec['standalone_launcher'] = str(launcher)
+            else:
+                name = section[15:]
+                action_spec = dict(spec)
+                action_spec['command'] = spec.get('actions', {}).get(name, '')
+                launcher = standalone_launcher(action_spec, action=name)
+                line = 'Exec='+desktop_quote(launcher)+' %U'
         lines.append(line)
         if line == '[Desktop Entry]':
             lines.extend(['X-AppInstall-LaunchID='+spec['key'],'DBusActivatable=false'])
@@ -552,9 +667,53 @@ def wrap_appimage(path, manifest):
     return wrap_desktop('appimage:'+ident,path,'appimage',manifest=str(manifest),command_override=command,cwd_override=info.get('working_directory',''))
 
 
+
+def migrate_standalone_launchers():
+    """Move legacy monitored launchers to standalone launchers.
+
+    Only entries whose bytes still match our recorded hash are rewritten;
+    user-customized entries are reported and left untouched.
+    """
+    migrated, skipped = [], []
+    if not registry():
+        recover_registry_from_backups()
+    for key, spec in list(registry().items()):
+        try:
+            if not isinstance(spec, dict) or 'original_text' not in spec:
+                continue
+            if spec.get('native_flatpak'):
+                continue
+            path = Path(spec.get('desktop', ''))
+            if not path.is_file() or path.is_symlink():
+                continue
+            name = spec.get('name', key)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != spec.get('desktop_hash'):
+                skipped.append(name)
+                continue
+            current = desktop_values(path.read_text())
+            original = desktop_values(spec['original_text'])
+            for field in ('Name', 'Icon', 'Comment', 'Categories',
+                          'TryExec', 'StartupWMClass'):
+                if current.get(field) != original.get(field):
+                    skipped.append(name)
+                    break
+            else:
+                script = spec.get('standalone_launcher', '')
+                if script and Path(script).is_file() and str(script) in current.get('Exec',''):
+                    continue
+                rewrite_launcher(spec)
+                migrated.append(name)
+        except (OSError, ValueError, RuntimeError, AttributeError, TypeError,
+                configparser.Error):
+            skipped.append(spec.get('name', key) if isinstance(spec, dict) else key)
+    return dict(migrated=migrated, skipped=skipped)
+
+
 def synchronize():
     """Adopt only launchers backed by existing AppInstall ownership evidence."""
     errors=[]
+    migration = migrate_standalone_launchers()
+    errors.extend('Skipped customized launcher: '+name for name in migration['skipped'])
     container_file=data_root()/'containers/registry.json'
     if container_file.exists():
         lock=(container_file.parent/'operation.lock').open('a')
@@ -598,6 +757,8 @@ def synchronize():
 def restore_launchers(preserve_records=False):
     """Explicit rollback: restore only files still matching our managed hash."""
     restored=[];skipped=[]
+    if not registry():
+        recover_registry_from_backups()
     container_file=data_root()/'containers/registry.json'
     lock=None
     try:
@@ -616,6 +777,13 @@ def restore_launchers(preserve_records=False):
             if spec.get('native_flatpak') or not path.is_file() or path.is_symlink():
                 continue
             if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest()!=spec.get('desktop_hash'):
+                # An already-detached launcher is the desired end state; a
+                # retry after a failed package removal must not deadlock.
+                try:
+                    if desktop_values(path.read_text()).get('Exec','')==spec.get('command',''):
+                        continue
+                except (OSError, UnicodeError, configparser.Error):
+                    pass
                 skipped.append(spec['name']);continue
             text = spec['original_text']
             if preserve_records and spec['format'] == 'appimage':
@@ -625,6 +793,22 @@ def restore_launchers(preserve_records=False):
                 if cwd and not any(char in cwd for char in '\r\n'):
                     text = text.replace('[Desktop Entry]\n',
                                         '[Desktop Entry]\nPath='+cwd.replace('\\', '\\\\')+'\n', 1)
+                # Extracted AppImages need the environment their runner sets.
+                manifest = Path(spec.get('manifest', ''))
+                if manifest.is_file():
+                    try:
+                        details = json.loads(manifest.read_text())
+                        root = details.get('fallback', '')
+                        if root and (Path(root)/'AppRun').is_file():
+                            env = ('Env=APPIMAGELAUNCHER_DISABLE=1\n'
+                                   'Env=APPDIR='+root+'\n'
+                                   'Env=APPIMAGE='+str(details.get('target',''))+'\n'
+                                   'Path='+root+'\n')
+                            if 'Env=APPDIR=' not in text:
+                                text = text.replace('[Desktop Entry]\n',
+                                                    '[Desktop Entry]\n'+env, 1)
+                    except (OSError, ValueError):
+                        pass
             if preserve_records and spec['format'] == 'flatpak':
                 appid = spec.get('appid', '')
                 from package_meta import APPID_PATTERN
@@ -646,7 +830,11 @@ def restore_launchers(preserve_records=False):
                     if isinstance(entry, dict) and entry.get('path')==str(path):
                         entry['sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
                         changed_container_exports = True
-            if not preserve_records:
+            if preserve_records:
+                # Keep the record stable across retries and package removal.
+                spec['desktop_hash']=hashlib.sha256(path.read_bytes()).hexdigest()
+                update_registry(key,spec)
+            else:
                 update_registry(key,None)
             restored.append(spec['name'])
         if changed_container_exports:
@@ -750,8 +938,12 @@ if __name__=='__main__':
     parser.add_argument('--restore-launchers',action='store_true');parser.add_argument('--forget');parser.add_argument('--launch');parser.add_argument('--action');parser.add_argument('--adopt-flatpak')
     parser.add_argument('--detach-launchers', action='store_true')
     parser.add_argument('--migrate-flatpak', action='store_true')
+    parser.add_argument('--migrate-standalone', action='store_true')
     parser.add_argument('files',nargs='*');args=parser.parse_args()
-    if args.migrate_flatpak:
+    if args.migrate_standalone:
+        result = migrate_standalone_launchers()
+        print(json.dumps(result, indent=2))
+    elif args.migrate_flatpak:
         result = migrate_flatpak_launchers()
         for name in result['migrated']:
             print('Migrated Flatpak launcher: '+name)

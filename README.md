@@ -161,6 +161,20 @@ on every Linux distribution, libc, architecture or desktop session.
 For portable removal run `~/.local/bin/abood-appinstall-uninstall`; the
 installer preserves managed packages and user data.
 
+### Application independence (v1.10.1)
+
+Applications installed or adopted through AppInstall use standalone per-app
+launcher scripts stored in the user's own AppInstall data directory. They keep
+launch monitoring while AppInstall is installed and run the originally recorded
+command when AppInstall's program files or registry are absent. Existing
+monitored launchers are migrated automatically; customized desktop entries are
+left untouched. Native package removal also detaches launchers before files are
+deleted. These launchers require only the application's own third-party
+runtimes — Python 3 for the launcher script, and, as applicable, Flatpak,
+Podman/Distrobox or FUSE 2. Qt/PySide6 is needed for AppInstall's own Premium
+UI, not for launching managed applications. See
+[UPGRADE.md](UPGRADE.md) and [INSTALL.md](INSTALL.md).
+
 
 **One-command installation** detects the host distribution and architecture
 (`x86_64` or `aarch64`; every other machine type is refused). Run this as your normal desktop user (not with `sudo`):

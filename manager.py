@@ -1898,8 +1898,13 @@ class ManagerWindow(QMainWindow):
             QMessageBox.warning(self, 'AppInstall', 'Launcher re-export failed: '+str(error))
 
     def _check_updates(self, manual=False):
-        if self.update_operation or self.update_tag:
+        failed_install = self.update_status.text() in (
+            'Update did not complete', 'Update installation failed: timeout')
+        if self.update_operation or (self.update_tag and not (manual and failed_install)):
             return
+        if failed_install:
+            self.update_tag = ''
+            self.updateTagChanged.emit('')
         if not manual:
             last_check = settings.read().get('last_update_check', 0)
             now = time.time()
@@ -1933,18 +1938,27 @@ class ManagerWindow(QMainWindow):
             self.update_helper, ['--desktop-update', self.update_tag])
         self.update_process.start(executable, argv)
         self.update_process.closeWriteChannel()
+        self.update_check_timeout.start()
 
     def _update_process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._update_finished(1, QProcess.ExitStatus.CrashExit)
 
     def _update_timed_out(self):
-        if self.update_operation != 'check':
+        operation = self.update_operation
+        if operation not in ('check', 'install'):
             return
         self.update_operation = ''
         self.update_check_button.setEnabled(True)
         self.update_button.setEnabled(True)
         terminate_update_tree(self.update_process)
+        if operation == 'install':
+            self.update_status.setText('Update installation failed: timeout')
+            self._show_update_details(
+                'Update installation timed out',
+                'The AppInstall update did not finish within 150 seconds. '
+                'The process was stopped; you can try again.')
+            return
         self.update_status.setText('Update check failed: timeout')
         if self.update_manual:
             self._show_update_details(

@@ -1225,6 +1225,26 @@ class BridgeUpdateTests(QmlManagerBase):
         self.process.kill.assert_called_once_with()
         self.assertEqual(self.bridge._update_operation, '')
 
+    def test_manual_recheck_after_failed_install(self):
+        self.bridge._update_tag = 'v9.9.9'
+        self.bridge._update_status = 'Update did not complete'
+        self.process.start.reset_mock()
+        self.bridge.checkUpdates(True)
+        self.assertEqual(self.bridge._update_tag, '')
+        self.process.start.assert_called_once()
+
+    def test_install_update_has_a_timeout_and_recovers(self):
+        self.bridge._update_tag = 'v9.9.9'
+        self.bridge.installUpdate()
+        self.assertTrue(self.bridge._update_timeout.isActive())
+        self.assertEqual(self.bridge._update_operation, 'install')
+        self.process.kill = Mock()
+        with patch.object(self.bridge, '_show_update_details'):
+            self.bridge._update_timed_out()
+        self.assertEqual(self.bridge._update_status,
+                         'Update installation failed: timeout')
+        self.assertEqual(self.bridge._update_operation, '')
+
     def test_manual_check_failure_shows_details(self):
         self.process.readAll.return_value = QtCore.QByteArray(b'boom\n')
         self.bridge.checkUpdates(True)
@@ -1497,6 +1517,8 @@ class QmlMenuBarTests(QmlManagerBase):
         self.assertIn('onTriggered: aboutDialog.open()', qml)
         self.assertIn('Qt.openUrlExternally(', qml)
         self.assertNotIn('title: qsTr("File")', qml)
+        # Qt menus render a single & as a mnemonic underline; escape it.
+        self.assertIn('title: qsTr("Tools && diagnostics")', qml)
 
 
 class QmlDiscoverTests(QmlManagerBase):
@@ -1866,6 +1888,26 @@ class InventoryLoadTests(QmlManagerBase):
     def test_load_failure_reports_in_status(self):
         self.bridge._load_failed('registry unreadable')
         self.assertIn('Could not load inventory', self.bridge._status_text)
+
+    def test_overlapping_refresh_does_not_replace_running_loader(self):
+        import time
+        class SlowLoader(QtCore.QThread):
+            done = QtCore.Signal(list)
+            failed = QtCore.Signal(str)
+            def run(self):
+                time.sleep(1.5)
+        created = []
+        def factory(*args):
+            loader = SlowLoader(*args)
+            created.append(loader)
+            return loader
+        with patch.object(manager, 'InventoryLoader', side_effect=factory):
+            self.bridge.refresh()
+            first = self.bridge._loader
+            self.bridge.refresh()
+            self.assertIs(self.bridge._loader, first)
+            self.assertTrue(self.bridge._refresh_pending)
+            first.wait(4000)
 
 
 class QmlInteractionTests(QmlManagerBase):

@@ -53,6 +53,13 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(Path(info['file']).read_bytes(),payload); self.assertIn('spaces',info['source'])
     def test_deb_icon(self):
         info=self.inspect(deb(files={'./usr/share/pixmaps/example.png':b'icon'})); self.assertEqual(Path(info['icon']).read_bytes(),b'icon')
+    def test_deb_icon_cache_reuses_cached_preview(self):
+        payload=deb(files={'./usr/share/pixmaps/example.png':b'icon'})
+        first=self.inspect(payload,'cached.deb')
+        self.assertEqual(Path(first['icon']).read_bytes(),b'icon')
+        second=self.inspect(payload,'cached.deb')
+        self.assertEqual(second['icon'],first['icon'])
+
     def test_rpm_metadata(self):
         with patch.object(c,'archive',return_value=b'./usr/share/applications/example.desktop\n'):
             info=self.inspect(rpm(),'example.rpm')
