@@ -30,7 +30,7 @@ source=('install.sh'
         'result_ui.py'
         'package_meta.py'
         'install_mode.py'
-        'tools/detach_native_launchers.sh'
+        'detach_native_launchers.sh'
         'appinstall.install'
         'qt_compat.py'
         'ui_style.py'
@@ -169,7 +169,7 @@ package() {
     install -Dm0644 "$srcdir/confirm.py" "$pkgdir/usr/lib/$pkgname/confirm.py"
     install -Dm0644 "$srcdir/package_meta.py" "$pkgdir/usr/lib/$pkgname/package_meta.py"
     install -Dm0644 "$srcdir/install_mode.py" "$pkgdir/usr/lib/$pkgname/install_mode.py"
-    install -Dm0755 "$srcdir/tools/detach_native_launchers.sh" "$pkgdir/usr/lib/$pkgname/detach-native-launchers.sh"
+    install -Dm0755 "$srcdir/detach_native_launchers.sh" "$pkgdir/usr/lib/$pkgname/detach-native-launchers.sh"
     install -Dm0644 "$srcdir/qt_compat.py" "$pkgdir/usr/lib/$pkgname/qt_compat.py"
     install -Dm0644 "$srcdir/ui_style.py" "$pkgdir/usr/lib/$pkgname/ui_style.py"
     install -Dm0644 "$srcdir/settings.py" "$pkgdir/usr/lib/$pkgname/settings.py"
