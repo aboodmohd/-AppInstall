@@ -90,17 +90,24 @@ The full suite briefly segfaulted in shiboken during interpreter shutdown:
 application had finished. The teardown now deletes the bridge and anchor while
 the `QApplication` is still alive; 852 tests then pass without disabling GC.
 
-## Live acceptance (v1.10.2 final candidate)
+## User-confirmed manual acceptance (v1.10.2 final candidate)
+
+The user reported passing all six manual OpenCode acceptance tests on their
+live CachyOS desktop: the original RPM installed through Dolphin without
+either previous error, OpenCode launched from the KDE application menu, and
+its AppInstall entry was correct.
+
+## Earlier host checks and mocked recovery
 
 With snapshot 183/186 and a verified backup, the live host was upgraded to the
 checksum-verified v1.10.2 candidate (`pacman -Qkk`: 96 files, 0 altered). The
 existing OpenCode package was confirmed installed in `fedora-apps`
-(`opencode-2.4.3-1.x86_64`) before any change. Re-running the production
-export path with the exact shipped files:
+(`opencode-2.4.3-1.x86_64`) before any change. The recovery exercise used the
+shipped backend on the host filesystem with mocked `Engine.enter` responses:
 
 - status changed `needs-repair` → `installed`, exports `[]` → 1;
-- no `dnf`/reinstall command was issued — the exact installed version was
-  detected and only the existing launcher was adopted;
+- the mock recorded no `dnf`/reinstall command when it reported the exact
+  installed version;
 - the recovered launcher points to a standalone script whose fallback is
   `/usr/bin/distrobox-enter -n fedora-apps -- /opt/OpenCode/ai.opencode`;
 - opening that desktop launcher produced a running monitored launch
@@ -122,16 +129,24 @@ forced failure.
 |---|---:|
 | metadata refresh (`dnf makecache`) | 14.4 s |
 | transaction preview (`dnf --assumeno install hello`) | 3.4 s |
-| dependency resolution (weak deps disabled) | 3.4 s |
 | package install (`hello`) | 2.8 s |
 | installed version check (`rpm -q`) | 0.014 s |
 | container start (`podman start`) | 0.078 s |
 | container query (`podman exec rpm -q`) | 0.34 s |
 
-The installed-version check therefore avoids a ~2.8 s install transaction on
-retry. No repeated metadata refresh was introduced; preview and resolution
-remain separate explicit operations, with no security or confirmation bypass.
-Progress messages already describe validation, installation and export steps.
+These are individual measurements, not an OpenCode before/after comparison.
+Preview includes dependency resolution; there is no separate measured
+resolution time or verified cold-start time. The matching-version retry
+skips a package-manager transaction, but no end-to-end speedup was measured.
+
+## Open ownership review
+
+When no installed-file list is available, `_verified_generated()` still
+accepts an absolute executable path based on command shape. Even with that
+list, membership does not verify the package desktop entry's original
+command and arguments. Recovery also uses icon-name matching, which does not
+by itself prove ownership. Manual OpenCode acceptance does not close these
+review findings.
 
 ## Regression tests
 
