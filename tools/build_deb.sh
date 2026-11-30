@@ -37,6 +37,6 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
   [ -x /usr/lib/abood-appinstall/detach-native-launchers.sh ] &&
     /usr/lib/abood-appinstall/detach-native-launchers.sh || true
 fi
-POSTRM
+PRERM
 chmod 0755 "$pkgdir/DEBIAN/prerm"
 dpkg-deb --root-owner-group --build "$pkgdir" "$output_dir/${pkgname}_${pkgver}-${pkgrel}_all.deb"
