@@ -164,7 +164,7 @@ class RepairTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _spec(self, key='deb:example', kind='deb'):
-        return dict(key=key, container='debian-apps-example', kind=kind,
+        return dict(key=key, container='debian-apps-example', kind=kind, format=kind,
                     name='example', file='/tmp/example.deb', sha256='abc',
                     image='docker.io/library/debian:13')
 
@@ -180,6 +180,7 @@ class RepairTests(unittest.TestCase):
             Path(os.environ['XDG_DATA_HOME']) / 'appinstall' / 'launchers.json',
             {'deb:example': spec})
         engine = self.engine()
+        engine.registry['deb:example'] = spec
         engine.ensure = Mock()
         with patch.object(c, 'Engine', return_value=engine):
             message = diagnostics_core.repair_container('deb:example')
@@ -253,10 +254,11 @@ class RepairTests(unittest.TestCase):
         engine = self.engine()
         apps = Path(os.environ['XDG_DATA_HOME']) / 'applications'
         apps.mkdir(parents=True)
-        predicted = apps / 'debian-apps-example-example.desktop'
+        predicted = apps / 'debian-apps-example.desktop'
         predicted.write_text('user-modified launcher content')
         spec = self._spec()
-        spec.update(desktop='/usr/share/applications/example.desktop',
+        spec.update(kind='deb', name='example', container='debian-apps',
+                     desktop='/usr/share/applications/example.desktop',
                     desktop_hash='stale-hash',
                     exports=[dict(path=str(predicted), sha256='stale-hash')])
         engine.registry['deb:example'] = spec

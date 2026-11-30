@@ -2,6 +2,7 @@
 """Rootless Debian/Fedora package lifecycle for AppInstall. No host package writes."""
 import configparser
 import contextvars
+import errno
 import fcntl
 import hashlib
 import io
@@ -10,12 +11,15 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from urllib.parse import urlparse
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
@@ -223,17 +227,38 @@ def validate_apt_sources(sources):
         raise RuntimeError('Container contains an unknown APT repository; review it manually before continuing.')
 
 
+class ExportConflict(RuntimeError):
+    def __init__(self, message, key=None, record=None, transaction=None):
+        super().__init__(message)
+        self.key = key
+        self.record = record
+        self.transaction = transaction
+
+
 class Engine:
     def __init__(self):
         if os.geteuid() == 0:
             raise RuntimeError('Run AppInstall as your normal user; containers must be rootless.')
-        self.root = state_dir(); self.root.mkdir(parents=True,exist_ok=True)
+        from launch_monitor import export_directory, read_export_file
+        self.root = state_dir()
         self.file = self.root/'registry.json'
-        lock_fd = os.open(self.root/'operation.lock',
-                          os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with export_directory(self.root, create=True) as directory:
+            lock_fd = os.open('operation.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                              0o600, dir_fd=directory)
         self.lock = os.fdopen(lock_fd, 'w')
-        fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.registry = json.loads(self.file.read_text()) if self.file.exists() else {}
+        try:
+            fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.registry = json.loads(read_export_file(self.file))
+            except FileNotFoundError:
+                self.registry = {}
+            try:
+                self._resume_export()
+            except ExportConflict as conflict:
+                self._quarantine_export(conflict)
+        except BaseException:
+            self.close()
+            raise
         for record in self.registry.values():
             if not isinstance(record, dict):
                 continue
@@ -245,10 +270,8 @@ class Engine:
         self.lock.close()
 
     def save(self):
-        fd, name = tempfile.mkstemp(dir=self.file.parent, prefix='.registry-', suffix='.tmp')
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(self.registry, handle, indent=2)
-        os.replace(name, self.file)
+        from launch_monitor import atomic_json
+        atomic_json(self.file, self.registry)
 
     def enter(self, info, args):
         return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args])
@@ -435,17 +458,24 @@ class Engine:
         self.registry[key] = dict(info,status='installing',exports=(previous or {}).get('exports',[]),icons=(previous or {}).get('icons',[]))
         self.save()
         try:
+            already_installed = self._installed_version(info) == info['version']
+            if not already_installed:
+                if info['kind'] == 'deb':
+                    options, source_dir = self.apt_sources(info)
+                    try:
+                        self.apt(info, options, '--assume-yes', '--no-remove',
+                                 '--reinstall', 'install', info['file'])
+                    finally:
+                        self.enter(info, ['rm', '-rf', '--', source_dir])
+                else:
+                    self.enter(info,['sudo','dnf','--assumeyes',
+                                     'reinstall' if previous and previous.get('version') == info['version'] else 'install',
+                                     info['file']])
             if info['kind'] == 'deb':
-                options, source_dir = self.apt_sources(info)
-                try:
-                    self.apt(info, options, '--assume-yes', '--no-remove',
-                             '--reinstall', 'install', info['file'])
-                finally:
-                    self.enter(info, ['rm', '-rf', '--', source_dir])
                 files = self.enter(info,['dpkg-query','-L',info['name']]).decode().splitlines()
             else:
-                self.enter(info,['sudo','dnf','--assumeyes','reinstall' if previous and previous.get('version') == info['version'] else 'install',info['file']])
                 files = self.enter(info,['rpm','-ql',info['name']]).decode().splitlines()
+            info['installed_files'] = files
             entries = self.visible_entries(info, files)
             selected = choose(entries) if entries else None
             exports = self.export(info,selected) if selected else []
@@ -552,65 +582,307 @@ class Engine:
         except BaseException:
             key = self.key(info)
             if key in self.registry:
-                self.registry[key]['status'] = 'needs-repair'
+                record = self.registry[key]
+                record['status'] = 'needs-repair'
                 self.save()
             raise
 
-    def _export(self, info, desktop):
-        apps = Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'applications'
-        apps.mkdir(parents=True,exist_ok=True)
-        # Supported Distrobox exporter prefixes its desktop ID with the container.
-        predicted = apps/(info['container']+'-'+Path(desktop).name)
-        owned = {p['path']:p['sha256'] for p in self.registry.get(self.key(info),{}).get('exports',[])}
-        if predicted.exists() and (str(predicted) not in owned or hashlib.sha256(predicted.read_bytes()).hexdigest() != owned[str(predicted)]):
-            raise RuntimeError('An unrelated or modified launcher already exists: '+str(predicted))
-        before = {str(p):p.read_bytes() for p in apps.glob('*.desktop') if p.is_file()}
-        # Preserve icon ownership as well: exporter icons may be shared by apps.
-        iconroot = apps.parent/'icons'
-        iconbefore = {str(p):p.read_bytes() for p in iconroot.rglob('*') if p.is_file()} if iconroot.exists() else {}
+    def _installed_version(self, info):
         try:
-            self.enter(info,['distrobox-export','--app',desktop,'--export-label','none'])
-        except BaseException:
-            if predicted.exists():
-                if str(predicted) in before:
-                    predicted.write_bytes(before[str(predicted)])
-                else:
-                    predicted.unlink()
+            if info['kind'] == 'rpm':
+                value = self.enter(info, ['rpm', '-q', '--qf',
+                                          '%{VERSION}-%{RELEASE}', info['name']])
+            else:
+                value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
+                                          info['name']])
+        except (OSError, ValueError, IndexError, AttributeError, TypeError, RuntimeError):
+            return ''
+        lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]
+        if len(lines) != 1 or not re.fullmatch(r'[0-9][A-Za-z0-9._+~:^:-]{0,159}', lines[0].strip()):
+            return ''
+        return lines[0].strip()
+
+    @staticmethod
+    def _export_plan(info, desktop, source, transaction=''):
+        import launch_monitor as monitor
+        kind = info['kind']
+        package = info['name']
+        container = info['container']
+        if (kind not in SPECS or container != SPECS[kind][0]
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', package)
+                or not re.fullmatch(r'/usr/(?:local/)?share/applications/[A-Za-z0-9_.+-]+\.desktop', desktop)):
+            raise RuntimeError('Invalid package or desktop identity.')
+        parser = configparser.ConfigParser(interpolation=None, delimiters=('=',))
+        parser.optionxform = str
+        parser.read_string(source)
+        meta = parser['Desktop Entry']
+        if parser.defaults() or meta.get('Type', 'Application') != 'Application' or not meta.get('Exec'):
+            raise RuntimeError('Invalid application desktop entry.')
+        if any('\n' in value for section in parser.values() for value in section.values()):
+            raise RuntimeError('Multiline desktop values are unsupported.')
+        actions = meta.get('Actions', '').rstrip(';').split(';') if meta.get('Actions') else []
+        if (len(actions) != len(set(actions)) or
+                set(parser.sections()) != {'Desktop Entry', *('Desktop Action '+action for action in actions)} or
+                any(not re.fullmatch(r'[A-Za-z0-9_-]+', action) for action in actions)):
+            raise RuntimeError('Invalid desktop actions.')
+        key = kind+':'+package
+        path = monitor.data_root().parent/'applications'/(container+'-'+Path(desktop).name)
+        prefix = ['/usr/bin/distrobox-enter', '-n', container]
+        cwd = monitor.decode_value(meta.pop('Path', ''))
+        if cwd and (not cwd.startswith('/') or any(ord(char) < 32 for char in cwd)):
+            raise RuntimeError('Invalid container desktop working directory.')
+        prefix += ['--']
+        meta.pop('TryExec', None)
+        supported = {'Type', 'Name', 'GenericName', 'Comment', 'Exec', 'Icon',
+                     'Terminal', 'Actions', 'Categories', 'Keywords', 'MimeType',
+                     'StartupNotify', 'StartupWMClass', 'NoDisplay', 'Hidden',
+                     'OnlyShowIn', 'NotShowIn', 'Version'}
+        for section in parser.values():
+            for option in list(section):
+                if option.split('[', 1)[0] not in supported:
+                    section.pop(option)
+        meta['DBusActivatable'] = 'false'
+        meta['X-AppInstall-LaunchID'] = key
+        if transaction:
+            meta['X-AppInstall-ExportTransaction'] = transaction
+        commands, scripts, executables = {}, {}, []
+        for action in ['', *actions]:
+            section = parser['Desktop Action '+action if action else 'Desktop Entry']
+            value = section.get('Exec', '').strip()
+            first = re.match(r'(?:"([^"]+)"|([^\s"]+))(?=\s|$)', value)
+            executable = (first[1] or first[2]) if first else ''
+            if re.fullmatch(r'[A-Za-z0-9_.+-]+', executable):
+                executable = '/usr/bin/'+executable
+            if (not re.fullmatch(r'/[A-Za-z0-9_./+ -]+', executable)
+                    or '..' in Path(executable).parts or not shlex.split(monitor.decode_value(value))):
+                raise RuntimeError('Invalid desktop command.')
+            executables.append(executable)
+            command = prefix + [executable]
+            # Distrobox has no --workdir option; GNU env changes directory after entry.
+            standalone = prefix + (['/usr/bin/env', '--chdir='+cwd, '--'] if cwd else []) + [executable]
+            script = '#!/bin/sh\nexec '+shlex.join(standalone)+' "$@"\n'
+            script_id = hashlib.sha256((key+'\0'+action+'\0'+script).encode()).hexdigest()
+            script_path = monitor.data_root()/'launchers'/(script_id+'.sh')
+            scripts[script_path] = script
+            args = value[first.end():]
+            if re.search(r'%(?![%fFuUidDnNickvm])', args.replace('%%', '')):
+                raise RuntimeError('Unsupported desktop command field code.')
+            desktop_args = re.sub(r'(?<!\S)%k(?!\S)', lambda _: monitor.desktop_quote(desktop), args)
+            section['Exec'] = monitor.desktop_quote(script_path)+desktop_args
+            commands[action] = ' '.join(monitor.desktop_quote(token) for token in command)+args
+            if 'Icon' in section and not re.fullmatch(r'[A-Za-z0-9_.+-]+', section['Icon']):
+                section.pop('Icon')
+        stream = io.StringIO()
+        parser.write(stream, space_around_delimiters=False)
+        output = stream.getvalue()
+        spec = dict(key=key, name=meta.get('Name', package), format=kind,
+                    desktop=str(path), source_desktop=desktop, container=container,
+                    package=package, original_text=output, command=commands.pop(''),
+                    actions=commands, cwd=cwd, icon=meta.get('Icon', ''),
+                    export_transaction=transaction,
+                    terminal=meta.get('Terminal', '').lower() == 'true',
+                    standalone_launcher=str(next(iter(scripts))),
+                    desktop_hash=hashlib.sha256(output.encode()).hexdigest())
+        return path, output, scripts, spec, executables
+
+    def _verify_export_source(self, info, desktop, executables):
+        for path in dict.fromkeys([desktop, *executables]):
+            if self.enter(info, ['readlink', '-e', '--', path]).decode().rstrip('\n') != path:
+                raise RuntimeError('Cannot verify package ownership of a redirected path: '+path)
+            if info['kind'] == 'rpm':
+                owners = self.enter(info, ['rpm', '-qf', '--qf', '%{NAME}\n', '--', path])
+                matches = owners.splitlines() == [info['name'].encode()]
+            else:
+                owners = self.enter(info, ['dpkg-query', '-S', '--', path]).decode().splitlines()
+                matches = len(owners) == 1 and owners[0].endswith(': '+path) and \
+                    owners[0].split(':', 1)[0] == info['name']
+            if not matches:
+                raise RuntimeError('Cannot verify installed package ownership of '+path)
+            if path != desktop:
+                self.enter(info, ['test', '-x', path])
+
+    def _export_container_id(self, info):
+        value = command(['podman', 'inspect', '--type', 'container', '--format',
+                         '{{.Id}}', info['container']]).decode().strip()
+        if not re.fullmatch(r'[0-9a-f]{64}', value):
+            raise RuntimeError('Cannot verify export container identity.')
+        return value
+
+    @staticmethod
+    def _export_digest(path):
+        from launch_monitor import UnsafeExportFile, read_export_file
+        if any(parent.is_symlink() for parent in path.parents) or path.is_symlink():
+            raise UnsafeExportFile('Symbolic link in export destination: '+str(path))
+        try:
+            return hashlib.sha256(read_export_file(path)).hexdigest()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafeExportFile('Unsafe export destination: '+str(path)) from error
             raise
-        changed = [p for p in apps.glob('*.desktop') if str(p) not in before or p.read_bytes() != before[str(p)]]
-        exports = []
-        for path in changed:
-            content = path.read_bytes()
-            if str(path) in before and str(path) not in owned:
-                path.write_bytes(before[str(path)])
-                raise RuntimeError('Exporter attempted to overwrite an unrelated launcher; it was restored.')
-            exports.append(dict(path=str(path),sha256=hashlib.sha256(content).hexdigest()))
-        iconchanges = []
-        for icon in iconroot.rglob('*') if iconroot.exists() else []:
-            if not icon.is_file(): continue
-            content = icon.read_bytes()
-            if str(icon) in iconbefore:
-                if content != iconbefore[str(icon)]:
-                    icon.write_bytes(iconbefore[str(icon)])
-                continue
-            iconchanges.append(dict(path=str(icon),sha256=hashlib.sha256(content).hexdigest()))
-        if predicted.exists() and not exports:
-            exports = [dict(path=str(predicted),sha256=hashlib.sha256(predicted.read_bytes()).hexdigest())]
-        if not exports:
-            raise RuntimeError('Distrobox did not produce an application launcher.')
-        import launch_monitor
-        for entry in exports:
-            path=Path(entry['path'])
-            if launch_monitor.desktop_values(path.read_text()).get('Exec'):
-                spec=launch_monitor.wrap_desktop(self.key(info),path,info['kind'],container=info['container'],source_desktop=desktop,package=info['name'])
-                entry['sha256']=spec['desktop_hash']
-        previous_icons = self.registry.get(self.key(info),{}).get('icons',[])
-        info['icons'] = list({item['path']:item for item in previous_icons+iconchanges}.values())
-        key = self.key(info)
-        if key in self.registry:
-            self.registry[key].update(exports=exports,icons=info['icons'],desktop=desktop)
-            self.save()
+
+    @staticmethod
+    def _publish_export(path, text, previous, mode):
+        from launch_monitor import export_directory
+        if previous is not None:
+            raise RuntimeError('Export destination changed: '+str(path))
+        with export_directory(path.parent, create=True) as directory:
+            staging = '.export-'+uuid.uuid4().hex
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=directory)
+            try:
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(text.encode())
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.link(staging, path.name, src_dir_fd=directory, dst_dir_fd=directory,
+                        follow_symlinks=False)
+                os.fsync(directory)
+            finally:
+                os.unlink(staging, dir_fd=directory)
+
+    @property
+    def _export_journal(self):
+        return self.root/'pending-export.json'
+
+    def _quarantine_export(self, conflict):
+        from launch_monitor import export_directory, update_registry
+        name = 'export-quarantine-'+uuid.uuid4().hex
+        with export_directory(self.root) as directory:
+            pending = self._export_journal.name
+            mode = os.stat(pending, dir_fd=directory, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                os.mkdir(name, 0o700, dir_fd=directory)
+                with export_directory(self.root/name) as quarantine:
+                    os.rename(pending, pending, src_dir_fd=directory, dst_dir_fd=quarantine)
+                    os.fsync(quarantine)
+                os.fsync(directory)
+                return
+            name += '.json'
+            os.link(self._export_journal.name, name, src_dir_fd=directory,
+                    dst_dir_fd=directory, follow_symlinks=False)
+            os.fsync(directory)
+            if conflict.key:
+                record = self.registry.setdefault(conflict.key, conflict.record or {})
+                if not record.get('desktop') and conflict.record:
+                    record['desktop'] = conflict.record['desktop']
+                record.update(status='needs-repair', export_quarantine=str(self.root/name),
+                              export_error=str(conflict))
+                self.save()
+                if conflict.transaction:
+                    update_registry(conflict.key, expected_transaction=conflict.transaction)
+            os.unlink(self._export_journal.name, dir_fd=directory)
+            os.fsync(directory)
+
+    def _resume_export(self, source_verified=False):
+        import launch_monitor as monitor
+        journal = self._export_journal
+        try:
+            if self._export_digest(journal) is None:
+                return
+        except monitor.UnsafeExportFile as error:
+            raise ExportConflict(str(error)) from error
+        try:
+            tx = json.loads(monitor.read_export_file(journal))
+            info, desktop = tx['identity'], tx['desktop']
+            uuid.UUID(tx['id'])
+            uuid.UUID(tx['desktop_marker'])
+            path, output, scripts, spec, executables = self._export_plan(
+                info, desktop, tx['source'], tx['desktop_marker'])
+            spec['export_attempt'] = tx['id']
+            expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
+            expected[str(path)] = spec['desktop_hash']
+            previous = tx['previous']
+            if (tx['state'] != 'prepared' or tx['expected'] != expected or
+                    not re.fullmatch(r'[0-9a-f]{64}', tx['container_id']) or
+                    (previous is not None and not re.fullmatch(r'[0-9a-f]{64}', previous))):
+                raise ValueError('invalid export journal')
+        except (ValueError, TypeError, KeyError, AttributeError, configparser.Error, RuntimeError) as error:
+            raise ExportConflict('Malformed export journal; launcher files were left untouched.') from error
+        key = spec['key']
+        repair_record = dict(info, desktop=desktop, exports=[])
+        def conflict(message):
+            return ExportConflict(message, key, repair_record, tx['id'])
+
+        def destination_digest(destination):
+            try:
+                return self._export_digest(destination)
+            except monitor.UnsafeExportFile as error:
+                raise conflict(str(error)) from error
+
+        if not source_verified:
+            try:
+                if self._export_container_id(info) != tx['container_id']:
+                    raise RuntimeError('Pending export container changed.')
+                if self._installed_version(info) != info.get('version'):
+                    raise RuntimeError('Pending export package version could not be verified.')
+                self._verify_export_source(info, desktop, executables)
+                if self.enter(info, ['cat', '--', desktop]).decode() != tx['source']:
+                    raise RuntimeError('Pending export package desktop changed.')
+            except (OSError, ValueError, RuntimeError) as error:
+                raise conflict(str(error)) from error
+        current = destination_digest(path)
+        record = self.registry.get(key, {})
+        if current not in (previous, spec['desktop_hash']) or (
+                previous is not None and current == previous and
+                dict(path=str(path), sha256=previous) not in record.get('exports', [])):
+            raise conflict('Launcher changed during recovery; back up and move it aside before retrying: '+str(path))
+        for script, text in scripts.items():
+            digest = destination_digest(script)
+            if digest not in (None, expected[str(script)]) or (
+                    digest is not None and not script.stat().st_mode & 0o100):
+                raise conflict('Standalone launcher changed during recovery: '+str(script))
+        for script, text in scripts.items():
+            if destination_digest(script) is None:
+                self._publish_export(script, text, None, 0o700)
+        if current != spec['desktop_hash']:
+            self._publish_export(path, output, current, 0o644)
+        monitor.update_registry(key, spec)
+        exports = [entry for entry in record.get('exports', []) if entry['path'] != str(path)]
+        exports.append(dict(path=str(path), sha256=spec['desktop_hash']))
+        self.registry[key] = dict(info, **{k: v for k, v in record.items() if k not in info})
+        self.registry[key].update(status='installed', desktop=desktop, exports=exports)
+        self.save()
+        with monitor.export_directory(journal.parent) as directory:
+            os.unlink(journal.name, dir_fd=directory)
+            os.fsync(directory)
         return exports
+
+    def _export(self, info, desktop):
+        from launch_monitor import atomic_json
+        self._resume_export()
+        # Validate the identity before passing any arguments to the container.
+        path, _, _, initial, _ = self._export_plan(info, desktop, '[Desktop Entry]\nExec=/placeholder\n')
+        previous = self._export_digest(path)
+        record = self.registry.get(initial['key'], {})
+        previous_record = dict(path=str(path), sha256=previous)
+        if previous is not None and previous_record not in record.get('exports', []):
+            raise RuntimeError('An unrelated or modified launcher exists; back up and move it aside before retrying: '+str(path))
+        container_id = self._export_container_id(info)
+        self._verify_export_source(info, desktop, [])
+        source = self.enter(info, ['cat', '--', desktop]).decode()
+        if len(source) > 1048576:
+            raise RuntimeError('Desktop entry is too large.')
+        transaction = str(uuid.uuid4())
+        if previous is not None:
+            from launch_monitor import desktop_values, read_export_file
+            transaction = desktop_values(read_export_file(path).decode()).get('X-AppInstall-ExportTransaction', '')
+        path, output, scripts, spec, executables = self._export_plan(info, desktop, source, transaction)
+        self._verify_export_source(info, desktop, executables)
+        if self._installed_version(info) != info.get('version'):
+            raise RuntimeError('Installed package version could not be verified for export.')
+        if self._export_container_id(info) != container_id:
+            raise RuntimeError('Export container changed during verification.')
+        if previous is not None and (not transaction or previous != spec['desktop_hash']):
+            raise RuntimeError('Launcher needs replacement; back up and move it aside before retrying: '+str(path))
+        expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
+        expected[str(path)] = spec['desktop_hash']
+        atomic_json(self._export_journal, dict(id=str(uuid.uuid4()), state='prepared',
+                    desktop_marker=transaction,
+                    identity=info, container_id=container_id,
+                    desktop=desktop, source=source, previous=previous,
+                    expected=expected))
+        return self._resume_export(source_verified=True)
 
     def uninstall(self,key, cleanup=()):
         import diagnostics_core
@@ -621,7 +893,8 @@ class Engine:
                 self.enter(info,['sudo','apt-get','--assume-yes','remove',info['name']])
             else:
                 self.enter(info,['sudo','dnf','--assumeyes','--setopt=clean_requirements_on_remove=False','remove',info['name']])
-            for item in info.get('exports',[])+info.get('icons',[]):
+            # Legacy exports did not record reliable provenance for shared icons.
+            for item in info.get('exports',[]):
                 path = item['path']
                 if any(path==other['path'] for otherkey,record in self.registry.items()
                        if otherkey!=key and isinstance(record, dict)
@@ -629,7 +902,8 @@ class Engine:
                        if isinstance(other, dict) and 'path' in other):
                     continue
                 p = Path(path)
-                if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == item['sha256']:
+                apps = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'applications'
+                if p.parent == apps and self._export_digest(p) == item['sha256']:
                     p.unlink()
             # Only verified per-app AppInstall launch history can be cleaned.
             # Containers can host multiple apps, and are never deleted here.

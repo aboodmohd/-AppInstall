@@ -277,9 +277,17 @@ class NativeRemovalSafetyTests(unittest.TestCase):
         self.assertIn('detach_native_launchers.sh', source('PKGBUILD'))
 
     def test_container_state_writes_refuse_symlinks(self):
-        code = source('container_backend.py')
-        self.assertIn('os.O_NOFOLLOW', code)
-        self.assertIn('tempfile.mkstemp', code)
+        from container_backend import Engine
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root/'unrelated'
+            target.mkdir()
+            (root/'data').symlink_to(target, target_is_directory=True)
+            with patch.dict(os.environ, XDG_DATA_HOME=str(root/'data')), \
+                    patch.object(os, 'geteuid', return_value=1000), \
+                    self.assertRaises(OSError):
+                Engine()
+            self.assertEqual(list(target.iterdir()), [])
 
     def test_qml_menu_title_escapes_mnemonic(self):
         self.assertIn('Tools && diagnostics', source('manager_ui/main.qml'))

@@ -81,6 +81,10 @@ class QmlManagerBase(unittest.TestCase):
         self.model = self.bridge.model
 
     def tearDown(self):
+        # Destroy Qt wrappers while the QApplication is still alive. Leaving
+        # them for interpreter-shutdown GC crashes shiboken on Python 3.14.
+        self.bridge.deleteLater()
+        self.app.processEvents()
         self.anchor.deleteLater()
         self.app.processEvents()
         self.environment.stop()

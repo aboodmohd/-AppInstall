@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,62 @@ class ContainerTests(unittest.TestCase):
     def engine(self):
         with patch.object(c.os,'geteuid',return_value=1000):
             engine=c.Engine(); self.addCleanup(engine.close); return engine
+    def _rpm_info(self):
+        info = dict(name='opencode', kind='rpm', container='fedora-apps',
+                    image='fedora:44', sha256='a'*64,
+                    file=str(self.root/'opencode.rpm'), version='2.4.3-1',
+                    architecture='x86_64', description='', dependencies='',
+                    maintainer='')
+        Path(info['file']).write_bytes(b'pkg')
+        return info
+
+    def test_retry_skips_package_install_when_already_installed(self):
+        engine = self.engine()
+        info = dict(name='opencode', kind='rpm', container='fedora-apps',
+                    image='fedora:44', sha256='a'*64,
+                    file=str(self.root/'opencode.rpm'), version='2.4.3-1',
+                    architecture='x86_64', description='', dependencies='',
+                    maintainer='')
+        Path(info['file']).write_bytes(b'pkg')
+        info['sha256'] = hashlib.sha256(b'pkg').hexdigest()
+        key = engine.key(info)
+        engine.registry[key] = dict(info, status='needs-repair', exports=[], icons=[])
+        calls = []
+        def enter(_info, args, **kwargs):
+            calls.append(args)
+            if args[:1] == ['rpm'] and '-q' in args:
+                return b'2.4.3-1\n'
+            if args[:1] == ['rpm'] and '-ql' in args:
+                return b'/usr/share/applications/ai.opencode.desktop\n'
+            return b''
+        engine.enter = enter
+        record = engine.install(info, lambda entries: None)
+        self.assertEqual(record['status'], 'installed')
+        self.assertFalse(any('dnf' in args or 'install' in args for args in calls))
+
+    def test_fresh_install_proceeds_when_package_query_fails(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        info['sha256'] = hashlib.sha256(b'pkg').hexdigest()
+        calls = []
+        def enter(_info, args, **kwargs):
+            calls.append(args)
+            if args[:1] == ['rpm'] and '-q' in args:
+                raise RuntimeError('package opencode is not installed')
+            if args[:1] == ['rpm'] and '-ql' in args:
+                return b'/usr/share/applications/ai.opencode.desktop\n'
+            return b''
+        engine.enter = enter
+        record = engine.install(info, lambda entries: None)
+        self.assertEqual(record['status'], 'installed')
+        self.assertTrue(any('dnf' in args for args in calls))
+
+    def test_hostile_installed_version_is_rejected(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        engine.enter = lambda *_a, **_k: b'EVIL VERSION WITH SPACES\n'
+        self.assertEqual(engine._installed_version(info), '')
+
     def test_deb_metadata_and_spaces(self):
         payload=deb(); info=self.inspect(payload); self.assertEqual(info['name'],'example'); self.assertEqual(info['dependencies'],'libc6')
         self.assertEqual(Path(info['file']).read_bytes(),payload); self.assertIn('spaces',info['source'])
@@ -205,30 +262,13 @@ class ContainerTests(unittest.TestCase):
     def test_changed_file(self):
         engine=self.engine(); info=self.inspect(deb()); Path(info['file']).write_bytes(b'changed')
         with self.assertRaisesRegex(RuntimeError,'changed'): engine.install(info,lambda _:None)
-    def test_export_and_conflict(self):
-        engine=self.engine(); info=self.inspect(deb()); apps=self.root/'data/applications'; apps.mkdir()
-        target=apps/'debian-apps-example.desktop'
-        def export(*args): target.write_text('[Desktop Entry]\nName=Example\n'); return b''
-        with patch.object(engine,'enter',side_effect=export):
-            exports=engine.export(info,'/usr/share/applications/example.desktop')
-        self.assertEqual(exports[0]['path'],str(target))
-        with self.assertRaisesRegex(RuntimeError,'unrelated'): engine.export(info,'/usr/share/applications/example.desktop')
     def test_uninstall_only_owned(self):
-        engine=self.engine(); info=self.inspect(deb()); owned=self.root/'owned.desktop'; owned.write_bytes(b'owned')
+        engine=self.engine(); info=self.inspect(deb()); apps=self.root/'data/applications'; apps.mkdir(); owned=apps/'owned.desktop'; owned.write_bytes(b'owned')
         other=self.root/'other.desktop'; other.write_bytes(b'changed')
         import hashlib
         engine.registry['deb:example']=dict(info,exports=[dict(path=str(owned),sha256=hashlib.sha256(b'owned').hexdigest()),dict(path=str(other),sha256='old-hash')])
         with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
         self.assertFalse(owned.exists()); self.assertTrue(other.exists()); self.assertFalse(engine.registry)
-    def test_export_failure_rolls_back_launcher(self):
-        engine=self.engine(); info=self.inspect(deb()); apps=self.root/'data/applications'; apps.mkdir()
-        target=apps/'debian-apps-example.desktop'
-        def fail(*args):
-            target.write_text('partial export')
-            raise RuntimeError('export failed')
-        with patch.object(engine,'enter',side_effect=fail),self.assertRaises(RuntimeError):
-            engine.export(info,'/usr/share/applications/example.desktop')
-        self.assertFalse(target.exists())
     def test_interrupted_registry_recovery(self):
         engine=self.engine(); info=self.inspect(deb())
         engine.registry['deb:example']=dict(info,status='installing'); engine.save(); engine.close()

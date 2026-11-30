@@ -1,5 +1,16 @@
 # AppInstall Changelog
 
+## 1.10.2 — Incomplete installation recovery (release candidate)
+
+- Container export no longer reads broken or non-regular desktop entries as
+  newly created exports (the cause of `Errno 2` for a stale Flatpak symlink).
+- Partially completed exports are recovered: verified AppInstall-generated
+  launchers and icons are recorded as owned instead of being refused as
+  unrelated on retry; unverified partial files are still removed.
+- Retries skip package reinstallation when the exact package version is
+  already present in the container.
+- Export scans desktop and icon directories once instead of twice.
+
 ## 1.10.1 — Application Independence, Reliability & Security Update (release candidate)
 
 - Newly managed launchers are standalone per-app scripts in user-owned data:

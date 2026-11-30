@@ -1,22 +1,17 @@
-# AppInstall v1.10.1 — Application Independence, Reliability & Security Update (release candidate)
+# AppInstall v1.10.2 — Incomplete installation recovery (release candidate)
 
-Unpublished development candidate. The latest published stable release is v1.10.0.
+Unpublished development candidate. The latest published stable release is v1.10.1.
 
-Applications installed or adopted through AppInstall no longer need AppInstall
-at runtime. Newly generated launchers are small standalone per-app scripts in
-the user data directory: they keep launch monitoring when AppInstall is present
-and execute the originally recorded command when its program files or registry
-are missing. Existing v1.10.0 monitored launchers migrate automatically while
-customized desktop entries are preserved.
+Fixes two live OpenCode RPM failures: a first attempt that failed with
+`[Errno 2] No such file or directory` on a stale Flatpak desktop symlink, and a
+retry that refused its own partially exported launcher as "unrelated or
+modified". Export now ignores broken/non-regular desktop entries, recovers
+verified AppInstall-generated launchers and icons from an interrupted export,
+and skips package reinstallation when the exact version is already installed.
+Genuinely unrelated or customized launchers are still refused and untouched.
 
-Native package removal now detaches managed launchers before files are deleted
-(`prerm`, `%preun`, `pre_remove()`). Detach is idempotent and recovers from
-missing registries. Extracted AppImage environment variables are preserved.
-The update check has a 150 s timeout and the install path is timeout-bounded;
-timed-out helpers are killed as a process group.
-
-Candidate artifact prefix: `appinstall-1.10.1-portable.tar.gz`; native packages
-use `abood-appinstall` version `1.10.1-1`.
+Candidate artifact prefix: `appinstall-1.10.2-portable.tar.gz`; native packages
+use `abood-appinstall` version `1.10.2-1`.
 
 ## Previous release notes
 

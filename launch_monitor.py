@@ -2,6 +2,7 @@
 """One monitored entry point for AppInstall-owned launchers; never runs a shell."""
 import argparse
 import configparser
+from contextlib import contextmanager
 import datetime
 import fcntl
 import hashlib
@@ -12,6 +13,7 @@ import queue
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,10 @@ HISTORY = 8
 MAX_OUTPUT_LINE = 16384
 
 
+class UnsafeExportFile(RuntimeError):
+    pass
+
+
 def data_root():
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'appinstall'
 
@@ -39,18 +45,72 @@ def state_root():
 
 
 def atomic_json(path, value):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-    fd = os.open(temporary, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as file:
-        json.dump(value, file, indent=2)
-        file.flush(); os.fsync(file.fileno())
-    temporary.replace(path)
+    path = Path(path)
+    temporary = '.'+path.name+'.'+uuid.uuid4().hex+'.tmp'
+    with export_directory(path.parent, create=True) as directory:
+        fd = os.open(temporary, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'w') as file:
+                json.dump(value, file, indent=2)
+                file.flush(); os.fsync(file.fileno())
+            os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+
+@contextmanager
+def export_directory(path, create=False):
+    path = Path(path).absolute()
+    if '..' in path.parts:
+        raise RuntimeError('Unsafe export destination directory: '+str(path))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.fsync(fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def sync_directory(path):
+    with export_directory(path) as fd:
+        os.fsync(fd)
+
+
+def read_export_file(path):
+    path = Path(path)
+    with export_directory(path.parent) as directory:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise UnsafeExportFile('Invalid export file: '+str(path))
+        with os.fdopen(fd, 'rb') as handle:
+            return handle.read()
 
 
 def registry():
     path = data_root()/'launchers.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    try:
+        return json.loads(read_export_file(path))
+    except FileNotFoundError:
+        return {}
 
 
 def recover_registry_from_backups():
@@ -73,7 +133,7 @@ def recover_registry_from_backups():
         except (OSError, UnicodeError, configparser.Error):
             continue
         key = values.get('X-AppInstall-LaunchID', '')
-        if not key:
+        if not key or key.startswith(('deb:', 'rpm:')):
             continue
         backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
         if backup.is_file():
@@ -98,16 +158,40 @@ def recover_registry_from_backups():
     return recovered
 
 
-def update_registry(key, value=None):
-    root = data_root(); root.mkdir(parents=True, exist_ok=True)
-    with (root/'launchers.lock').open('a') as lock:
+def update_registry(key, value=None, *, expected_transaction=None):
+    root = data_root()
+    with export_directory(root, create=True) as directory:
+        fd = os.open('launchers.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    with os.fdopen(fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        records = registry()
+        try:
+            records = json.loads(read_export_file(root/'launchers.json'))
+        except FileNotFoundError:
+            records = {}
+        if expected_transaction is not None and (
+                not isinstance(records.get(key), dict) or
+                records[key].get('export_attempt') != expected_transaction):
+            return
         if value is None:
             records.pop(key, None)
         else:
             records[key] = value
         atomic_json(root/'launchers.json', records)
+
+
+def container_operation_lock():
+    root = data_root()/'containers'
+    with export_directory(root, create=True) as directory:
+        fd = os.open('operation.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    lock = os.fdopen(fd, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 def desktop_values(text, section='Desktop Entry'):
@@ -212,6 +296,10 @@ def wrap_desktop(key, path, format, **extra):
     if meta.get('X-AppInstall-LaunchID') == key:
         if not old: raise RuntimeError('The monitored launcher has lost its registry record.')
         script = old.get('standalone_launcher', '')
+        if old.get('export_transaction'):
+            if not script or not Path(script).is_file():
+                raise RuntimeError('Use container re-export to repair the missing standalone launcher.')
+            return old
         if script and not Path(script).is_file():
             standalone_launcher(old)
             rewrite_launcher(old)
@@ -302,6 +390,8 @@ def standalone_launcher(spec, action=None):
 
 
 def rewrite_launcher(spec):
+    if spec.get('export_transaction'):
+        raise RuntimeError('Use container re-export to repair a transactional launcher.')
     path = Path(spec['desktop'])
     if path.is_symlink():
         raise RuntimeError('This launcher is a symbolic link and cannot be repaired safely.')
@@ -674,6 +764,14 @@ def migrate_standalone_launchers():
     Only entries whose bytes still match our recorded hash are rewritten;
     user-customized entries are reported and left untouched.
     """
+    try:
+        with container_operation_lock():
+            return _migrate_standalone_launchers()
+    except BlockingIOError:
+        return dict(migrated=[], skipped=['another AppInstall container operation is active'])
+
+
+def _migrate_standalone_launchers():
     migrated, skipped = [], []
     if not registry():
         recover_registry_from_backups()
@@ -681,7 +779,7 @@ def migrate_standalone_launchers():
         try:
             if not isinstance(spec, dict) or 'original_text' not in spec:
                 continue
-            if spec.get('native_flatpak'):
+            if spec.get('native_flatpak') or spec.get('export_transaction'):
                 continue
             path = Path(spec.get('desktop', ''))
             if not path.is_file() or path.is_symlink():
@@ -716,24 +814,30 @@ def synchronize():
     errors.extend('Skipped customized launcher: '+name for name in migration['skipped'])
     container_file=data_root()/'containers/registry.json'
     if container_file.exists():
-        lock=(container_file.parent/'operation.lock').open('a')
+        lock=None
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            records=json.loads(container_file.read_text())
+            lock=container_operation_lock()
+            records=json.loads(read_export_file(container_file))
+            changed = False
             for key,info in records.items():
                 for entry in info.get('exports',[]):
                     path=Path(entry['path'])
-                    if not path.is_file():continue
-                    if hashlib.sha256(path.read_bytes()).hexdigest()!=entry['sha256']:continue
                     try:
+                        content=read_export_file(path)
+                        if hashlib.sha256(content).hexdigest()!=entry['sha256']:continue
+                        if desktop_values(content.decode()).get('X-AppInstall-ExportTransaction'):
+                            continue
                         spec=wrap_desktop(key,path,info['kind'],container=info['container'],source_desktop=info.get('desktop',''),package=info['name'])
+                        changed |= entry['sha256'] != spec['desktop_hash']
                         entry['sha256']=spec['desktop_hash']
                     except Exception as error:errors.append(str(error))
-            atomic_json(container_file,records)
+            if changed:
+                atomic_json(container_file,records)
         except BlockingIOError:
             errors.append('Container launchers were not migrated because another package operation is active. Close it and run the user installer again.')
         finally:
-            lock.close()
+            if lock:
+                lock.close()
     apps=data_root().parent/'applications'
     for path in apps.glob('*.desktop'):
         try:
@@ -762,10 +866,8 @@ def restore_launchers(preserve_records=False):
     container_file=data_root()/'containers/registry.json'
     lock=None
     try:
-        if container_file.exists():
-            lock=(container_file.parent/'operation.lock').open('a')
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        containers=json.loads(container_file.read_text()) if container_file.exists() else {}
+        lock=container_operation_lock()
+        containers=json.loads(read_export_file(container_file)) if container_file.exists() else {}
         changed_container_exports = False
         for key,spec in registry().items():
             if not isinstance(spec, dict) or 'original_text' not in spec:
@@ -774,7 +876,8 @@ def restore_launchers(preserve_records=False):
             path=Path(spec.get('desktop',''))
             if preserve_records and not path.exists():
                 path = relocated_desktop_launcher(spec) or path
-            if spec.get('native_flatpak') or not path.is_file() or path.is_symlink():
+            if (spec.get('native_flatpak') or spec.get('export_transaction')
+                    or not path.is_file() or path.is_symlink()):
                 continue
             if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest()!=spec.get('desktop_hash'):
                 # An already-detached launcher is the desired end state; a
