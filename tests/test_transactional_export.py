@@ -124,6 +124,12 @@ class TransactionalExportTests(unittest.TestCase):
         with self.assertRaises(BlockingIOError):
             backend.Engine()
 
+    def test_legacy_migration_does_not_read_records_while_export_lock_is_held(self):
+        with patch.object(launch_monitor, '_migrate_standalone_launchers') as migrate:
+            result = launch_monitor.migrate_standalone_launchers()
+        migrate.assert_not_called()
+        self.assertEqual(result['migrated'], [])
+
     def test_malformed_journal_does_not_write_destination(self):
         self.engine._export_journal.write_text('{"state": "prepared"}')
         with self.assertRaisesRegex(RuntimeError, 'Malformed export journal'):
@@ -224,3 +230,33 @@ class TransactionalExportTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), desktop)
         self.assertEqual(self.engine.file.read_bytes(), registry)
         self.assertFalse(script.exists())
+
+    def test_pending_destination_symlink_is_preserved_and_quarantined(self):
+        with patch.object(self.engine, '_publish_export', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.export()
+        self.path.symlink_to('missing')
+        self.engine.close()
+        with patch.object(backend.Engine, 'enter', side_effect=self.enter):
+            recovered = backend.Engine()
+        self.addCleanup(recovered.close)
+        self.assertTrue(self.path.is_symlink())
+        self.assertFalse(recovered._export_journal.exists())
+        self.assertEqual(recovered.registry['rpm:opencode']['status'], 'needs-repair')
+
+    def test_stale_replay_with_one_registry_written_withdraws_partial_record(self):
+        launch_monitor.update_registry('rpm:other', {'name': 'Unrelated'})
+        with patch.object(self.engine, 'save', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.export()
+        self.assertIn('rpm:opencode', launch_monitor.registry())
+        original = self.path.read_bytes()
+        self.engine.close()
+        with patch.object(backend.Engine, '_installed_version', return_value='3.0-1'):
+            recovered = backend.Engine()
+        recovered.close()
+        reopened = backend.Engine()
+        self.addCleanup(reopened.close)
+        self.assertEqual(launch_monitor.registry(), {'rpm:other': {'name': 'Unrelated'}})
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(reopened.registry['rpm:opencode']['status'], 'needs-repair')

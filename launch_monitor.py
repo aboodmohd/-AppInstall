@@ -30,6 +30,10 @@ HISTORY = 8
 MAX_OUTPUT_LINE = 16384
 
 
+class UnsafeExportFile(RuntimeError):
+    pass
+
+
 def data_root():
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'appinstall'
 
@@ -96,7 +100,7 @@ def read_export_file(path):
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, 'rb') as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise RuntimeError('Invalid export file: '+str(path))
+                raise UnsafeExportFile('Invalid export file: '+str(path))
             return handle.read()
 
 
@@ -153,7 +157,7 @@ def recover_registry_from_backups():
     return recovered
 
 
-def update_registry(key, value=None):
+def update_registry(key, value=None, *, expected_transaction=None):
     root = data_root()
     with export_directory(root, create=True) as directory:
         fd = os.open('launchers.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
@@ -164,11 +168,29 @@ def update_registry(key, value=None):
             records = json.loads(read_export_file(root/'launchers.json'))
         except FileNotFoundError:
             records = {}
+        if expected_transaction is not None and (
+                not isinstance(records.get(key), dict) or
+                records[key].get('export_transaction') != expected_transaction):
+            return
         if value is None:
             records.pop(key, None)
         else:
             records[key] = value
         atomic_json(root/'launchers.json', records)
+
+
+def container_operation_lock():
+    root = data_root()/'containers'
+    with export_directory(root, create=True) as directory:
+        fd = os.open('operation.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    lock = os.fdopen(fd, 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        lock.close()
+        raise
+    return lock
 
 
 def desktop_values(text, section='Desktop Entry'):
@@ -741,6 +763,14 @@ def migrate_standalone_launchers():
     Only entries whose bytes still match our recorded hash are rewritten;
     user-customized entries are reported and left untouched.
     """
+    try:
+        with container_operation_lock():
+            return _migrate_standalone_launchers()
+    except BlockingIOError:
+        return dict(migrated=[], skipped=['another AppInstall container operation is active'])
+
+
+def _migrate_standalone_launchers():
     migrated, skipped = [], []
     if not registry():
         recover_registry_from_backups()
@@ -783,12 +813,9 @@ def synchronize():
     errors.extend('Skipped customized launcher: '+name for name in migration['skipped'])
     container_file=data_root()/'containers/registry.json'
     if container_file.exists():
-        with export_directory(container_file.parent) as directory:
-            fd = os.open('operation.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
-                         0o600, dir_fd=directory)
-        lock=os.fdopen(fd,'w')
+        lock=None
         try:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            lock=container_operation_lock()
             records=json.loads(read_export_file(container_file))
             changed = False
             for key,info in records.items():
@@ -808,7 +835,8 @@ def synchronize():
         except BlockingIOError:
             errors.append('Container launchers were not migrated because another package operation is active. Close it and run the user installer again.')
         finally:
-            lock.close()
+            if lock:
+                lock.close()
     apps=data_root().parent/'applications'
     for path in apps.glob('*.desktop'):
         try:
@@ -838,9 +866,8 @@ def restore_launchers(preserve_records=False):
     lock=None
     try:
         if container_file.exists():
-            lock=(container_file.parent/'operation.lock').open('a')
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        containers=json.loads(container_file.read_text()) if container_file.exists() else {}
+            lock=container_operation_lock()
+        containers=json.loads(read_export_file(container_file)) if container_file.exists() else {}
         changed_container_exports = False
         for key,spec in registry().items():
             if not isinstance(spec, dict) or 'original_text' not in spec:

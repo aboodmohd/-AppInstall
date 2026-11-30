@@ -2,6 +2,7 @@
 """Rootless Debian/Fedora package lifecycle for AppInstall. No host package writes."""
 import configparser
 import contextvars
+import errno
 import fcntl
 import hashlib
 import io
@@ -226,10 +227,11 @@ def validate_apt_sources(sources):
 
 
 class ExportConflict(RuntimeError):
-    def __init__(self, message, key=None, record=None):
+    def __init__(self, message, key=None, record=None, transaction=None):
         super().__init__(message)
         self.key = key
         self.record = record
+        self.transaction = transaction
 
 
 class Engine:
@@ -707,13 +709,17 @@ class Engine:
 
     @staticmethod
     def _export_digest(path):
-        from launch_monitor import read_export_file
+        from launch_monitor import UnsafeExportFile, read_export_file
         if any(parent.is_symlink() for parent in path.parents) or path.is_symlink():
-            raise RuntimeError('Symbolic link in export destination: '+str(path))
+            raise UnsafeExportFile('Symbolic link in export destination: '+str(path))
         try:
             return hashlib.sha256(read_export_file(path)).hexdigest()
         except FileNotFoundError:
             return None
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise UnsafeExportFile('Unsafe export destination: '+str(path)) from error
+            raise
 
     @staticmethod
     def _publish_export(path, text, previous, mode):
@@ -739,7 +745,7 @@ class Engine:
         return self.root/'pending-export.json'
 
     def _quarantine_export(self, conflict):
-        from launch_monitor import export_directory
+        from launch_monitor import export_directory, update_registry
         name = 'export-quarantine-'+uuid.uuid4().hex+'.json'
         with export_directory(self.root) as directory:
             os.link(self._export_journal.name, name, src_dir_fd=directory,
@@ -752,14 +758,19 @@ class Engine:
                 record.update(status='needs-repair', export_quarantine=str(self.root/name),
                               export_error=str(conflict))
                 self.save()
+                if conflict.transaction:
+                    update_registry(conflict.key, expected_transaction=conflict.transaction)
             os.unlink(self._export_journal.name, dir_fd=directory)
             os.fsync(directory)
 
     def _resume_export(self, source_verified=False):
         import launch_monitor as monitor
         journal = self._export_journal
-        if self._export_digest(journal) is None:
-            return
+        try:
+            if self._export_digest(journal) is None:
+                return
+        except monitor.UnsafeExportFile as error:
+            raise ExportConflict(str(error)) from error
         try:
             tx = json.loads(monitor.read_export_file(journal))
             info, desktop = tx['identity'], tx['desktop']
@@ -776,6 +787,15 @@ class Engine:
             raise ExportConflict('Malformed export journal; launcher files were left untouched.') from error
         key = spec['key']
         repair_record = dict(info, desktop=desktop, exports=[])
+        def conflict(message):
+            return ExportConflict(message, key, repair_record, tx['id'])
+
+        def destination_digest(destination):
+            try:
+                return self._export_digest(destination)
+            except monitor.UnsafeExportFile as error:
+                raise conflict(str(error)) from error
+
         if not source_verified:
             try:
                 if self._export_container_id(info) != tx['container_id']:
@@ -786,20 +806,20 @@ class Engine:
                 if self.enter(info, ['cat', '--', desktop]).decode() != tx['source']:
                     raise RuntimeError('Pending export package desktop changed.')
             except (OSError, ValueError, RuntimeError) as error:
-                raise ExportConflict(str(error), key, repair_record) from error
-        current = self._export_digest(path)
+                raise conflict(str(error)) from error
+        current = destination_digest(path)
         record = self.registry.get(key, {})
         if current not in (previous, spec['desktop_hash']) or (
                 previous is not None and current == previous and
                 dict(path=str(path), sha256=previous) not in record.get('exports', [])):
-            raise ExportConflict('Launcher changed during recovery; back up and move it aside before retrying: '+str(path), key, repair_record)
+            raise conflict('Launcher changed during recovery; back up and move it aside before retrying: '+str(path))
         for script, text in scripts.items():
-            digest = self._export_digest(script)
+            digest = destination_digest(script)
             if digest not in (None, expected[str(script)]) or (
                     digest is not None and not script.stat().st_mode & 0o100):
-                raise ExportConflict('Standalone launcher changed during recovery: '+str(script), key, repair_record)
+                raise conflict('Standalone launcher changed during recovery: '+str(script))
         for script, text in scripts.items():
-            if self._export_digest(script) is None:
+            if destination_digest(script) is None:
                 self._publish_export(script, text, None, 0o700)
         if current != spec['desktop_hash']:
             self._publish_export(path, output, current, 0o644)

@@ -186,7 +186,7 @@ export with the package still installed. No file is moved automatically.
 modified and untracked launchers, action argument preservation in emitted
 desktop text, shared icons, dangling symlinks, the operation lock, malformed
 journals, a failed desktop publication, and process exit between registry
-writes with both registries subsequently missing. It uses disposable XDG
+writes with the first registry still committed. It uses disposable XDG
 profiles and mocked container responses. Separately, DNF installed the
 genuine OpenCode RPM in an ephemeral Fedora 44 Podman container and RPM
 confirmed ownership of the original desktop entry and executable. With
@@ -205,7 +205,11 @@ The follow-up found that stale journals blocked unrelated apps and that
 manager repair looked for the wrong field in the launch registry. The
 implementation now preserves conflicting journals in a quarantine file and
 marks the affected record for repair; manager repair uses the container
-record for package metadata. Final independent verification is still required. GUI
+record for package metadata. A dangling symlink appearing after preparation
+is now quarantined without being changed. On stale replay after a partial
+commit, only the launch record with the same transaction ID is withdrawn.
+Legacy migration takes the same operation lock before reading records.
+Final independent verification is still required. GUI
 argument parity, the complete real lifecycle matrix, and a final ARM64 and
 artifact run are not established by the focused tests.
 
