@@ -210,6 +210,59 @@ class StandaloneLauncherTests(unittest.TestCase):
                 env.stop()
 
 
+class RecoveryIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.env = patch.dict(os.environ, {
+            'XDG_DATA_HOME': str(self.root/'data'),
+            'XDG_STATE_HOME': str(self.root/'state'),
+            'HOME': str(self.root),
+        })
+        self.env.start()
+        (self.root/'data/applications').mkdir(parents=True)
+
+    def tearDown(self):
+        self.env.stop(); self.temp.cleanup()
+
+    def _wrap(self, name, extra=''):
+        import launch_monitor as lm
+        path = self.root/'data/applications'/f'{name}.desktop'
+        path.write_text(f'[Desktop Entry]\nName={name}\nExec=/bin/true %U\n{extra}')
+        return lm.wrap_desktop('appimage:'+name, path, 'appimage')
+
+    def test_malformed_entry_does_not_abort_migration(self):
+        import launch_monitor as lm
+        spec = self._wrap('good')
+        (self.root/'data/applications/broken.desktop').write_text('Name=no header\n')
+        result = lm.migrate_standalone_launchers()
+        self.assertNotIn('good', result['skipped'])
+
+    def test_recovery_preserves_customized_launcher(self):
+        import launch_monitor as lm
+        spec = self._wrap('custom2', 'Icon=MY-ICON\n')
+        path = Path(spec['desktop'])
+        text = path.read_text().replace('Icon=MY-ICON', 'Icon=MY-CUSTOM-ICON')
+        text += 'Comment=MY CUSTOM COMMENT\n'
+        path.write_text(text)
+        spec['desktop_hash'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        lm.update_registry('appimage:custom2', spec)
+        (self.root/'data/appinstall/launchers.json').unlink()
+        result = lm.migrate_standalone_launchers()
+        self.assertIn('custom2', result['skipped'])
+        self.assertIn('MY-CUSTOM-ICON', path.read_text())
+
+    def test_non_dict_manifest_does_not_crash(self):
+        import launch_monitor as lm
+        manifest = self.root/'data/appinstall/bad.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text('[]')
+        path = self.root/'data/applications/bad.desktop'
+        path.write_text('[Desktop Entry]\nName=Bad\nExec=/bin/true %U\n')
+        spec = lm.wrap_desktop('appimage:bad', path, 'appimage', manifest=str(manifest))
+        self.assertTrue(Path(spec['desktop']).is_file())
+
+
 class NativeRemovalSafetyTests(unittest.TestCase):
     def test_all_native_removal_paths_detach_launchers(self):
         self.assertIn('pre_remove()', source('appinstall.install'))

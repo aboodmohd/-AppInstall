@@ -401,6 +401,27 @@ remaining third-party runtime dependencies (Python 3, and Flatpak,
 Podman/Distrobox or FUSE 2 where applicable). Qt/PySide6 is required only for
 AppInstall's manager UI.
 
+## Final v1.10.1 release-readiness review
+
+An independent reviewer checked migration, launcher environment, permissions,
+removal hooks, recovery metadata, double-launch, privilege boundaries and test
+isolation. All eight areas held, including a disposable Debian container
+confirming `prerm` detaches on remove/purge but not upgrade, root-drop in
+scriptlets, and a 284-entry snapshot proving the live user profile was
+unchanged by the test suite.
+
+Three MEDIUM integrity gaps were found and fixed:
+
+- a malformed desktop entry aborted migration for all remaining apps; migration
+  now skips bad entries individually;
+- after registry loss, recovery could overwrite user customizations during
+  migration; migration now compares Name/Icon/Comment/Categories/TryExec and
+  StartupWMClass against the recorded original and skips customized entries;
+- a non-dict manifest raised `AttributeError`; the handler now also catches
+  `AttributeError` and `TypeError`.
+
+Regression tests cover all three.
+
 ## Remaining risks and limitations
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and

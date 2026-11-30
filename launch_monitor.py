@@ -280,7 +280,7 @@ def standalone_launcher(spec, action=None):
                              'export APPDIR='+shlex.quote(str(appdir)),
                              'export APPIMAGE='+shlex.quote(str(details.get('target',''))),
                              'cd '+shlex.quote(str(appdir))]
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
     monitor = str(Path(__file__).resolve())
     lines = ['#!/bin/sh'] + env_lines + [
@@ -678,26 +678,34 @@ def migrate_standalone_launchers():
     if not registry():
         recover_registry_from_backups()
     for key, spec in list(registry().items()):
-        if not isinstance(spec, dict) or 'original_text' not in spec:
-            continue
-        if spec.get('native_flatpak'):
-            continue
-        path = Path(spec.get('desktop', ''))
-        if not path.is_file() or path.is_symlink():
-            continue
-        name = spec.get('name', key)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != spec.get('desktop_hash'):
-            skipped.append(name)
-            continue
-        script = spec.get('standalone_launcher', '')
-        exec_line = desktop_values(path.read_text()).get('Exec', '')
-        if script and Path(script).is_file() and str(script) in exec_line:
-            continue
         try:
-            rewrite_launcher(spec)
-            migrated.append(name)
-        except (OSError, ValueError, RuntimeError, configparser.Error):
-            skipped.append(name)
+            if not isinstance(spec, dict) or 'original_text' not in spec:
+                continue
+            if spec.get('native_flatpak'):
+                continue
+            path = Path(spec.get('desktop', ''))
+            if not path.is_file() or path.is_symlink():
+                continue
+            name = spec.get('name', key)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != spec.get('desktop_hash'):
+                skipped.append(name)
+                continue
+            current = desktop_values(path.read_text())
+            original = desktop_values(spec['original_text'])
+            for field in ('Name', 'Icon', 'Comment', 'Categories',
+                          'TryExec', 'StartupWMClass'):
+                if current.get(field) != original.get(field):
+                    skipped.append(name)
+                    break
+            else:
+                script = spec.get('standalone_launcher', '')
+                if script and Path(script).is_file() and str(script) in current.get('Exec',''):
+                    continue
+                rewrite_launcher(spec)
+                migrated.append(name)
+        except (OSError, ValueError, RuntimeError, AttributeError, TypeError,
+                configparser.Error):
+            skipped.append(spec.get('name', key) if isinstance(spec, dict) else key)
     return dict(migrated=migrated, skipped=skipped)
 
 
