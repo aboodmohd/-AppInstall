@@ -1,5 +1,20 @@
 # AppInstall Changelog
 
+## 1.10.1 — Application Independence, Reliability & Security Update (release candidate)
+
+- Newly managed launchers are standalone per-app scripts in user-owned data:
+  they use the launch monitor when available and run the recorded command
+  directly when AppInstall program files or its registry are absent.
+- Existing v1.10.0 monitored launchers migrate automatically; customized
+  desktop entries are detected by hash and left untouched.
+- Native package removal detaches launchers via `prerm`/`%preun`/`pre_remove()`
+  before package files disappear. Detach retries and missing registries are
+  recoverable from private backups and desktop metadata.
+- Extracted AppImage environment (`APPDIR`, `APPIMAGE`,
+  `APPIMAGELAUNCHER_DISABLE`) is preserved by standalone launchers.
+- Hardened state-file writes, uninstall guards, update cancellation and
+  repeated-inspection caching; added regression tests for each.
+
 ## 1.10.0 — Native ARM64 support (release candidate)
 
 - Accept `aarch64` hosts in the one-command installer; x86_64 remains supported and no architecture emulation is enabled.

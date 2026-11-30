@@ -369,6 +369,35 @@ Also corrected `desktop_quote()` double-escaping backslashes, which made a
 path containing `"` unparseable. Regression tests cover all of the above,
 including a real recorded override executed after the monitor path is removed.
 
+## v1.10.1 release-readiness additions
+
+Migration from v1.10.0: `migrate_standalone_launchers()` rewrites only
+monitored launchers whose bytes still match the recorded hash, regenerates
+missing launcher scripts, and reports customized entries as skipped. It is
+called from `synchronize()`, the CLI manager launch and native package
+`post_upgrade()` (as each desktop user). Regression test:
+`tests/test_monitor.py::test_legacy_monitored_launcher_migrates_and_customized_is_skipped`.
+
+Additional real evidence:
+
+- a genuine extracted AppImage installed through `appimage_backend.install(...,
+  fallback=True)` launched from its standalone script after both
+  `launch_monitor.py` and `appimage_backend.py` paths were replaced with
+  nonexistent paths; the script exports `APPIMAGELAUNCHER_DISABLE`, `APPDIR`
+  and `APPIMAGE` and changes to the extracted directory;
+- a real Flatpak and a 1.1 GiB FUSE AppImage had already launched without
+  AppInstall program files; a real DEB app did so in a disposable container;
+- failed monitored launches create exactly one attempt record and are not
+  retried automatically;
+- standalone scripts use only `python3` and shell builtins, with no AppInstall
+  Python module or Qt import.
+
+Version is prepared as v1.10.1 release candidate. README, INSTALL, UPGRADE,
+CHANGELOG and RELEASE_NOTES describe standalone launchers, migration and the
+remaining third-party runtime dependencies (Python 3, and Flatpak,
+Podman/Distrobox or FUSE 2 where applicable). Qt/PySide6 is required only for
+AppInstall's manager UI.
+
 ## Remaining risks and limitations
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and

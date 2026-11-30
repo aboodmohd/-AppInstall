@@ -1,5 +1,21 @@
 # AppInstall Upgrade Guide
 
+## Upgrading from v1.10.0 to v1.10.1
+
+v1.10.1 changes how AppInstall-managed launchers are generated. On first
+manager launch, or during native package upgrade, existing v1.10.0 monitored
+launchers are migrated to standalone per-app launchers. Only launchers whose
+bytes still match AppInstall's recorded hash are rewritten; user-customized
+entries and all application data, settings, containers and MIME defaults are
+left untouched. The migration can also be run explicitly with
+`python3 /usr/lib/abood-appinstall/launch_monitor.py --migrate-standalone`.
+
+After upgrading, verify the Premium UI and the applications still open. A
+standalone launcher works even if AppInstall's program files are later removed;
+it needs only the application's own third-party runtimes (Python, Flatpak,
+Podman/Distrobox or FUSE, as applicable). Keep a verified prior package and a
+backup of user data for rollback. No unrelated application payload is removed.
+
 ## Upgrading from v1.5.0 to v1.6.0
 
 Version 1.6.0 adds an independently packaged Fedora 44 RPM while retaining

@@ -269,8 +269,21 @@ def standalone_launcher(spec, action=None):
     tokens = [token for token in tokens if token]
     if not tokens:
         raise RuntimeError('The managed launcher has no command to preserve.')
+    env_lines = []
+    manifest = Path(spec.get('manifest', ''))
+    if manifest.is_file():
+        try:
+            details = json.loads(manifest.read_text())
+            appdir = details.get('fallback', '')
+            if appdir and (Path(appdir)/'AppRun').is_file():
+                env_lines = ['export APPIMAGELAUNCHER_DISABLE=1',
+                             'export APPDIR='+shlex.quote(str(appdir)),
+                             'export APPIMAGE='+shlex.quote(str(details.get('target',''))),
+                             'cd '+shlex.quote(str(appdir))]
+        except (OSError, ValueError):
+            pass
     monitor = str(Path(__file__).resolve())
-    lines = ['#!/bin/sh',
+    lines = ['#!/bin/sh'] + env_lines + [
              'monitor='+shlex.quote(monitor),
              'registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"',
              'if [ -f "$monitor" ] && [ -f "$registry" ] && '
@@ -654,9 +667,45 @@ def wrap_appimage(path, manifest):
     return wrap_desktop('appimage:'+ident,path,'appimage',manifest=str(manifest),command_override=command,cwd_override=info.get('working_directory',''))
 
 
+
+def migrate_standalone_launchers():
+    """Move legacy monitored launchers to standalone launchers.
+
+    Only entries whose bytes still match our recorded hash are rewritten;
+    user-customized entries are reported and left untouched.
+    """
+    migrated, skipped = [], []
+    if not registry():
+        recover_registry_from_backups()
+    for key, spec in list(registry().items()):
+        if not isinstance(spec, dict) or 'original_text' not in spec:
+            continue
+        if spec.get('native_flatpak'):
+            continue
+        path = Path(spec.get('desktop', ''))
+        if not path.is_file() or path.is_symlink():
+            continue
+        name = spec.get('name', key)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != spec.get('desktop_hash'):
+            skipped.append(name)
+            continue
+        script = spec.get('standalone_launcher', '')
+        exec_line = desktop_values(path.read_text()).get('Exec', '')
+        if script and Path(script).is_file() and str(script) in exec_line:
+            continue
+        try:
+            rewrite_launcher(spec)
+            migrated.append(name)
+        except (OSError, ValueError, RuntimeError, configparser.Error):
+            skipped.append(name)
+    return dict(migrated=migrated, skipped=skipped)
+
+
 def synchronize():
     """Adopt only launchers backed by existing AppInstall ownership evidence."""
     errors=[]
+    migration = migrate_standalone_launchers()
+    errors.extend('Skipped customized launcher: '+name for name in migration['skipped'])
     container_file=data_root()/'containers/registry.json'
     if container_file.exists():
         lock=(container_file.parent/'operation.lock').open('a')
@@ -881,8 +930,12 @@ if __name__=='__main__':
     parser.add_argument('--restore-launchers',action='store_true');parser.add_argument('--forget');parser.add_argument('--launch');parser.add_argument('--action');parser.add_argument('--adopt-flatpak')
     parser.add_argument('--detach-launchers', action='store_true')
     parser.add_argument('--migrate-flatpak', action='store_true')
+    parser.add_argument('--migrate-standalone', action='store_true')
     parser.add_argument('files',nargs='*');args=parser.parse_args()
-    if args.migrate_flatpak:
+    if args.migrate_standalone:
+        result = migrate_standalone_launchers()
+        print(json.dumps(result, indent=2))
+    elif args.migrate_flatpak:
         result = migrate_flatpak_launchers()
         for name in result['migrated']:
             print('Migrated Flatpak launcher: '+name)

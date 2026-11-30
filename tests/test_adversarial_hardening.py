@@ -119,6 +119,61 @@ class StandaloneLauncherTests(unittest.TestCase):
                 env.stop()
 
 
+    def test_script_uses_only_system_python_and_no_appinstall_modules(self):
+        import shlex
+        import launch_monitor as lm
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = patch.dict(os.environ, {
+                'XDG_DATA_HOME': str(root/'data'),
+                'XDG_STATE_HOME': str(root/'state'),
+                'HOME': str(root),
+            })
+            env.start()
+            try:
+                desktop = root/'data/applications/plain.desktop'
+                desktop.parent.mkdir(parents=True)
+                desktop.write_text('[Desktop Entry]\nName=Plain\nExec=/bin/true %U\n')
+                spec = lm.wrap_desktop('appimage:plain', desktop, 'appimage')
+                script = Path(spec['standalone_launcher']).read_text()
+                self.assertIn('exec /bin/true', script)
+                for forbidden in ('import appimage_backend', 'import manager',
+                                  'PySide6', 'PyQt6', 'from launch_monitor'):
+                    self.assertNotIn(forbidden, script)
+            finally:
+                env.stop()
+
+    def test_extracted_appimage_script_restores_environment(self):
+        import shlex
+        import launch_monitor as lm
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = patch.dict(os.environ, {
+                'XDG_DATA_HOME': str(root/'data'),
+                'XDG_STATE_HOME': str(root/'state'),
+                'HOME': str(root),
+            })
+            env.start()
+            try:
+                appdir = root/'Applications'/'appdir'
+                appdir.mkdir(parents=True)
+                (appdir/'AppRun').write_text('#!/bin/sh\nexit 0\n')
+                manifest = root/'data/appinstall/extracted.json'
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                manifest.write_text(json.dumps({'target': str(root/'image.AppImage'),
+                                                'fallback': str(appdir), 'args': []}))
+                desktop = root/'data/applications/extracted.desktop'
+                desktop.parent.mkdir(parents=True, exist_ok=True)
+                desktop.write_text('[Desktop Entry]\nName=Extracted\nExec=/bin/true %U\n')
+                spec = lm.wrap_desktop('appimage:extracted-env', desktop, 'appimage',
+                                       manifest=str(manifest))
+                script = Path(spec['standalone_launcher']).read_text()
+                self.assertIn('export APPDIR='+str(appdir), script)
+                self.assertIn('export APPIMAGE=', script)
+                self.assertIn('cd '+shlex.quote(str(appdir)), script)
+            finally:
+                env.stop()
+
     def test_fallback_uses_recorded_override_not_appinstall_backend(self):
         import shlex
         import subprocess

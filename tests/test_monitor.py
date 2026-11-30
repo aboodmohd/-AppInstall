@@ -167,6 +167,43 @@ class MonitorTests(unittest.TestCase):
         self.assertIn('Env=APPIMAGELAUNCHER_DISABLE=1', text)
         self.assertIn('Path='+str(fallback), text)
 
+    def test_failed_monitored_launch_is_not_retried_automatically(self):
+        spec = self.spec("import sys; sys.exit(7)")
+        result = m.monitor(spec, notify=False, startup=0.5)
+        self.assertIn(result['status'], ('failed', 'exited_after_startup_unverified'))
+        self.assertEqual(len(m.history(spec['key'])), 1)
+
+    def test_legacy_monitored_launcher_migrates_and_customized_is_skipped(self):
+        import hashlib
+        root = self.root/'data/applications'
+        root.mkdir(parents=True, exist_ok=True)
+        legacy = root/'legacy.desktop'
+        legacy.write_text('[Desktop Entry]\nName=Legacy\nExec=/bin/echo LEGACY %U\n')
+        spec = m.wrap_desktop('appimage:legacy', legacy, 'appimage')
+        # Recreate the v1.10.0 direct-monitor Exec while keeping our hash.
+        old_exec = ('Exec='+m.desktop_quote(sys.executable)+' '+
+                    m.desktop_quote(ROOT/'launch_monitor.py')+
+                    ' --launch "appimage:legacy" -- %U')
+        text = '\n'.join(old_exec if l.startswith('Exec=') else l
+                         for l in legacy.read_text().splitlines())+'\n'
+        legacy.write_text(text)
+        spec['desktop_hash'] = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        m.update_registry('appimage:legacy', spec)
+        custom = root/'custom.desktop'
+        custom.write_text('[Desktop Entry]\nName=Custom\nExec=/bin/echo CUSTOM %U\n')
+        custom_spec = m.wrap_desktop('appimage:custom', custom, 'appimage')
+        custom_exec = ('Exec='+m.desktop_quote(sys.executable)+' '+
+                       m.desktop_quote(ROOT/'launch_monitor.py')+
+                       ' --launch "appimage:custom" -- %U')
+        custom_text = '\n'.join(custom_exec if l.startswith('Exec=') else l
+                                for l in custom.read_text().splitlines())+'\n'
+        custom.write_text(custom_text.replace('Name=Custom', 'Name=Renamed'))
+        result = m.migrate_standalone_launchers()
+        self.assertIn('Legacy', result['migrated'])
+        self.assertIn('Custom', result['skipped'])
+        self.assertIn('/launchers/', m.desktop_values(legacy.read_text())['Exec'])
+        self.assertNotIn('/launchers/', m.desktop_values(custom.read_text())['Exec'])
+
     def test_incomplete_registry_record_does_not_abort_uninstall(self):
         path = self.root/'broken.desktop'
         path.write_text('[Desktop Entry]\nName=Broken\nExec=true\n')

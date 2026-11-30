@@ -1,15 +1,22 @@
-# AppInstall v1.10.0 — Native ARM64 Support (release candidate)
+# AppInstall v1.10.1 — Application Independence, Reliability & Security Update (release candidate)
 
-Unpublished development candidate. The latest published stable release is v1.9.5.
+Unpublished development candidate. The latest published stable release is v1.10.0.
 
-Adds native `aarch64` host support to the one-command installer alongside `x86_64`,
-without enabling binfmt/QEMU or any other cross-architecture emulation. Native
-amd64/arm64 DEB and x86_64/aarch64 RPM packages are matched to the host while
-`all`/`noarch` packages keep working. AppImage, Flatpak, portable installs, the
-Premium UI and PySide6/Qt QML are covered by native ARM64 runtime CI.
+Applications installed or adopted through AppInstall no longer need AppInstall
+at runtime. Newly generated launchers are small standalone per-app scripts in
+the user data directory: they keep launch monitoring when AppInstall is present
+and execute the originally recorded command when its program files or registry
+are missing. Existing v1.10.0 monitored launchers migrate automatically while
+customized desktop entries are preserved.
 
-Candidate artifact prefix: `appinstall-1.10.0-portable.tar.gz`; native packages
-use `abood-appinstall` version `1.10.0-1`.
+Native package removal now detaches managed launchers before files are deleted
+(`prerm`, `%preun`, `pre_remove()`). Detach is idempotent and recovers from
+missing registries. Extracted AppImage environment variables are preserved.
+The update check has a 150 s timeout and the install path is timeout-bounded;
+timed-out helpers are killed as a process group.
+
+Candidate artifact prefix: `appinstall-1.10.1-portable.tar.gz`; native packages
+use `abood-appinstall` version `1.10.1-1`.
 
 ## Previous release notes
 
