@@ -452,6 +452,7 @@ class Engine:
                 files = self.enter(info,['dpkg-query','-L',info['name']]).decode().splitlines()
             else:
                 files = self.enter(info,['rpm','-ql',info['name']]).decode().splitlines()
+            info['installed_files'] = files
             entries = self.visible_entries(info, files)
             selected = choose(entries) if entries else None
             exports = self.export(info,selected) if selected else []
@@ -580,8 +581,6 @@ class Engine:
             text = path.read_text()
         except (OSError, UnicodeError):
             return False
-        if any(ch in text for ch in ('|', ';', '`', '$(', '>', '<')):
-            return False
         try:
             import configparser as _cp
             parser = _cp.ConfigParser(interpolation=None, strict=False)
@@ -591,13 +590,26 @@ class Engine:
             tokens = __import__('shlex').split(value)
         except Exception:
             return False
+        if any(ch in value for ch in ('|', ';', '`', '$(', '>', '<', '&')):
+            return False
         if len(tokens) < 4 or Path(tokens[0]).name not in ('distrobox-enter', 'distrobox'):
             return False
         try:
             index = tokens.index('-n') if '-n' in tokens else tokens.index('--name')
         except ValueError:
             return False
-        return index + 1 < len(tokens) and tokens[index + 1] == info['container']
+        if index + 1 >= len(tokens) or tokens[index + 1] != info['container']:
+            return False
+        # The command after -- must be a path owned by this package's recorded
+        # desktop file, not an arbitrary executable chosen in the launcher.
+        marker = tokens.index('--') if '--' in tokens else -1
+        if marker < 0 or marker + 1 >= len(tokens):
+            return False
+        target = Path(tokens[marker + 1])
+        files = info.get('installed_files')
+        if isinstance(files, (list, tuple)) and files:
+            return str(target) in files
+        return target.is_absolute() and '/applications/' not in str(target)
 
     def _recover_partial_export(self, info, desktop, record=None):
         apps = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'applications'
@@ -618,9 +630,21 @@ class Engine:
         icons = []
         iconroot = apps.parent/'icons'
         before = getattr(self, '_partial_icons_before', {})
-        if iconroot.exists():
+        try:
+            declared = __import__('configparser').ConfigParser(
+                interpolation=None, strict=False)
+            declared.optionxform = str
+            declared.read_string(predicted.read_text())
+            names = {Path(declared['Desktop Entry'].get('Icon', '')).name,
+                     Path(info.get('icon_name', '')).name}
+        except Exception:
+            names = set()
+        names.discard('')
+        if iconroot.exists() and names:
             for icon in iconroot.rglob('*'):
                 if not icon.is_file() or icon.is_symlink() or str(icon) in before:
+                    continue
+                if icon.stem not in names:
                     continue
                 try:
                     icons.append(dict(path=str(icon),
@@ -637,7 +661,6 @@ class Engine:
             else:
                 value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
                                           info['name']])
-            return value.decode(errors='replace').strip().splitlines()[0].strip()
         except (OSError, ValueError, IndexError, AttributeError, TypeError, RuntimeError):
             return ''
         lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]

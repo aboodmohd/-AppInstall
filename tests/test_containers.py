@@ -80,6 +80,7 @@ class ContainerTests(unittest.TestCase):
         apps = self.root/'data/applications'
         apps.mkdir(parents=True, exist_ok=True)
         info = self._rpm_info()
+        info['installed_files'] = ['/opt/OpenCode/ai.opencode']
         engine = self.engine()
         key = engine.key(info)
         engine.registry[key] = dict(info, status='installing', exports=[], icons=[])
@@ -107,6 +108,7 @@ class ContainerTests(unittest.TestCase):
         apps = self.root/'data/applications'
         apps.mkdir(parents=True, exist_ok=True)
         info = self._rpm_info()
+        info['installed_files'] = ['/opt/OpenCode/ai.opencode']
         engine = self.engine()
         key = engine.key(info)
         engine.registry[key] = dict(info, status='needs-repair', exports=[], icons=[])
@@ -213,6 +215,54 @@ class ContainerTests(unittest.TestCase):
         record = engine.install(info, lambda entries: None)
         self.assertEqual(record['status'], 'installed')
         self.assertTrue(any('dnf' in args for args in calls))
+
+    def test_hostile_installed_version_is_rejected(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        engine.enter = lambda *_a, **_k: b'EVIL VERSION WITH SPACES\n'
+        self.assertEqual(engine._installed_version(info), '')
+
+    def test_shape_valid_but_foreign_executable_is_not_adopted(self):
+        apps = self.root/'data/applications'
+        apps.mkdir(parents=True, exist_ok=True)
+        info = self._rpm_info()
+        info['installed_files'] = ['/opt/OpenCode/ai.opencode']
+        engine = self.engine()
+        desktop = '/usr/share/applications/ai.opencode.desktop'
+        predicted = apps/('fedora-apps-'+Path(desktop).name)
+        predicted.write_text('[Desktop Entry]\nName=Forged\nExec=/usr/bin/distrobox-enter '
+                             '-n fedora-apps -- /usr/bin/evil %U\n')
+        engine.enter = lambda *_a, **_k: b''
+        with self.assertRaisesRegex(RuntimeError, 'unrelated or modified'):
+            engine.export(info, desktop)
+
+    def test_unrelated_icon_is_not_claimed_or_deleted(self):
+        apps = self.root/'data/applications'
+        apps.mkdir(parents=True, exist_ok=True)
+        icons = apps.parent/'icons/hicolor/256x256/apps'
+        icons.mkdir(parents=True)
+        victim = icons/'victim.png'
+        victim.write_bytes(b'DO-NOT-TOUCH')
+        info = self._rpm_info()
+        info['installed_files'] = ['/opt/OpenCode/ai.opencode']
+        engine = self.engine()
+        desktop = '/usr/share/applications/ai.opencode.desktop'
+        predicted = apps/('fedora-apps-'+Path(desktop).name)
+        content = ('[Desktop Entry]\nName=OpenCode\nExec=/usr/bin/distrobox-enter '
+                   '-n fedora-apps -- /opt/OpenCode/ai.opencode %U\nIcon=ai.opencode\n')
+        def fail(*args, **kwargs):
+            if 'distrobox-export' in args[1]:
+                predicted.write_text(content)
+                victim.write_bytes(b'CHANGED')
+                raise RuntimeError('interrupted')
+            return b''
+        engine.enter = fail
+        with self.assertRaises(RuntimeError):
+            engine.export(info, desktop)
+        key = engine.key(info)
+        if key in engine.registry:
+            self.assertNotIn(str(victim),
+                             [i['path'] for i in engine.registry[key].get('icons', [])])
 
     def test_deb_metadata_and_spaces(self):
         payload=deb(); info=self.inspect(payload); self.assertEqual(info['name'],'example'); self.assertEqual(info['dependencies'],'libc6')
