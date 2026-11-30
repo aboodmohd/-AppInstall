@@ -2293,8 +2293,13 @@ class Bridge(QtCore.QObject):
 
     @QtCore.Slot(bool)
     def checkUpdates(self, manual=True):
-        if self._update_operation or self._update_tag:
+        failed_install = self._update_status in (
+            'Update did not complete', 'Update installation failed: timeout')
+        if self._update_operation or (self._update_tag and not (manual and failed_install)):
             return
+        if failed_install:
+            self._update_tag = ''
+            self.updateTagChanged.emit('')
         if not manual:
             preferences = settings.read()
             last_check = preferences.get('last_update_check', 0)

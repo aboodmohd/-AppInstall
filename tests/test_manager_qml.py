@@ -1225,6 +1225,14 @@ class BridgeUpdateTests(QmlManagerBase):
         self.process.kill.assert_called_once_with()
         self.assertEqual(self.bridge._update_operation, '')
 
+    def test_manual_recheck_after_failed_install(self):
+        self.bridge._update_tag = 'v9.9.9'
+        self.bridge._update_status = 'Update did not complete'
+        self.process.start.reset_mock()
+        self.bridge.checkUpdates(True)
+        self.assertEqual(self.bridge._update_tag, '')
+        self.process.start.assert_called_once()
+
     def test_install_update_has_a_timeout_and_recovers(self):
         self.bridge._update_tag = 'v9.9.9'
         self.bridge.installUpdate()

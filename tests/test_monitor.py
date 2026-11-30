@@ -147,6 +147,26 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(result['restored'], ['Lost App'])
         self.assertEqual(m.desktop_values(path.read_text())['Exec'], '/bin/true %U')
 
+    def test_extracted_appimage_restores_runner_environment(self):
+        root = self.root/'data/applications'
+        root.mkdir(parents=True, exist_ok=True)
+        path = root/'extracted.desktop'
+        path.write_text('[Desktop Entry]\nName=Extracted\nExec=/bin/true %U\n')
+        fallback = self.root/'Applications'/'appdir'
+        fallback.mkdir(parents=True)
+        (fallback/'AppRun').write_text('#!/bin/sh\nexit 0\n')
+        manifest = self.root/'data/appinstall/extracted.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'target': str(self.root/'app.AppImage'),
+                                        'fallback': str(fallback), 'args': []}))
+        m.wrap_desktop('appimage:extracted', path, 'appimage',
+                       manifest=str(manifest))
+        m.restore_launchers(preserve_records=True)
+        text = path.read_text()
+        self.assertIn('Env=APPDIR='+str(fallback), text)
+        self.assertIn('Env=APPIMAGELAUNCHER_DISABLE=1', text)
+        self.assertIn('Path='+str(fallback), text)
+
     def test_incomplete_registry_record_does_not_abort_uninstall(self):
         path = self.root/'broken.desktop'
         path.write_text('[Desktop Entry]\nName=Broken\nExec=true\n')

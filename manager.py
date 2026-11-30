@@ -1898,8 +1898,13 @@ class ManagerWindow(QMainWindow):
             QMessageBox.warning(self, 'AppInstall', 'Launcher re-export failed: '+str(error))
 
     def _check_updates(self, manual=False):
-        if self.update_operation or self.update_tag:
+        failed_install = self.update_status.text() in (
+            'Update did not complete', 'Update installation failed: timeout')
+        if self.update_operation or (self.update_tag and not (manual and failed_install)):
             return
+        if failed_install:
+            self.update_tag = ''
+            self.updateTagChanged.emit('')
         if not manual:
             last_check = settings.read().get('last_update_check', 0)
             now = time.time()

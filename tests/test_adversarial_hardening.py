@@ -104,6 +104,21 @@ class NativeRemovalSafetyTests(unittest.TestCase):
         self.assertIn('self._release_engine()', code)
         self.assertIn('pre_remove()', source('appinstall.install'))
 
+    def test_deb_rpm_uninstall_checks_modified_launcher(self):
+        code = source('diagnostics_core.py')
+        self.assertIn("spec['format'] in ('deb','rpm')", code)
+        self.assertIn("Application kept, but its edited desktop launcher", code)
+
+    def test_manual_recheck_after_failed_install_is_allowed(self):
+        qml = source('manager_qml.py')
+        self.assertIn('failed_install = self._update_status in (', qml)
+        widgets = source('manager.py')
+        self.assertIn('failed_install = self.update_status.text() in (', widgets)
+
+    def test_extracted_appimage_environment_is_restored(self):
+        self.assertIn('Env=APPIMAGELAUNCHER_DISABLE=1',
+                      source('launch_monitor.py'))
+
     def test_self_update_install_is_timeout_bounded(self):
         qml = source('manager_qml.py')
         self.assertIn("if operation not in ('check', 'install')", qml)

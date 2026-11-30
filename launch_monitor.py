@@ -679,6 +679,22 @@ def restore_launchers(preserve_records=False):
                 if cwd and not any(char in cwd for char in '\r\n'):
                     text = text.replace('[Desktop Entry]\n',
                                         '[Desktop Entry]\nPath='+cwd.replace('\\', '\\\\')+'\n', 1)
+                # Extracted AppImages need the environment their runner sets.
+                manifest = Path(spec.get('manifest', ''))
+                if manifest.is_file():
+                    try:
+                        details = json.loads(manifest.read_text())
+                        root = details.get('fallback', '')
+                        if root and (Path(root)/'AppRun').is_file():
+                            env = ('Env=APPIMAGELAUNCHER_DISABLE=1\n'
+                                   'Env=APPDIR='+root+'\n'
+                                   'Env=APPIMAGE='+str(details.get('target',''))+'\n'
+                                   'Path='+root+'\n')
+                            if 'Env=APPDIR=' not in text:
+                                text = text.replace('[Desktop Entry]\n',
+                                                    '[Desktop Entry]\n'+env, 1)
+                    except (OSError, ValueError):
+                        pass
             if preserve_records and spec['format'] == 'flatpak':
                 appid = spec.get('appid', '')
                 from package_meta import APPID_PATTERN

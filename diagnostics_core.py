@@ -191,6 +191,8 @@ def uninstall(key, cleanup=()):
     cleanup = validate_cleanup(key, cleanup)
     spec=monitor.registry()[key]
     if spec['format'] in ('deb','rpm'):
+        if Path(spec.get('desktop', '')).is_file() and not remove_owned_launcher(spec):
+            return 'Application kept, but its edited desktop launcher was left for review.'
         from container_backend import Engine
         engine=Engine()
         try:engine.uninstall(key, cleanup=cleanup)

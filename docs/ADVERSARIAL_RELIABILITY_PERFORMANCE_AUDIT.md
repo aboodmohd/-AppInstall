@@ -217,6 +217,64 @@ checks. Those remain limitations, not passed tests.
 - All GitHub checks must be green before this branch is marked ready; results
   are recorded in the draft PR.
 
+## Priority 1 — real removal proofs in disposable containers
+
+All three native formats were tested with rootless Podman using the branch
+candidate package and a real third-party application, without touching the live
+desktop:
+
+- Debian 13: built the candidate `.deb`, installed it with
+  `dpkg --force-depends -i`, wrapped a launcher for `/usr/bin/hello` as a test
+  user, ran `apt-get purge abood-appinstall`, and confirmed `prerm` restored
+  `Exec=/usr/bin/hello` and `/usr/bin/hello` still ran after
+  `/usr/lib/abood-appinstall/launch_monitor.py` was gone.
+- Fedora 44: built the candidate `.noarch.rpm`, installed with `rpm -i
+  --nodeps`, wrapped `/usr/bin/hello`, ran `dnf -y remove abood-appinstall`,
+  and confirmed `%preun` restored the launcher and the app still ran.
+- Arch: built the candidate `any` package with `makepkg --nodeps`, installed
+  with `pacman -U`, wrapped `/usr/bin/bc`, ran `pacman -R --noconfirm`, and
+  confirmed `pre_remove()` restored the launcher and `echo 1+1 | bc` still
+  worked.
+
+Not executed: `pacman -Rs` dependency-cleanup behavior, portable uninstaller
+with a full real application set, FUSE/extracted AppImage relaunch after
+removal, legacy wrapped Flatpak relaunch, adopted/URL/Discover installs,
+multi-user and interrupted-removal scenarios. These remain limitations.
+
+## Priority 3 — remaining concerns resolved
+
+- Extracted AppImages: `restore_launchers()` now restores
+  `APPIMAGELAUNCHER_DISABLE`, `APPDIR`, `APPIMAGE` and `Path` from the recorded
+  manifest; regression in `tests/test_monitor.py`.
+- Manual re-check after a failed self-update install is now allowed in both
+  managers; regression in `tests/test_manager_qml.py`.
+- `diagnostics_core.uninstall()` now keeps the record when a managed DEB/RPM
+  desktop launcher was modified.
+- Discover loading was exercised by the existing catalog jobs and the native
+  ARM64 repository-metadata job; no new failure found.
+
+## Priority 4 — performance stress
+
+Synthetic libraries of 10, 50, 100, 500 and 1000 records, median of three
+runs, identical isolated profiles, published v1.10.0 source vs candidate:
+
+| Records | load baseline / candidate (s) | search baseline / candidate (s) | role scan baseline / candidate (s) |
+|---:|---:|---:|---:|
+| 10 | 0.0000 / 0.0000 | 0.0000 / 0.0000 | 0.0008 / 0.0007 |
+| 50 | 0.0000 / 0.0001 | 0.0000 / 0.0001 | 0.0038 / 0.0040 |
+| 100 | 0.0002 / 0.0001 | 0.0001 / 0.0001 | 0.0080 / 0.0072 |
+| 500 | 0.0002 / 0.0003 | 0.0003 / 0.0002 | 0.0076 / 0.0073 |
+| 1000 | 0.0005 / 0.0004 | 0.0004 / 0.0004 | 0.0081 / 0.0073 |
+
+Cold/warm QML load across five open/close cycles: median **0.116 s baseline**
+vs **0.1156 s candidate**, worst case 0.4609 s vs 0.3337 s (noisy); peak RSS
+176,472 kB vs 177,104 kB. `install_mode.native_installation()` memoization
+remains the only measured improvement (1000 cached calls 0.000253 s total).
+
+No genuine 1/2/4 GiB AppImage was available; `/tmp` has 3.7 GiB free, so a 4
+GiB test was not possible and synthetic padding would not be a real AppImage.
+Not executed: idle CPU over a long session, HiDPI scaling, GNOME session.
+
 ## Independent re-review and bypass attempts
 
 A second reviewer attempted to defeat each new protection on disposable
@@ -248,8 +306,11 @@ Corrective commit: `3efac8f` plus the follow-up hardening on this branch.
 
 - No physical ARM64 desktop; ARM64 evidence is native GitHub runners and
   containers.
-- No real 1/2/4 GiB AppImage tests, no 1000-record synthetic library stress
-  run, and no fuzz/property-based suite in this pass.
+- No genuine 1/2/4 GiB AppImage tests (no real artifacts; 4 GiB also exceeds
+  available `/tmp` space), no fuzz/property-based suite in this pass.
+- Real container proofs covered native DEB/RPM removal only; FUSE and
+  extracted AppImage relaunch, Flatpak legacy wrappers, adopted/URL/Discover
+  installs, multi-user and interrupted removal were not executed.
 - No real package-manager removal of the live installation (explicitly
   forbidden); removal scriptlets were validated by source assertions and
   isolated detach runs only.
