@@ -213,13 +213,41 @@ marker, so a rejected retry cannot withdraw an earlier committed record.
 A directory at the pending-journal path is moved intact into a freshly
 created quarantine directory. Legacy migration and restore take the same
 operation lock before reading records.
-Final independent verification is still required. GUI
-argument parity, the complete real lifecycle matrix, and a final ARM64 and
-artifact run are not established by the focused tests.
+At `217f96d`, independent static review cleared the three final recovery
+findings it rechecked. The isolated full suite ran 866 tests (865 passed,
+one skipped); all 39 CI checks passed, including native ARM64 and four
+candidate artifacts plus `SHA256SUMS`.
 
-## Regression tests
+## Final acceptance findings for `217f96d`
 
-`tests/test_containers.py` now covers: broken symlink export, partial-export
-recovery with idempotent retry, adoption of a verified orphan launcher,
-continued refusal of unrelated launchers, and skipping reinstall when the
-package is already present.
+- **Standalone launch with `Path=`: failed.** The production renderer kept
+  `-title "Test Title" %f` in the generated desktop entry for a disposable
+  `xterm` fixture. The generated standalone script supplied
+  `distrobox-enter --workdir /tmp`; Distrobox 1.8.2.5 on the acceptance host
+  rejected that option with exit status 1 before starting an application.
+  This is a container-launch compatibility blocker, not a failed package
+  install or a recurrence of the OpenCode orphan conflict.
+- **KDE launch and post-uninstall verification: not passed.** A separate
+  KWin virtual session started its own Xwayland display, but the bounded
+  `kstart --application` run did not observe a normally mapped `xterm`
+  window. The harness stopped before the disposable AppInstall uninstall,
+  so post-uninstall launch and OpenCode URL delivery were not verified.
+  This timeout does not establish the cause of the window failure.
+- **Native export via Distrobox: passed.** In two newly created rootless
+  containers, APT installed Debian `xterm` `398-1` and DNF installed the
+  genuine OpenCode RPM `2.4.3-1`. The production exporter created desktop
+  entries for both via real Distrobox queries. For each, it refused a
+  pre-existing customized entry unchanged, named the conflicting path in
+  its backup-and-move guidance, and exported after the file was moved aside
+  in the disposable profile. The unrelated entry and dangling Wildcard
+  symlink were unchanged.
+- **Argument checks:** `desktop-file-validate` accepted the generated fixture
+  with distinct main and action commands, and `sh -n` accepted both wrappers.
+  A separate command sent a spaced argument, a URL and a literal percent
+  through the disposable Debian Distrobox; all three arrived intact. These
+  checks do not substitute for observing desktop field expansion at launch.
+- **Export and recovery regressions:** the 20 transactional tests passed
+  on this commit. They cover refusal of customized and ambiguous launchers,
+  safe backup-and-move guidance, preservation of the broken Wildcard symlink,
+  and journal recovery. The genuine OpenCode probe above used native RPM
+  responses via a Podman adapter; it did not verify a visible KDE launch.
