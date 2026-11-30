@@ -320,9 +320,12 @@ Real survival evidence (disposable profiles/containers, no live host changes):
   (`LARGE_APPIMAGE_OK`);
 - a real Flatpak installed into an isolated user Flatpak directory launched
   (`gnome-calculator 51.1`) with the monitor path removed;
-- a real `hello` DEB in a disposable Debian container launched from its
-  standalone launcher after `/usr/lib/abood-appinstall/launch_monitor.py` was
-  deleted;
+- a real `hello` DEB in a disposable Debian container and a real `hello` RPM
+  in a disposable Fedora 44 container each launched from their standalone
+  launchers after `/usr/lib/abood-appinstall/launch_monitor.py` was deleted;
+- a genuine extracted AppImage installed with `fallback=True` launched after
+  both the monitor and `appimage_backend.py` paths were made nonexistent, with
+  `APPDIR`/`APPIMAGE` exported by the standalone script;
 - native DEB/RPM/Arch package removals had already been proven to detach via
   `prerm`/`%preun`/`pre_remove()`.
 
