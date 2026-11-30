@@ -629,10 +629,8 @@ class Engine:
         path = monitor.data_root().parent/'applications'/(container+'-'+Path(desktop).name)
         prefix = ['/usr/bin/distrobox-enter', '-n', container]
         cwd = monitor.decode_value(meta.pop('Path', ''))
-        if cwd:
-            if not cwd.startswith('/') or any(ord(char) < 32 for char in cwd):
-                raise RuntimeError('Invalid container desktop working directory.')
-            prefix += ['--workdir', cwd]
+        if cwd and (not cwd.startswith('/') or any(ord(char) < 32 for char in cwd)):
+            raise RuntimeError('Invalid container desktop working directory.')
         prefix += ['--']
         meta.pop('TryExec', None)
         supported = {'Type', 'Name', 'GenericName', 'Comment', 'Exec', 'Icon',
@@ -660,7 +658,9 @@ class Engine:
                 raise RuntimeError('Invalid desktop command.')
             executables.append(executable)
             command = prefix + [executable]
-            script = '#!/bin/sh\nexec '+shlex.join(command)+' "$@"\n'
+            # Distrobox has no --workdir option; GNU env changes directory after entry.
+            standalone = prefix + (['/usr/bin/env', '--chdir='+cwd, '--'] if cwd else []) + [executable]
+            script = '#!/bin/sh\nexec '+shlex.join(standalone)+' "$@"\n'
             script_id = hashlib.sha256((key+'\0'+action+'\0'+script).encode()).hexdigest()
             script_path = monitor.data_root()/'launchers'/(script_id+'.sh')
             scripts[script_path] = script

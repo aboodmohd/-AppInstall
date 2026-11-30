@@ -1,6 +1,10 @@
 import hashlib
 import os
+import json
 from pathlib import Path
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -288,3 +292,36 @@ class TransactionalExportTests(unittest.TestCase):
         recovered.enter = lambda *_: b''
         recovered.uninstall('rpm:other')
         self.assertNotIn('rpm:other', recovered.registry)
+
+    def test_working_directory_and_arguments_use_distrobox_1_8_exec_boundary(self):
+        directory = self.root / """working dir é "double" 'single'"""
+        directory.mkdir()
+        source = ('[Desktop Entry]\nName=OpenCode\nType=Application\n'
+                  f'Path={directory}\nExec={sys.executable} %U\n')
+        _, desktop, scripts, spec, _ = backend.Engine._export_plan(
+            self.info, self.desktop, source)
+        self.assertIn(' %U\n', desktop)
+        self.assertEqual(spec['cwd'], str(directory))
+        self.assertNotIn('--workdir', spec['command'])
+
+        # Distrobox 1.8.2.5 accepts -n NAME -- COMMAND, not --workdir.
+        distrobox = self.root/'distrobox-enter'
+        distrobox.write_text('#!/bin/sh\n'
+                             '[ "$1" = -n ] && [ "$2" = fedora-apps ] && '
+                             '[ "$3" = -- ] || { echo "Unsupported Distrobox option" >&2; exit 1; }\n'
+                             'shift 3\nexec "$@"\n')
+        distrobox.chmod(0o700)
+        launcher = next(iter(scripts.values())).replace('/usr/bin/distrobox-enter', shlex.quote(str(distrobox)), 1)
+        script = self.root/'standalone.sh'
+        script.write_text(launcher)
+        argv = ['-c', 'import json, os, sys; print(json.dumps([os.getcwd(), '
+                'sys.argv[1:], os.environ["APPINSTALL_TEST_VALUE"]]))',
+                'opencode://test/a%20b', 'spaced "argument"']
+        env = dict(os.environ, APPINSTALL_TEST_VALUE='preserved')
+        output = subprocess.check_output(['/bin/sh', str(script), *argv], env=env)
+        self.assertEqual(json.loads(output), [str(directory), argv[2:], 'preserved'])
+        directory.rmdir()
+        result = subprocess.run(['/bin/sh', str(script), *argv], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'cannot change directory', result.stderr)
+        self.assertEqual(result.stdout, b'')
