@@ -13,6 +13,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -746,8 +747,18 @@ class Engine:
 
     def _quarantine_export(self, conflict):
         from launch_monitor import export_directory, update_registry
-        name = 'export-quarantine-'+uuid.uuid4().hex+'.json'
+        name = 'export-quarantine-'+uuid.uuid4().hex
         with export_directory(self.root) as directory:
+            pending = self._export_journal.name
+            mode = os.stat(pending, dir_fd=directory, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                os.mkdir(name, 0o700, dir_fd=directory)
+                with export_directory(self.root/name) as quarantine:
+                    os.rename(pending, pending, src_dir_fd=directory, dst_dir_fd=quarantine)
+                    os.fsync(quarantine)
+                os.fsync(directory)
+                return
+            name += '.json'
             os.link(self._export_journal.name, name, src_dir_fd=directory,
                     dst_dir_fd=directory, follow_symlinks=False)
             os.fsync(directory)
@@ -775,7 +786,10 @@ class Engine:
             tx = json.loads(monitor.read_export_file(journal))
             info, desktop = tx['identity'], tx['desktop']
             uuid.UUID(tx['id'])
-            path, output, scripts, spec, executables = self._export_plan(info, desktop, tx['source'], tx['id'])
+            uuid.UUID(tx['desktop_marker'])
+            path, output, scripts, spec, executables = self._export_plan(
+                info, desktop, tx['source'], tx['desktop_marker'])
+            spec['export_attempt'] = tx['id']
             expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
             expected[str(path)] = spec['desktop_hash']
             previous = tx['previous']
@@ -863,7 +877,8 @@ class Engine:
             raise RuntimeError('Launcher needs replacement; back up and move it aside before retrying: '+str(path))
         expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
         expected[str(path)] = spec['desktop_hash']
-        atomic_json(self._export_journal, dict(id=transaction, state='prepared',
+        atomic_json(self._export_journal, dict(id=str(uuid.uuid4()), state='prepared',
+                    desktop_marker=transaction,
                     identity=info, container_id=container_id,
                     desktop=desktop, source=source, previous=previous,
                     expected=expected))

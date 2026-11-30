@@ -98,9 +98,10 @@ def read_export_file(path):
     path = Path(path)
     with export_directory(path.parent) as directory:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise UnsafeExportFile('Invalid export file: '+str(path))
         with os.fdopen(fd, 'rb') as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise UnsafeExportFile('Invalid export file: '+str(path))
             return handle.read()
 
 
@@ -170,7 +171,7 @@ def update_registry(key, value=None, *, expected_transaction=None):
             records = {}
         if expected_transaction is not None and (
                 not isinstance(records.get(key), dict) or
-                records[key].get('export_transaction') != expected_transaction):
+                records[key].get('export_attempt') != expected_transaction):
             return
         if value is None:
             records.pop(key, None)
@@ -865,8 +866,7 @@ def restore_launchers(preserve_records=False):
     container_file=data_root()/'containers/registry.json'
     lock=None
     try:
-        if container_file.exists():
-            lock=container_operation_lock()
+        lock=container_operation_lock()
         containers=json.loads(read_export_file(container_file)) if container_file.exists() else {}
         changed_container_exports = False
         for key,spec in registry().items():

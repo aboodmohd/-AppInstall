@@ -97,7 +97,7 @@ class SourceUpgradeSmokeTests(unittest.TestCase):
 
         # Desktop registration removal is not application-data removal.
         registry = self.state / "containers/registry.json"
-        registry.parent.mkdir(parents=True)
+        registry.parent.mkdir(parents=True, exist_ok=True)
         data = {"rpm:keep": {"name": "Keep", "status": "installed"}}
         registry.write_text(json.dumps(data))
         self.register("--uninstall")

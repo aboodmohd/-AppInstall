@@ -208,7 +208,11 @@ marks the affected record for repair; manager repair uses the container
 record for package metadata. A dangling symlink appearing after preparation
 is now quarantined without being changed. On stale replay after a partial
 commit, only the launch record with the same transaction ID is withdrawn.
-Legacy migration takes the same operation lock before reading records.
+An unchanged re-export uses a new attempt ID without changing the desktop
+marker, so a rejected retry cannot withdraw an earlier committed record.
+A directory at the pending-journal path is moved intact into a freshly
+created quarantine directory. Legacy migration and restore take the same
+operation lock before reading records.
 Final independent verification is still required. GUI
 argument parity, the complete real lifecycle matrix, and a final ARM64 and
 artifact run are not established by the focused tests.

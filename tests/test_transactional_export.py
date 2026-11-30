@@ -260,3 +260,31 @@ class TransactionalExportTests(unittest.TestCase):
         self.assertEqual(launch_monitor.registry(), {'rpm:other': {'name': 'Unrelated'}})
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(reopened.registry['rpm:opencode']['status'], 'needs-repair')
+
+    def test_replay_rejection_before_launch_registry_write_keeps_committed_record(self):
+        self.export()
+        committed = launch_monitor.registry()['rpm:opencode']
+        with patch.object(launch_monitor, 'update_registry', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.export()
+        self.engine.close()
+        with patch.object(backend.Engine, '_installed_version', return_value='3.0-1'):
+            recovered = backend.Engine()
+        self.addCleanup(recovered.close)
+        self.assertEqual(launch_monitor.registry()['rpm:opencode'], committed)
+        self.assertEqual(recovered.registry['rpm:opencode']['status'], 'needs-repair')
+
+    def test_directory_at_pending_journal_is_quarantined_intact(self):
+        pending = self.engine._export_journal
+        pending.mkdir()
+        (pending/'user-file').write_bytes(b'keep')
+        self.engine.close()
+        recovered = backend.Engine()
+        self.addCleanup(recovered.close)
+        copies = list(recovered.root.glob('export-quarantine-*/pending-export.json/user-file'))
+        self.assertEqual([path.read_bytes() for path in copies], [b'keep'])
+        self.assertFalse(pending.exists())
+        recovered.registry['rpm:other'] = dict(self.info, name='other', exports=[])
+        recovered.enter = lambda *_: b''
+        recovered.uninstall('rpm:other')
+        self.assertNotIn('rpm:other', recovered.registry)
