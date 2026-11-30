@@ -28,10 +28,10 @@ def desktop(path):
 
 
 def quote(value):
-    value = str(value).replace('\\', '\\\\\\\\')
-    for char in ('"', '`', '$'):
-        value = value.replace(char, '\\\\' + char)
-    return '"' + value.replace('%', '%%') + '"'
+    # Desktop Exec needs two escaping layers; reuse the monitored helper's
+    # tested implementation instead of hand-rolling a divergent variant.
+    from launch_monitor import desktop_quote
+    return desktop_quote(value)
 
 
 def arguments(value):
@@ -218,6 +218,7 @@ def install(source, destination, fallback=False):
             candidates = [root/'.DirIcon'] + list(root.rglob(Path(iconname).name + '.*'))
         else:
             candidates = [root/'.DirIcon']
+        themed_icon = None
         for candidate in candidates:
             try:
                 resolved = candidate.resolve(strict=True)
@@ -234,17 +235,18 @@ def install(source, destination, fallback=False):
                 if re.fullmatch(r'[A-Za-z0-9_.-]+', iconname):
                     themed = data/'icons/hicolor'/('scalable' if suffix == '.svg' else '256x256')/'apps'
                     themed.mkdir(parents=True, exist_ok=True)
-                    themed_icon = themed/(iconname+suffix)
+                    themed_icon_path = themed/(iconname+suffix)
                     # The themed namespace is shared with other apps.
                     # Never overwrite a pre-existing user icon or follow
                     # its symlink; our desktop launcher already uses the
                     # generation-owned absolute icon path.
                     try:
-                        fd = os.open(themed_icon, os.O_WRONLY | os.O_CREAT |
+                        fd = os.open(themed_icon_path, os.O_WRONLY | os.O_CREAT |
                                      os.O_EXCL | os.O_NOFOLLOW, 0o644)
                         with os.fdopen(fd, 'wb') as output, \
                              open(installed_icon, 'rb') as source:
                             shutil.copyfileobj(source, output)
+                        themed_icon = themed_icon_path
                     except FileExistsError:
                         pass
                 break
@@ -273,10 +275,16 @@ def install(source, destination, fallback=False):
         lines.append('TryExec='+str(target))
         text = '\n'.join(lines)+'\n'
         # Only validated, fully staged artifacts are made visible.
-        staged_manifest = manifest.with_suffix('.new')
-        staged_manifest.write_text(json.dumps(info))
-        staged_entry = entry.with_suffix('.new')
-        staged_entry.write_text(text)
+        fd, staged_name = tempfile.mkstemp(dir=manifest.parent,
+                                           prefix='.manifest-', suffix='.tmp')
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(info, handle)
+        staged_manifest = Path(staged_name)
+        fd, staged_name = tempfile.mkstemp(dir=entry.parent,
+                                           prefix='.entry-', suffix='.tmp')
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        staged_entry = Path(staged_name)
         old_entry = entry.read_bytes() if entry.exists() else None
         old_manifest = manifest.read_bytes() if manifest.exists() else None
         staged_manifest.replace(manifest)
@@ -285,6 +293,8 @@ def install(source, destination, fallback=False):
         try:
             launch_monitor.wrap_appimage(entry, manifest)
         except Exception:
+            if themed_icon is not None:
+                themed_icon.unlink(missing_ok=True)
             if old_entry is None:
                 entry.unlink(missing_ok=True)
             else:
@@ -296,8 +306,10 @@ def install(source, destination, fallback=False):
             raise
     except Exception:
         shutil.rmtree(generation, ignore_errors=True)
-        manifest.with_suffix('.new').unlink(missing_ok=True)
-        entry.with_suffix('.new').unlink(missing_ok=True)
+        if 'staged_manifest' in locals() and staged_manifest is not None:
+            staged_manifest.unlink(missing_ok=True)
+        if 'staged_entry' in locals() and staged_entry is not None:
+            staged_entry.unlink(missing_ok=True)
         raise
     return entry
 

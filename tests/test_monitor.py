@@ -128,6 +128,25 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(path.is_symlink())
         self.assertEqual(m.desktop_values(path.read_text())['Name'], 'Updated')
 
+    def test_detach_retry_is_idempotent(self):
+        path = self.root/'retry.desktop'
+        path.write_text('[Desktop Entry]\nName=Retry App\nExec=/bin/true %U\n')
+        m.wrap_desktop('test:retry', path, 'test')
+        first = m.restore_launchers(preserve_records=True)
+        self.assertEqual(first['restored'], ['Retry App'])
+        second = m.restore_launchers(preserve_records=True)
+        self.assertEqual(second['skipped_modified'], [])
+
+    def test_missing_registry_recovers_launchers_from_backups(self):
+        path = self.root/'data/applications/lost.desktop'
+        path.parent.mkdir(parents=True)
+        path.write_text('[Desktop Entry]\nName=Lost App\nExec=/bin/true %U\n')
+        m.wrap_desktop('test:lost', path, 'test')
+        (m.data_root()/'launchers.json').unlink()
+        result = m.restore_launchers(preserve_records=True)
+        self.assertEqual(result['restored'], ['Lost App'])
+        self.assertEqual(m.desktop_values(path.read_text())['Exec'], '/bin/true %U')
+
     def test_incomplete_registry_record_does_not_abort_uninstall(self):
         path = self.root/'broken.desktop'
         path.write_text('[Desktop Entry]\nName=Broken\nExec=true\n')

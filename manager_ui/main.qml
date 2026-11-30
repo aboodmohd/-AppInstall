@@ -286,7 +286,7 @@ ApplicationWindow {
 
                     Menu {
                         objectName: "toolsMenuButton"
-                        title: qsTr("Tools & diagnostics")
+                        title: qsTr("Tools && diagnostics")
                             MenuItem {
                                 text: qsTr("Check for AppInstall Updates")
                                 enabled: bridge.actionVisible && bridge.updateTag === ""

@@ -10,3 +10,8 @@ _repair_desktop_entries() {
 
 post_install() { _repair_desktop_entries; }
 post_upgrade() { _repair_desktop_entries; }
+
+pre_remove() {
+  [ -x /usr/lib/abood-appinstall/detach-native-launchers.sh ] || return 0
+  /usr/lib/abood-appinstall/detach-native-launchers.sh || true
+}

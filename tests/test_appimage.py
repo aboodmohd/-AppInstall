@@ -161,7 +161,7 @@ class AppImageTests(unittest.TestCase):
                 # old manifest, launcher and payload must survive together.
                 real_replace = Path.replace
                 def fail_launcher(path, target):
-                    if path.parent == entry.parent and path.suffix == '.new':
+                    if path.parent == entry.parent and path.suffix == '.tmp':
                         raise OSError(errno.ENOSPC, 'simulated full filesystem')
                     return real_replace(path, target)
                 with patch.object(Path, 'replace', fail_launcher):

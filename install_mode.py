@@ -5,6 +5,7 @@ Read-only by default. The only mutation is an explicit desktop-entry repair,
 which rewrites the Exec line of an AppInstall entry whose launcher is missing
 or points outside the verified native installation.
 """
+import functools
 import os
 from pathlib import Path
 import shlex
@@ -40,6 +41,7 @@ def owner(path):
     return ''
 
 
+@functools.lru_cache(maxsize=1)
 def native_installation():
     """True only when a verified native package owns the CLI."""
     return NATIVE_EXEC.is_file() and owner(NATIVE_EXEC) == PACKAGE

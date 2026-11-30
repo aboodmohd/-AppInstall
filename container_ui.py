@@ -120,11 +120,20 @@ class Workflow(QDialog):
         self.setStyleSheet(ui_style.primary_button_stylesheet(self)+ui_style.ghost_button_stylesheet(self))
         self.stage='preview'
         self.work(self.read,self.preview,'Validating package')
+    def _release_engine(self):
+        if self.engine is not None and not any(job.isRunning() for job in self.jobs):
+            try: self.engine.close()
+            except Exception: pass
+            self.engine = None
     def closeEvent(self,event):
         if any(job.isRunning() for job in self.jobs): event.ignore()
-        else: super().closeEvent(event)
+        else:
+            self._release_engine()
+            super().closeEvent(event)
     def reject(self):
-        if not any(job.isRunning() for job in self.jobs): super().reject()
+        if not any(job.isRunning() for job in self.jobs):
+            self._release_engine()
+            super().reject()
     def work(self,callback,success,label=''):
         if self.job and self.job.isRunning(): return  # duplicate-click guard
         self.action.setEnabled(False); self.close_button.setEnabled(False)
@@ -156,6 +165,7 @@ class Workflow(QDialog):
                                 logs=self.logs.toPlainText(), retry=self.retry_callback,
                                 headline=headline).exec()
         self.description.setText('Operation failed. Review details below.'); self.action.setEnabled(False)
+        self._release_engine()
     def read(self):
         if self.args[0] == '--repo':
             import repository_catalog
@@ -167,6 +177,7 @@ class Workflow(QDialog):
         if self.args[0]=='--info':
             return inspect_package(self.args[1])
         if self.args[0].startswith('--'):
+            self._release_engine()
             self.engine=Engine(); return self.engine.registry[self.args[1]]
         return inspect_package(self.args[0])
     def preview(self,info):
@@ -190,6 +201,7 @@ class Workflow(QDialog):
         if self.stage=='preview':
             if QMessageBox.question(self,'AppInstall','Prepare or reuse the persistent container using its official image and repositories? First setup may download a large image and Distrobox integration dependencies.') != QMessageBox.StandardButton.Yes: return
             def prepare():
+                self._release_engine()
                 self.engine=Engine()
                 if self.args[0] == '--repo':
                     return self.engine.transaction_repository(self.info)
@@ -257,6 +269,7 @@ class Workflow(QDialog):
 
     def finished_message(self,text):
         self.description.setText(text); self.action.setEnabled(False)
+        self._release_engine()
 
 if __name__=='__main__':
     args=sys.argv[1:]

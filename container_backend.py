@@ -165,7 +165,13 @@ def inspect_package(file):
     icons = [f for f in files if re.search(r'/(?:icons|pixmaps)/.*\.(?:png|svg|xpm)$','/'+f)]
     packages = state_dir()/'packages'; packages.mkdir(parents=True,exist_ok=True)
     staged = packages/(info['sha256']+'.'+kind)
-    if not staged.exists(): staged.write_bytes(data)
+    if not staged.exists():
+        try:
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except OSError:
+            raise RuntimeError('A staged package with this name already exists.')
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
     info['source'] = str(path); info['file'] = str(staged)
     info['icon'] = ''
     info['icon_name'] = icon_name
@@ -216,7 +222,9 @@ class Engine:
             raise RuntimeError('Run AppInstall as your normal user; containers must be rootless.')
         self.root = state_dir(); self.root.mkdir(parents=True,exist_ok=True)
         self.file = self.root/'registry.json'
-        self.lock = (self.root/'operation.lock').open('w')
+        lock_fd = os.open(self.root/'operation.lock',
+                          os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.lock = os.fdopen(lock_fd, 'w')
         fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.registry = json.loads(self.file.read_text()) if self.file.exists() else {}
         for record in self.registry.values():
@@ -230,7 +238,10 @@ class Engine:
         self.lock.close()
 
     def save(self):
-        temp = self.file.with_suffix('.new'); temp.write_text(json.dumps(self.registry,indent=2)); temp.replace(self.file)
+        fd, name = tempfile.mkstemp(dir=self.file.parent, prefix='.registry-', suffix='.tmp')
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(self.registry, handle, indent=2)
+        os.replace(name, self.file)
 
     def enter(self, info, args):
         return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args])

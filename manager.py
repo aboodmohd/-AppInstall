@@ -1933,18 +1933,27 @@ class ManagerWindow(QMainWindow):
             self.update_helper, ['--desktop-update', self.update_tag])
         self.update_process.start(executable, argv)
         self.update_process.closeWriteChannel()
+        self.update_check_timeout.start()
 
     def _update_process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._update_finished(1, QProcess.ExitStatus.CrashExit)
 
     def _update_timed_out(self):
-        if self.update_operation != 'check':
+        operation = self.update_operation
+        if operation not in ('check', 'install'):
             return
         self.update_operation = ''
         self.update_check_button.setEnabled(True)
         self.update_button.setEnabled(True)
         terminate_update_tree(self.update_process)
+        if operation == 'install':
+            self.update_status.setText('Update installation failed: timeout')
+            self._show_update_details(
+                'Update installation timed out',
+                'The AppInstall update did not finish within 150 seconds. '
+                'The process was stopped; you can try again.')
+            return
         self.update_status.setText('Update check failed: timeout')
         if self.update_manual:
             self._show_update_details(

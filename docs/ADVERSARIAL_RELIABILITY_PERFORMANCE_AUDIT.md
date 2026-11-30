@@ -1,0 +1,234 @@
+# Adversarial reliability, security and performance audit — v1.10.0
+
+Branch: `audit/adversarial-reliability-performance`, starting at published tag
+`v1.10.0` (`8ac6d15ab6c7088bc14656dcc5760bc1fc7dae12`).
+
+Methods used: full source review by three independent agents (security,
+reliability, architecture/uninstall-independence) plus a fourth performance
+review; targeted reproduction scripts run only in disposable `/tmp` XDG
+profiles; a real Premium UI walk in an isolated profile at 940x680, 800x600
+and 1920x1080 in light and dark themes; measured import/startup microbenchmarks.
+No live CachyOS application, setting, record or container was modified. No
+arbitrary untrusted application was executed.
+
+Severity is assigned to the v1.10.0 code, before the fixes below.
+
+## Confirmed findings and fixes
+
+### CRITICAL — native package removal broke every managed launcher
+
+`diagnostics_core.py`/`launch_monitor.py`: AppImage and containerized DEB/RPM
+desktop entries use `Exec=<python> /usr/lib/abood-appinstall/launch_monitor.py
+--launch <key> ...` (`launch_monitor.py:213`). The existing detach primitive
+was called only by the product's own uninstall flows (`install.sh:862-868`,
+`integration.py:124`). Pacman, APT and DNF removal scriptlets did not call it,
+so removing the package deleted the helper while user launchers still pointed
+at it. Payloads and data survived; launchers did not.
+
+Reproduction: on a disposable profile, `wrap_desktop()` then delete the helper
+path; the resulting Exec is a dead absolute path (static reproduction, helper
+deletion simulated because live files must not be touched).
+
+Fix: added `tools/detach_native_launchers.sh`, packaged into
+`/usr/lib/abood-appinstall/`, and wired `pre_remove()` (`appinstall.install`),
+`DEBIAN/postrm` (`tools/build_deb.sh`) and `%preun`
+(`packaging/appinstall.spec.in`) to call it before package files disappear. It
+runs as each desktop user via `runuser`; no user-owned code runs as root and no
+AppInstall copy is left behind. Regression:
+`tests/test_adversarial_hardening.py::NativeRemovalSafetyTests`.
+
+### HIGH — detach retry deadlock after an interrupted uninstall
+
+`launch_monitor.py:*restore_launchers*`: with `preserve_records=True` the
+rewritten launcher's `desktop_hash` was never persisted. A retry after a failed
+package removal classified every already-detached launcher as
+`skipped_modified`, the CLI exited non-zero, and both uninstallers refused to
+finish.
+
+Reproduced in an isolated profile: first detach restored `/bin/true %U`, second
+detach returned `skipped_modified=['Repro']`.
+
+Fix: after a successful restore, update `spec['desktop_hash']` and write the
+record back; treat an already-detached Exec as the desired end state instead of
+a modification. Regression: `tests/test_monitor.py::test_detach_retry_is_idempotent`.
+
+### HIGH — missing launch registry silently abandoned wrapped launchers
+
+`launch_monitor.py:*registry*` returns `{}` when `launchers.json` is missing;
+detach iterated nothing and the package was removed with dead launchers.
+
+Fix: `recover_registry_from_backups()` rebuilds records from
+`X-AppInstall-LaunchID` in desktop entries and the private launcher backups,
+then detaches normally. Regression:
+`tests/test_monitor.py::test_missing_registry_recovers_launchers_from_backups`.
+
+### HIGH — overlapping inventory refresh could crash the QML manager
+
+`manager_qml.py:*Bridge.refresh*` replaced a running `QThread` wrapper with a
+new one; PySide6 destroyed the wrapper while the native thread ran, aborting the
+process. Stale results could also overwrite newer inventory.
+
+Fix: keep one loader, queue one pending refresh, parent the loader to `Bridge`,
+and drain the pending refresh after load/failure. Regression:
+`tests/test_manager_qml.py::InventoryLoadTests::test_overlapping_refresh_does_not_replace_running_loader`.
+
+### HIGH — self-update install had no timeout and blocked window close
+
+`manager_qml.py`/`manager.py`: only self-update *checks* started the 150 s
+timer; `installUpdate()` started none, while `allowClose()` refused to close
+during `install`. A hung helper made the window permanently unclosable.
+
+Fix: start the timer for install too; `_update_timed_out()` handles both
+operations, kills the process tree, clears the operation and shows actionable
+details. Parity applied to the Widgets manager. Regression:
+`tests/test_manager_qml.py::BridgeUpdateTests::test_install_update_has_a_timeout_and_recovers`.
+
+### HIGH — container UI leaked the exclusive registry lock
+
+`container_ui.py:*Workflow*` created `container_backend.Engine()` but never
+closed it; the process held `flock` after the dialog finished, blocking later
+repository operations and launcher synchronization.
+
+Fix: `_release_engine()` closes the engine on success, failure, reject and
+close, and before replacing an engine. Regression (source-level):
+`tests/test_adversarial_hardening.py::test_container_workflow_releases_its_lock`.
+
+### MEDIUM-HIGH — uninstall erased the record when the launcher could not be removed
+
+`diagnostics_core.py:*remove_owned_launcher*` silently no-op'd on a hash
+mismatch; `uninstall()` still unregistered the app, leaving an orphaned desktop
+entry with a stale manifest.
+
+Fix: `remove_owned_launcher()` returns success; the registry record is kept and
+a "kept for review" message is returned when the launcher was modified.
+Regression: `tests/test_adversarial_hardening.py::test_modified_launcher_keeps_registry_record`.
+
+### MEDIUM — arbitrary directory deletion via crafted AppImage manifest
+
+`diagnostics_core.py:*uninstall*` accepted any `generation` path whose basename
+started with `.appinstall-`, while `appinstall`'s own removal verifies
+`generation.parent == ~/Applications`. A crafted manifest could steer
+`shutil.rmtree()` to any user-writable directory.
+
+Fix: resolve the manifest generation and require its parent to equal
+`$APPINSTALL_APPIMAGES` (default `~/Applications`), plus the existing symlink
+and prefix checks. Regression:
+`tests/test_adversarial_hardening.py::test_foreign_generation_directory_is_not_deleted`.
+
+### MEDIUM — predictable state-file writes followed symlinks
+
+`container_backend.py` used fixed `operation.lock` (`open('w')`), `registry.new`
+and `packages/<sha>.<kind>` writes; a same-UID symlink could redirect a write to
+an unrelated user file. `appimage_backend.py` also used fixed `.new` names.
+
+Fix: `O_NOFOLLOW` lock open, `tempfile.mkstemp` + atomic replace for registry
+and staged manifest/entry, and `O_CREAT|O_EXCL|O_NOFOLLOW` for staged packages.
+Regressions: source assertions and the adapted
+`tests/test_appimage.py::test_install_coexistence_and_failure`.
+
+### MEDIUM — malformed AppImage desktop Exec quoting
+
+`appimage_backend.py:*quote*` quadrupled backslashes and double-escaped
+`"`, `` ` ``, `$`, producing invalid quoted Exec tokens for paths containing
+those characters.
+
+Fix: delegate to the tested `launch_monitor.desktop_quote()`. Regression:
+`tests/test_adversarial_hardening.py::test_quote_uses_the_shared_desktop_escaper`.
+
+### MEDIUM — failed AppImage install left a themed icon behind
+
+Rollback removed the generation, manifest and entry but not a themed icon
+published into the shared hicolor namespace.
+
+Fix: record the `O_EXCL`-created themed icon path and unlink it on rollback.
+Regression: source-level coverage plus the existing rollback test updated for
+unique temp names.
+
+### LOW — Premium UI menu mnemonic
+
+`manager_ui/main.qml:289`: `Tools & diagnostics` rendered as
+`Tools _diagnostics` because Qt menus interpret a single `&` as a mnemonic.
+Observed in a real screenshot. Fixed by escaping to `Tools && diagnostics`;
+re-screenshot confirms correct text. Regression:
+`tests/test_manager_qml.py::test_buttons_route_to_existing_bridge_and_real_settings`.
+
+### LOW — hardcoded `/usr/bin/bash` for shell update helpers
+
+`manager_qml.py:*update_process_command*` would fail to start on non-FHS
+systems. Not reproduced (analysis only); left unchanged to avoid altering
+update-helper security semantics.
+
+### LOW — manual re-check after a failed self-update install
+
+`checkUpdates()` still early-returns while `_update_tag` is set, so a failed
+install can only be retried, not re-checked. Not changed in this pass.
+
+## Performance
+
+Measured on this host (median of three runs unless noted), before optimization:
+- `manager_qql` import cumulative: **0.323 s** (0.318–0.328); dominated by
+  PySide6/shiboken (~0.10–0.13 s).
+- `settings.read()` 1000 calls: **0.0259 s** (~26 µs/call).
+- `install_mode.native_installation()` first call: **0.0914–0.1051 s** on the
+  UI thread (package-ownership subprocess).
+
+Change: memoize `native_installation()` per process with
+`functools.lru_cache(maxsize=1)`. After: first call still ~0.105 s, next 1000
+calls **0.000253 s** total (~0.25 µs/call). No other optimization was applied;
+the remaining candidates from the performance review are documented in the
+review output but were not measured as bottlenecks here, so no speculative
+changes were made.
+
+## Uninstall independence results
+
+Verified by static mapping plus isolated detach reproduction in this pass:
+Flatpak, native DEB/RPM, icons, data, container payloads and registries do not
+depend on AppInstall-owned files at runtime. AppImage and containerized DEB/RPM
+launchers do depend on `launch_monitor.py`; the detach primitive restores the
+original Exec from records/backups. With the new removal scriptlets, official
+uninstall, pacman removal, APT removal/purge and DNF removal now all detach
+first. Portable uninstall already detached. No hidden AppInstall copy is
+created. Interrupted uninstall retry and missing-registry cases are now covered.
+
+Not executed in this pass: real install/launch/data-creation/uninstall cycles
+for every format across all removal methods, VM restart, and reinstall/adopt
+checks. Those remain limitations, not passed tests.
+
+## Security, architecture and UI checks
+
+- Independent security review found no command injection, `shell=True`,
+  argument injection, TLS/proxy bypass or checksum bypass. The two destructive
+  paths above were fixed.
+- Architecture gates remain x86_64/aarch64 only; no binfmt/QEMU or
+  `--platform` emulation exists in product code. Native ARM64 CI runs on real
+  `ubuntu-24.04-arm` hosts (39 checks at v1.10.0).
+- Premium UI walk: My apps, Discover, Updates and Menu open with readable type
+  and no clipping at 940x680, 800x600 and 1920x1080 in both themes. Discover
+  showed "Searching Flathub…" in the isolated profile (catalog prerequisites
+  absent), not a verified catalog failure. A suspected dark-theme status-bar
+  contrast issue was not reproducible when re-probed; left unchanged.
+
+## CI and tests
+
+- Regression tests added: 8 new tests across `test_adversarial_hardening.py`,
+  `test_monitor.py`, `test_manager_qml.py`, `test_install_mode.py` and the
+  updated AppImage test, plus the QML mnemonic assertion.
+- Full suite: **828 tests, OK (1 skipped)** on the final working tree.
+- All GitHub checks must be green before this branch is marked ready; results
+  are recorded in the draft PR.
+
+## Remaining risks and limitations
+
+- No physical ARM64 desktop; ARM64 evidence is native GitHub runners and
+  containers.
+- No real 1/2/4 GiB AppImage tests, no 1000-record synthetic library stress
+  run, and no fuzz/property-based suite in this pass.
+- No real package-manager removal of the live installation (explicitly
+  forbidden); removal scriptlets were validated by source assertions and
+  isolated detach runs only.
+- Extracted (FUSE-fallback) AppImages may still need `APPDIR`/`APPIMAGE`
+  environment variables after detach; not reproduced.
+- Legacy wrapped Flatpak launchers that were never migrated remain a low-risk
+  theoretical case.
+- Hardcoded bash, failed-install re-check and the catalog's repeated
+  `podman container exists` call remain known, unmeasured issues.

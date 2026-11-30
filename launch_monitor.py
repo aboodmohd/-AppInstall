@@ -52,6 +52,43 @@ def registry():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def recover_registry_from_backups():
+    """Rebuild lost records from preserved launcher metadata and backups.
+
+    Detached launchers keep X-AppInstall-LaunchID and the original text is
+    stored in the private backup at install time, so a missing registry need
+    not abandon them. Only AppInstall-marked launchers are considered.
+    """
+    root = Path(os.environ.get('XDG_DATA_HOME',
+                               Path.home()/'.local/share'))/'applications'
+    if not root.is_dir():
+        return 0
+    recovered = 0
+    for path in root.glob('*.desktop'):
+        if path.is_symlink():
+            continue
+        try:
+            values = desktop_values(path.read_text())
+        except (OSError, UnicodeError, configparser.Error):
+            continue
+        key = values.get('X-AppInstall-LaunchID', '')
+        if not key:
+            continue
+        backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
+        if not backup.is_file():
+            continue
+        original = backup.read_text()
+        spec = dict(key=key, name=values.get('Name', key), format='recovered',
+                    desktop=str(path), original_text=original,
+                    desktop_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    command=desktop_values(original).get('Exec', ''), cwd='',
+                    icon=values.get('Icon', ''), terminal=False, actions={},
+                    backup=str(backup))
+        update_registry(key, spec)
+        recovered += 1
+    return recovered
+
+
 def update_registry(key, value=None):
     root = data_root(); root.mkdir(parents=True, exist_ok=True)
     with (root/'launchers.lock').open('a') as lock:
@@ -598,6 +635,8 @@ def synchronize():
 def restore_launchers(preserve_records=False):
     """Explicit rollback: restore only files still matching our managed hash."""
     restored=[];skipped=[]
+    if not registry():
+        recover_registry_from_backups()
     container_file=data_root()/'containers/registry.json'
     lock=None
     try:
@@ -616,6 +655,13 @@ def restore_launchers(preserve_records=False):
             if spec.get('native_flatpak') or not path.is_file() or path.is_symlink():
                 continue
             if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest()!=spec.get('desktop_hash'):
+                # An already-detached launcher is the desired end state; a
+                # retry after a failed package removal must not deadlock.
+                try:
+                    if desktop_values(path.read_text()).get('Exec','')==spec.get('command',''):
+                        continue
+                except (OSError, UnicodeError, configparser.Error):
+                    pass
                 skipped.append(spec['name']);continue
             text = spec['original_text']
             if preserve_records and spec['format'] == 'appimage':
@@ -646,7 +692,11 @@ def restore_launchers(preserve_records=False):
                     if isinstance(entry, dict) and entry.get('path')==str(path):
                         entry['sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
                         changed_container_exports = True
-            if not preserve_records:
+            if preserve_records:
+                # Keep the record stable across retries and package removal.
+                spec['desktop_hash']=hashlib.sha256(path.read_bytes()).hexdigest()
+                update_registry(key,spec)
+            else:
                 update_registry(key,None)
             restored.append(spec['name'])
         if changed_container_exports:

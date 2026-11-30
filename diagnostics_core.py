@@ -197,15 +197,24 @@ def uninstall(key, cleanup=()):
         finally:engine.close()
     elif spec['format']=='flatpak':
         monitor.checked(['flatpak','uninstall','--user','--noninteractive','--assumeyes',spec['appid']],300)
-        remove_owned_launcher(spec)
+        launcher_removed = remove_owned_launcher(spec)
         _remove_cleanup(spec, cleanup, key)
+        if not launcher_removed:
+            return 'Application removed, but its edited desktop launcher was kept for review.'
     elif spec['format']=='appimage':
         import shutil
         manifest=Path(spec['manifest']);info=json.loads(manifest.read_text())
         generation=Path(info['generation'])
-        if not generation.name.startswith('.appinstall-') or generation.is_symlink():raise RuntimeError('The recorded AppImage directory is not safe to remove.')
-        shutil.rmtree(generation);manifest.unlink();remove_owned_launcher(spec)
+        install_root=Path(os.environ.get('APPINSTALL_APPIMAGES',
+                                         Path.home()/'Applications')).resolve()
+        if (not generation.name.startswith('.appinstall-') or generation.is_symlink()
+                or generation.parent.resolve()!=install_root):
+            raise RuntimeError('The recorded AppImage directory is not safe to remove.')
+        shutil.rmtree(generation);manifest.unlink()
+        launcher_removed = remove_owned_launcher(spec)
         _remove_cleanup(spec, cleanup, key)
+        if not launcher_removed:
+            return 'Application removed, but its edited desktop launcher was kept for review.'
     else:raise RuntimeError('Uninstall is not supported for this entry.')
     monitor.update_registry(key,None)
     return 'Application removed. Personal application data and diagnostic history were kept.'
@@ -224,6 +233,10 @@ def _remove_cleanup(spec, cleanup, key):
 
 
 def remove_owned_launcher(spec):
+    """Remove an unchanged managed launcher; never erase a modified one."""
     path=Path(spec['desktop'])
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==spec.get('desktop_hash'):
+    if path.is_file() and not path.is_symlink() and \
+            hashlib.sha256(path.read_bytes()).hexdigest()==spec.get('desktop_hash'):
         path.unlink()
+        return True
+    return False

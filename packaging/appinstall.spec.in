@@ -50,6 +50,12 @@ cp -a usr %{buildroot}/
 %{_datadir}/doc/abood-appinstall
 %license %{_datadir}/licenses/abood-appinstall/LICENSE
 
+%preun
+if [ "$1" -eq 0 ]; then
+  [ -x /usr/lib/abood-appinstall/detach-native-launchers.sh ] &&
+    /usr/lib/abood-appinstall/detach-native-launchers.sh || true
+fi
+
 %changelog
 * Sun Nov 15 2026 AppInstall Maintainers <maintainers@localhost> - @VERSION@-@RELEASE@
 - Fedora 44 native RPM integrated into AppInstall v1.6.0 across three package formats.

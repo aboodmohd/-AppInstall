@@ -848,6 +848,8 @@ class Bridge(QtCore.QObject):
     def __init__(self, anchor, parent=None):
         super().__init__(parent)
         self.anchor = anchor  # hidden QWidget used to parent the existing dialogs
+        self._loader = None
+        self._refresh_pending = False
         self._model = AppModel(self)
         self._catalog = CatalogModel(self)
         self._catalog_featured = CatalogModel(self)
@@ -1608,13 +1610,27 @@ class Bridge(QtCore.QObject):
 
     @QtCore.Slot()
     def refresh(self):
-        """Load the inventory on the existing background loader."""
-        self._loader = manager.InventoryLoader()
+        """Load the inventory on a single background loader.
+
+        Replacing a running QThread wrapper while its native thread runs
+        crashes the process, and a stale result can overwrite a newer one.
+        """
+        if self._loader is not None and self._loader.isRunning():
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
         self._loading = True
         self.loadingChanged.emit(True)
-        self._loader.done.connect(self._loaded)
-        self._loader.failed.connect(self._load_failed)
-        self._loader.start()
+        loader = manager.InventoryLoader(self)
+        self._loader = loader
+        loader.done.connect(self._loaded)
+        loader.failed.connect(self._load_failed)
+        loader.start()
+
+    def _drain_refresh(self):
+        if self._refresh_pending:
+            self._refresh_pending = False
+            QtCore.QTimer.singleShot(0, self.refresh)
 
     def _loaded(self, inventory):
         self._model.refresh_inventory(inventory)
@@ -1627,6 +1643,7 @@ class Bridge(QtCore.QObject):
         if self._verify_after_inventory:
             self._verify_after_inventory = False
             QtCore.QTimer.singleShot(0, lambda: self.checkApplicationUpdates(True))
+        self._drain_refresh()
 
     def _count_text(self):
         count = self._model.rowCount()
@@ -1641,6 +1658,7 @@ class Bridge(QtCore.QObject):
         self._loading = False
         self.loadingChanged.emit(False)
         self._set_status('Could not load inventory: ' + message)
+        self._drain_refresh()
 
     # ── Source-verified application details (no additional network requests) ──
     def _selected_catalog_row(self):
@@ -2334,14 +2352,24 @@ class Bridge(QtCore.QObject):
             self._update_helper, ['--desktop-update', self._update_tag])
         self._update_process.start(executable, argv)
         self._update_process.closeWriteChannel()
+        self._update_timeout.start()
 
     def _update_timed_out(self):
-        if self._update_operation != 'check':
+        operation = self._update_operation
+        if operation not in ('check', 'install'):
             return
         self._update_operation = ''
         self._update_action_visible = True
         self.updateActionVisibleChanged.emit(True)
         terminate_update_tree(self._update_process)
+        if operation == 'install':
+            self._update_status = 'Update installation failed: timeout'
+            self.updateStatusChanged.emit(self._update_status)
+            self._show_update_details(
+                'Update installation timed out',
+                'The AppInstall update did not finish within 150 seconds. '
+                'The process was stopped; you can try again.')
+            return
         self._update_status = 'Update check failed: timeout'
         self.updateStatusChanged.emit(self._update_status)
         if self._update_manual:
