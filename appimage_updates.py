@@ -6,7 +6,6 @@ discovery, preparation, or publication. A .zsync checksum is *not* an
 upstream signature; the UI must disclose this before approval.
 """
 from dataclasses import dataclass
-import fcntl
 import ipaddress
 import hashlib
 import json
@@ -328,12 +327,9 @@ class AppImageUpgradeService:
             raise AppImageUpdateBlocked("Staged update is not AppInstall-owned.")
         if not SHA256.fullmatch(plan.original_sha256) or not SHA256.fullmatch(plan.candidate_sha256):
             raise AppImageUpdateBlocked("Update plan has an invalid SHA-256 digest.")
-        lock = launch_monitor.data_root() / "appimage-updates.lock"
-        lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         backup = target.parent / (".appinstall-previous-" +
                                   plan.original_sha256[:20] + ".AppImage")
-        with lock.open("a") as lockfile:
-            fcntl.flock(lockfile, fcntl.LOCK_EX)
+        with launch_monitor.appimage_operation_lock():
             verify_owned(app)
             if (sha256_file(target) != plan.original_sha256
                     or target.stat().st_size != plan.original_size

@@ -168,6 +168,30 @@ For a source/user installation:
 
 This restores previous MIME associations that AppInstall still owns and removes the user-level registration. For a pacman-managed system package, run `install.sh --uninstall` instead. Do not run the source uninstaller as a substitute for removing the system package. Managed applications and their data are kept.
 
+### If source recovery is quarantined
+
+An interrupted update with a corrupt journal may have published only some
+files. AppInstall stops subsequent source installs, updates, and removals
+rather than trying to infer what to restore.
+
+1. Stop AppInstall operations. Do not delete the quarantine, replace deployed
+   files, or remove the adjacent `.appinstall-backup-*` and
+   `.appinstall-stage-*` files.
+2. Record the error and take a private backup of the quarantine directory,
+   adjacent transaction files, and affected installation paths. The
+   quarantine is under `${XDG_DATA_HOME:-$HOME/.local/share}/appinstall`.
+3. Have the deployment and backups checked against a trusted AppInstall
+   build. If ownership or the intended version cannot be verified, leave
+   the installation blocked and seek support. Do not replay the corrupt
+   journal or restore files solely by their backup name.
+4. Only after the deployment has been verified and repaired, archive the
+   quarantine outside AppInstall's state directory, retaining your copy
+   and the backups. Then retry the source operation.
+
+Normal uninstallation is not an application-data purge. Do not remove the
+entire AppInstall data directory as a substitute: it can contain application
+records, container data, and recovery evidence.
+
 ## Avoid mixed installations
 
 A previous source installation in `~/.local/bin/abood-appinstall` can take precedence over the packaged `/usr/bin/abood-appinstall` depending on your `PATH`. After installing or upgrading, check:

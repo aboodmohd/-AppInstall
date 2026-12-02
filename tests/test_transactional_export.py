@@ -82,6 +82,43 @@ class TransactionalExportTests(unittest.TestCase):
             self.export()
         self.assertEqual(self.path.read_text(), legacy)
 
+    def test_legacy_wrapper_migration_recovers_after_desktop_replacement(self):
+        marker = '00000000-0000-4000-8000-000000000001'
+        path, output, scripts, old, _ = self.engine._export_plan(
+            self.info, self.desktop, self.source.decode(), marker, legacy=True)
+        for wrapper, script in scripts.items():
+            self.engine._publish_export(wrapper, script, None, 0o700)
+        path.write_text(output)
+        self.engine.registry[old['key']] = dict(
+            self.info, desktop=self.desktop,
+            exports=[dict(path=str(path), sha256=old['desktop_hash'])])
+        self.engine.save()
+        with patch.object(launch_monitor, 'update_registry', side_effect=OSError('interrupted')):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                self.export()
+        self.assertTrue(self.engine._export_journal.is_file())
+        self.assertIn(str(launch_monitor.application_launchers_root()), path.read_text())
+        self.engine._resume_export()
+        self.assertFalse(self.engine._export_journal.exists())
+        spec = launch_monitor.registry()[old['key']]
+        self.assertTrue(Path(spec['standalone_launcher']).is_file())
+        self.assertEqual(spec['desktop_hash'], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(self.export()[0]['sha256'], spec['desktop_hash'])
+
+    def test_pending_v1102_export_recovers_before_migration(self):
+        planner = self.engine._export_plan
+        with patch.object(self.engine, '_export_plan',
+                          side_effect=lambda *args, **kwargs: planner(*args, legacy=True)):
+            with patch.object(launch_monitor, 'update_registry',
+                              side_effect=OSError('old process interrupted')):
+                with self.assertRaisesRegex(OSError, 'old process interrupted'):
+                    self.export()
+        self.assertIn(str(launch_monitor.data_root()/'launchers'), self.path.read_text())
+        self.engine._resume_export()
+        self.assertFalse(self.engine._export_journal.exists())
+        self.export()
+        self.assertIn(str(launch_monitor.application_launchers_root()), self.path.read_text())
+
     def test_missing_package_ownership_fails_closed(self):
         self.engine.enter = lambda *_: b''
         with self.assertRaisesRegex(RuntimeError, 'ownership'):

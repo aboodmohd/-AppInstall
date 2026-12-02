@@ -253,7 +253,7 @@ class SourceTransactionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), b'old executable')
         self.assertEqual(self.second.read_bytes(), b'old mime defaults')
 
-    def test_next_run_recovers_after_abrupt_process_exit(self):
+    def interrupt_publish(self, after):
         # os._exit simulates SIGKILL/power interruption: finally/__exit__
         # cannot execute, so the persisted journal must guide the next run.
         script = r"""
@@ -262,12 +262,14 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from source_transaction import SourceTransaction
-state, first, second = map(Path, sys.argv[2:])
+state, first, second = map(Path, sys.argv[2:5])
+after = (first, second)[int(sys.argv[5])-1]
 with SourceTransaction(state, (first, second)) as transaction:
     publish = transaction._publish
     def interrupt(stage, target):
         publish(stage, target)
-        os._exit(77)
+        if target == after:
+            os._exit(77)
     transaction._publish = interrupt
     transaction.apply({
         first: (b'new executable', 0o755),
@@ -276,9 +278,45 @@ with SourceTransaction(state, (first, second)) as transaction:
 """
         result = subprocess.run(
             [sys.executable, '-c', script, str(ROOT),
-             str(self.state), str(self.first), str(self.second)],
+             str(self.state), str(self.first), str(self.second), str(after)],
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 77, result.stderr)
+
+    def test_invalid_backup_blocks_all_recovery_writes(self):
+        self.interrupt_publish(after=2)
+        next(self.first.parent.glob('.appinstall.appinstall-backup-*')).unlink()
+        with self.assertRaisesRegex(RuntimeError, 'missing backup'):
+            with self.transaction(self.state, (self.first, self.second)):
+                self.fail('recovery should have refused to proceed')
+        self.assertEqual(self.first.read_bytes(), b'new executable')
+        self.assertEqual(self.second.read_bytes(), b'new mime defaults')
+
+    def test_changed_backup_blocks_all_recovery_writes(self):
+        self.interrupt_publish(after=2)
+        next(self.first.parent.glob('.appinstall.appinstall-backup-*')).write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError, 'backup contents changed'):
+            with self.transaction(self.state, (self.first, self.second)):
+                self.fail('recovery should not use a changed backup')
+        self.assertEqual(self.first.read_bytes(), b'new executable')
+        self.assertEqual(self.second.read_bytes(), b'new mime defaults')
+
+    def test_quarantined_journal_blocks_retry_after_partial_publication(self):
+        self.interrupt_publish(after=1)
+        journal = self.state/'.source-update/journal.json'
+        journal.write_text('{interrupted')
+        backups = {p: p.read_bytes() for p in self.root.rglob('*.appinstall-backup-*')}
+        self.assertEqual(len(backups), 2)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with self.assertRaisesRegex(RuntimeError, 'quarantin'):
+                    with self.transaction(self.state, (self.first, self.second)):
+                        self.fail('partial publication still needs recovery')
+                self.assertEqual(self.first.read_bytes(), b'new executable')
+                self.assertEqual(self.second.read_bytes(), b'old mime defaults')
+                self.assertEqual({p: p.read_bytes() for p in backups}, backups)
+
+    def test_next_run_recovers_after_abrupt_process_exit(self):
+        self.interrupt_publish(after=1)
         self.assertEqual(self.first.read_bytes(), b'new executable')
         self.assertEqual(self.second.read_bytes(), b'old mime defaults')
         with self.transaction(self.state, (self.first, self.second)) as transaction:

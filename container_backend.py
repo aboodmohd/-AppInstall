@@ -593,17 +593,24 @@ class Engine:
                 value = self.enter(info, ['rpm', '-q', '--qf',
                                           '%{VERSION}-%{RELEASE}', info['name']])
             else:
-                value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
-                                          info['name']])
+                # Do not send a shell-expandable dpkg format through old
+                # Distrobox versions. Verify that dpkg considers it installed.
+                value = self.enter(info, ['dpkg-query', '-s', '--', info['name']])
         except (OSError, ValueError, IndexError, AttributeError, TypeError, RuntimeError):
             return ''
         lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]
+        if info['kind'] == 'deb':
+            statuses = [line for line in lines if line.startswith('Status:')]
+            if statuses != ['Status: install ok installed']:
+                return ''
+            lines = [line.removeprefix('Version: ').strip()
+                     for line in lines if line.startswith('Version: ')]
         if len(lines) != 1 or not re.fullmatch(r'[0-9][A-Za-z0-9._+~:^:-]{0,159}', lines[0].strip()):
             return ''
         return lines[0].strip()
 
     @staticmethod
-    def _export_plan(info, desktop, source, transaction=''):
+    def _export_plan(info, desktop, source, transaction='', *, legacy=False):
         import launch_monitor as monitor
         kind = info['kind']
         package = info['name']
@@ -662,7 +669,9 @@ class Engine:
             standalone = prefix + (['/usr/bin/env', '--chdir='+cwd, '--'] if cwd else []) + [executable]
             script = '#!/bin/sh\nexec '+shlex.join(standalone)+' "$@"\n'
             script_id = hashlib.sha256((key+'\0'+action+'\0'+script).encode()).hexdigest()
-            script_path = monitor.data_root()/'launchers'/(script_id+'.sh')
+            launcher_root = (monitor.data_root()/'launchers' if legacy
+                             else monitor.application_launchers_root())
+            script_path = launcher_root/(script_id+'.sh')
             scripts[script_path] = script
             args = value[first.end():]
             if re.search(r'%(?![%fFuUidDnNickvm])', args.replace('%%', '')):
@@ -724,9 +733,7 @@ class Engine:
 
     @staticmethod
     def _publish_export(path, text, previous, mode):
-        from launch_monitor import export_directory
-        if previous is not None:
-            raise RuntimeError('Export destination changed: '+str(path))
+        from launch_monitor import export_directory, read_export_file
         with export_directory(path.parent, create=True) as directory:
             staging = '.export-'+uuid.uuid4().hex
             fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode, dir_fd=directory)
@@ -735,11 +742,19 @@ class Engine:
                     handle.write(text.encode())
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.link(staging, path.name, src_dir_fd=directory, dst_dir_fd=directory,
-                        follow_symlinks=False)
+                if previous is None:
+                    os.link(staging, path.name, src_dir_fd=directory, dst_dir_fd=directory,
+                            follow_symlinks=False)
+                else:
+                    if hashlib.sha256(read_export_file(path)).hexdigest() != previous:
+                        raise RuntimeError('Export destination changed: '+str(path))
+                    os.replace(staging, path.name, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
             finally:
-                os.unlink(staging, dir_fd=directory)
+                try:
+                    os.unlink(staging, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
 
     @property
     def _export_journal(self):
@@ -793,10 +808,23 @@ class Engine:
             expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
             expected[str(path)] = spec['desktop_hash']
             previous = tx['previous']
+            if tx['expected'] != expected and 'migration' not in tx:
+                path, output, scripts, spec, executables = self._export_plan(
+                    info, desktop, tx['source'], tx['desktop_marker'], legacy=True)
+                spec['export_attempt'] = tx['id']
+                expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
+                expected[str(path)] = spec['desktop_hash']
             if (tx['state'] != 'prepared' or tx['expected'] != expected or
                     not re.fullmatch(r'[0-9a-f]{64}', tx['container_id']) or
                     (previous is not None and not re.fullmatch(r'[0-9a-f]{64}', previous))):
                 raise ValueError('invalid export journal')
+            if tx.get('migration') is True:
+                _, _, _, old, _ = self._export_plan(
+                    info, desktop, tx['source'], tx['desktop_marker'], legacy=True)
+                if previous != old['desktop_hash']:
+                    raise ValueError('invalid legacy ownership hash')
+            elif previous is not None and previous != spec['desktop_hash']:
+                raise ValueError('invalid replacement hash')
         except (ValueError, TypeError, KeyError, AttributeError, configparser.Error, RuntimeError) as error:
             raise ExportConflict('Malformed export journal; launcher files were left untouched.') from error
         key = spec['key']
@@ -869,19 +897,29 @@ class Engine:
             transaction = desktop_values(read_export_file(path).decode()).get('X-AppInstall-ExportTransaction', '')
         path, output, scripts, spec, executables = self._export_plan(info, desktop, source, transaction)
         self._verify_export_source(info, desktop, executables)
-        if self._installed_version(info) != info.get('version'):
-            raise RuntimeError('Installed package version could not be verified for export.')
+        installed = self._installed_version(info)
+        if installed != info.get('version'):
+            raise RuntimeError(
+                f"Installed package version could not be verified for export "
+                f"(expected {info.get('version')!r}, read {installed or 'unavailable'!r}).")
         if self._export_container_id(info) != container_id:
             raise RuntimeError('Export container changed during verification.')
-        if previous is not None and (not transaction or previous != spec['desktop_hash']):
-            raise RuntimeError('Launcher needs replacement; back up and move it aside before retrying: '+str(path))
+        migration = previous is not None and previous != spec['desktop_hash']
+        if previous is not None and (not transaction or migration):
+            _, _, legacy_scripts, legacy, _ = self._export_plan(
+                info, desktop, source, transaction, legacy=True)
+            if (not transaction or previous != legacy['desktop_hash']
+                    or any(self._export_digest(script) != hashlib.sha256(text.encode()).hexdigest()
+                           for script, text in legacy_scripts.items())):
+                raise RuntimeError('Launcher needs replacement; back up and move it aside before retrying: '+str(path))
         expected = {str(p): hashlib.sha256(s.encode()).hexdigest() for p, s in scripts.items()}
         expected[str(path)] = spec['desktop_hash']
+        extra = {'migration': True} if migration else {}
         atomic_json(self._export_journal, dict(id=str(uuid.uuid4()), state='prepared',
                     desktop_marker=transaction,
                     identity=info, container_id=container_id,
                     desktop=desktop, source=source, previous=previous,
-                    expected=expected))
+                    expected=expected, **extra))
         return self._resume_export(source_verified=True)
 
     def uninstall(self,key, cleanup=()):

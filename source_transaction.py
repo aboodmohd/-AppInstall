@@ -6,11 +6,25 @@ recoverable on the next registration. Multiple file replacements are not
 globally atomic, and this does not cover third-party launcher migrations.
 """
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import uuid
+
+
+class SourceTransactionError(RuntimeError):
+    """A persisted source update cannot be recovered safely."""
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def sync_dir(path):
@@ -29,6 +43,7 @@ class SourceTransaction:
         self.txdir = self.state / '.source-update'
         self.journal = self.txdir / 'journal.json'
         self.done = self.txdir / 'committed'
+        self.quarantine = self.state / '.source-update-quarantine'
         self.lock = None
 
     def __enter__(self):
@@ -48,18 +63,58 @@ class SourceTransaction:
         self.lock.close()
         self.lock = None
 
+    def _quarantine_journal(self):
+        """Preserve a corrupt journal outside the recovery path, never use it."""
+        directory = self.quarantine
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if directory.is_symlink():
+            raise SourceTransactionError(
+                'Source update quarantine directory is unsafe: ' + str(directory))
+        preserved = directory / ('journal-' + uuid.uuid4().hex + '.json')
+        os.replace(self.journal, preserved)
+        sync_dir(directory)
+        if self.txdir.exists():
+            sync_dir(self.txdir)
+        return preserved
+
     def _entries(self):
-        records = json.loads(self.journal.read_text())
-        if not isinstance(records, list):
-            raise RuntimeError('Source update journal has invalid contents.')
+        try:
+            records = json.loads(self.journal.read_text(encoding='utf-8'))
+        except (OSError, ValueError, UnicodeError) as error:
+            raise SourceTransactionError(
+                'Source update journal is not valid JSON: ' + str(error)) from error
+        if (not isinstance(records, dict) or records.get('format') != 2
+                or not isinstance(records.get('entries'), list)):
+            raise SourceTransactionError('Source update journal format is unsupported.')
+        records = records['entries']
+        seen = set()
         for item in records:
-            if not isinstance(item, dict) or item.get('target') not in self.allowed:
-                raise RuntimeError('Source update journal contains an unexpected path.')
+            if (not isinstance(item, dict) or not isinstance(item.get('target'), str)
+                    or item['target'] not in self.allowed or item['target'] in seen):
+                raise SourceTransactionError(
+                    'Source update journal contains an unexpected path.')
             target = Path(item['target'])
-            if item['stage'] and Path(item['stage']).parent != target.parent:
-                raise RuntimeError('Source update staging path is unexpected.')
-            if item.get('backup') and Path(item['backup']).parent != target.parent:
-                raise RuntimeError('Source update backup path is unexpected.')
+            seen.add(item['target'])
+            if target.resolve() != target or (target.exists() and not target.is_file()):
+                raise SourceTransactionError('Source update target is redirected or not a file.')
+            if type(item.get('existed')) is not bool or type(item.get('delete')) is not bool:
+                raise SourceTransactionError('Source update journal flags are invalid.')
+            for field, required in (('stage', not item['delete']), ('backup', item['existed'])):
+                value = item.get(field)
+                digest = item.get(field + '_sha256')
+                if not required and value == '' and digest == '':
+                    continue
+                if (not required or not isinstance(value, str)
+                        or not isinstance(digest, str)
+                        or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+                    raise SourceTransactionError(f'Source update {field} field is invalid.')
+                path = Path(value)
+                prefix = f'.{target.name}.appinstall-{field}-'
+                suffix = r'[0-9a-f]{32}' if field == 'backup' else r'[a-z0-9_]{8}'
+                if (path.parent != target.parent or path.resolve() != path
+                        or not re.fullmatch(re.escape(prefix) + suffix, path.name)
+                        or (path.exists() and not path.is_file())):
+                    raise SourceTransactionError(f'Source update {field} path is unexpected.')
         return records
 
     def _mark_done(self):
@@ -84,21 +139,46 @@ class SourceTransaction:
 
     def recover(self):
         """Restore original files after a killed or interrupted source update."""
+        if self.quarantine.exists() or self.quarantine.is_symlink():
+            raise SourceTransactionError(
+                f'Recovery is blocked by the quarantined source update at {self.quarantine}. '
+                'Preserve the quarantine and adjacent backups. Have the deployment '
+                'verified before archiving the quarantine outside AppInstall state and retrying.')
         if not self.journal.exists():
             if self.done.exists():
                 self.done.unlink()
             return False
-        entries = self._entries()
+        try:
+            entries = self._entries()
+        except SourceTransactionError as error:
+            if not self.journal.exists():
+                raise
+            preserved = self._quarantine_journal()
+            raise SourceTransactionError(
+                str(error) + ' The corrupt journal was preserved at ' +
+                str(preserved) + '; no source files were changed during recovery. '
+                'Further source operations are blocked pending repair.') from error
         if not self.done.exists():
+            # Check every backup before touching any destination. A missing
+            # backup leaves the active journal in place and blocks retries.
+            for item in entries:
+                if item['existed'] and not Path(item['backup']).is_file():
+                    raise SourceTransactionError(
+                        'Source update recovery needs missing backup '+item['backup']+
+                        '. Restore it or seek support before retrying; no files were changed.')
+                for field in ('stage', 'backup'):
+                    if item[field]:
+                        path = Path(item[field])
+                        if path.exists() and file_digest(path) != item[field + '_sha256']:
+                            raise SourceTransactionError(f'Source update {field} contents changed: {path}')
+                target = Path(item['target'])
+                if target.exists() and file_digest(target) not in (
+                        item['stage_sha256'], item['backup_sha256']):
+                    raise SourceTransactionError(f'Source update target contents changed: {target}')
             for item in reversed(entries):
                 target = Path(item['target'])
                 if item['existed']:
                     backup = Path(item['backup'])
-                    if not backup.is_file():
-                        raise RuntimeError(
-                            'Source update recovery needs missing backup '+str(backup)+
-                            '. Stop and inspect the journal; no additional writes were made.'
-                        )
                     restored = target.with_name('.'+target.name+'.appinstall-restore-'+uuid.uuid4().hex)
                     try:
                         os.link(backup, restored)
@@ -134,13 +214,14 @@ class SourceTransaction:
                     raise RuntimeError('Refusing to replace non-regular file: '+str(target))
                 existed = target.exists()
                 item = dict(target=str(target), stage='', backup='', existed=existed,
-                            delete=payload is None)
+                            delete=payload is None, stage_sha256='', backup_sha256='')
                 entries.append(item)
                 if payload is not None:
                     content, mode = payload
                     fd, name = tempfile.mkstemp(
                         prefix='.'+target.name+'.appinstall-stage-', dir=str(target.parent))
                     item['stage'] = name
+                    item['stage_sha256'] = hashlib.sha256(content).hexdigest()
                     with os.fdopen(fd, 'wb') as stream:
                         stream.write(content)
                         stream.flush()
@@ -151,12 +232,13 @@ class SourceTransaction:
                         '.'+target.name+'.appinstall-backup-'+uuid.uuid4().hex)
                     os.link(target, backup, follow_symlinks=False)
                     item['backup'] = str(backup)
+                    item['backup_sha256'] = file_digest(backup)
                 sync_dir(target.parent)
 
             # Write and fsync the recovery instructions before publishing.
             pending = self.txdir / ('journal-'+uuid.uuid4().hex+'.tmp')
             with pending.open('w') as stream:
-                json.dump(entries, stream)
+                json.dump({'format': 2, 'entries': entries}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(pending, self.journal)

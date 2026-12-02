@@ -27,6 +27,17 @@ def desktop(path):
     return dict(parser['Desktop Entry'])
 
 
+def safe_desktop(path):
+    """Return Desktop Entry values, or None for unusable untrusted metadata."""
+    try:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.optionxform = str
+        parser.read(path)
+        return dict(parser['Desktop Entry'])
+    except (configparser.Error, KeyError, OSError, UnicodeError):
+        return None
+
+
 def quote(value):
     # Desktop Exec needs two escaping layers; reuse the monitored helper's
     # tested implementation instead of hand-rolling a divergent variant.
@@ -178,7 +189,29 @@ def preview_contents(executable, scratch):
     return root
 
 
+def publish_themed_icon(source, target):
+    """Publish an optional shared icon after commit, without clobbering."""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.appinstall-icon-') as staged:
+            with source.open('rb') as handle:
+                shutil.copyfileobj(handle, staged)
+            staged.flush()
+            os.fchmod(staged.fileno(), 0o644)
+            os.link(staged.name, target)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        print(f'Shared icon not installed: {error}', file=sys.stderr)
+
+
 def install(source, destination, fallback=False):
+    from launch_monitor import appimage_operation_lock
+    with appimage_operation_lock():
+        return _install(source, destination, fallback)
+
+
+def _install(source, destination, fallback=False):
     source, destination = Path(source), Path(destination)
     data = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))
     apps = data/'applications'
@@ -207,8 +240,10 @@ def install(source, destination, fallback=False):
             root = None
             print('Detailed preview unavailable: '+str(limitation), file=sys.stderr)
         entries = safe_desktop_files(root) if root else []
-        original = next((p for p in entries if desktop(p).get('Type') == 'Application'), None)
-        meta = desktop(original) if original else {}
+        original = next((p for p in entries
+                     if (values := safe_desktop(p)) is not None and
+                     values.get('Type') == 'Application'), None)
+        meta = safe_desktop(original) if original else {}
         name = app_name(desktop_text(meta.get('Name', source.stem)))
         icon = 'package-x-generic'
         iconname = meta.get('Icon', '')
@@ -234,21 +269,7 @@ def install(source, destination, fallback=False):
                 # Publish the icon there as well as keeping our absolute path.
                 if re.fullmatch(r'[A-Za-z0-9_.-]+', iconname):
                     themed = data/'icons/hicolor'/('scalable' if suffix == '.svg' else '256x256')/'apps'
-                    themed.mkdir(parents=True, exist_ok=True)
-                    themed_icon_path = themed/(iconname+suffix)
-                    # The themed namespace is shared with other apps.
-                    # Never overwrite a pre-existing user icon or follow
-                    # its symlink; our desktop launcher already uses the
-                    # generation-owned absolute icon path.
-                    try:
-                        fd = os.open(themed_icon_path, os.O_WRONLY | os.O_CREAT |
-                                     os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                        with os.fdopen(fd, 'wb') as output, \
-                             open(installed_icon, 'rb') as source:
-                            shutil.copyfileobj(source, output)
-                        themed_icon = themed_icon_path
-                    except FileExistsError:
-                        pass
+                    themed_icon = (installed_icon, themed/(iconname+suffix))
                 break
             except OSError:
                 continue
@@ -293,8 +314,6 @@ def install(source, destination, fallback=False):
         try:
             launch_monitor.wrap_appimage(entry, manifest)
         except Exception:
-            if themed_icon is not None:
-                themed_icon.unlink(missing_ok=True)
             if old_entry is None:
                 entry.unlink(missing_ok=True)
             else:
@@ -311,6 +330,11 @@ def install(source, destination, fallback=False):
         if 'staged_entry' in locals() and staged_entry is not None:
             staged_entry.unlink(missing_ok=True)
         raise
+    # The desktop already references the generation-owned icon. Publish the
+    # optional themed alias only after a successful install, so rollback never
+    # has to unlink a pathname that another application could have changed.
+    if themed_icon:
+        publish_themed_icon(*themed_icon)
     return entry
 
 if __name__ == '__main__':

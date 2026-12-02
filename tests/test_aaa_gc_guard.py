@@ -7,6 +7,10 @@ disabling cyclic GC for the test process keeps those wrappers alive until
 orderly shutdown. Production code is unaffected.
 """
 import gc
+import os
+from pathlib import Path
+
+from tests import SANDBOX
 
 gc.disable()
 
@@ -14,3 +18,10 @@ gc.disable()
 class GcGuardTests(__import__('unittest').TestCase):
     def test_guard_active(self):
         self.assertFalse(gc.isenabled())
+
+    def test_discovery_defaults_are_under_disposable_root(self):
+        for name in ('HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
+                     'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'APPINSTALL_APP_RUNTIME'):
+            with self.subTest(name=name):
+                self.assertIn(SANDBOX, Path(os.environ[name]).parents)
+        self.assertNotIn('CONTAINER_HOST', os.environ)

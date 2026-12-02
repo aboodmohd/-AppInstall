@@ -10,7 +10,7 @@
 set -u
 IFS=$'\n\t'
 
-VERSION="1.10.2"
+VERSION="1.10.3"
 _repair_desktop_launcher() {
   local marker
   marker="$(dirname -- "$(realpath -- "$0")")/install_mode.py"
@@ -397,7 +397,19 @@ do_list() {
   [ "$found" = 1 ] || echo "  (none)"
 }
 
-do_remove() { # names...
+do_remove() ( # names...
+  local lock_root="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall"
+  local operation_fd
+  if ! have flock || [ -L "$lock_root" ] || [ -L "$lock_root/appimage-updates.lock" ] ||
+      ! mkdir -p -- "$lock_root" ||
+      ! { exec {operation_fd}>>"$lock_root/appimage-updates.lock"; }; then
+    echo 'Cannot acquire a safe AppImage operation lock. Check the AppInstall data directory and retry.' >&2
+    return 1
+  fi
+  if ! flock -n "$operation_fd"; then
+    echo 'An AppImage operation is active. Wait for it to finish and retry.' >&2
+    return 1
+  fi
   local name slug f b target removed=0
   local -a matches
   for name in "$@"; do
@@ -452,7 +464,7 @@ REMOVE
   [ "$removed" = 1 ] || { echo "No AppInstall-managed app matches: $*" >&2; return 1; }
   have update-desktop-database && update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
   return 0
-}
+)
 
 # ── Dispatch ─────────────────────────────────────────────────────────────────
 container_workflow() {

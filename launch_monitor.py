@@ -38,6 +38,56 @@ def data_root():
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'appinstall'
 
 
+def application_runtime_root():
+    """User-owned application runtime assets, independent of AppInstall removal."""
+    override = os.environ.get('APPINSTALL_APP_RUNTIME')
+    if override:
+        return Path(override).absolute()
+    return data_root().parent/'appinstall-apps'
+
+
+def application_launchers_root():
+    return application_runtime_root()/'launchers'
+
+
+def _managed_generation(spec):
+    """Return an AppInstall-managed AppImage generation, if safely recorded."""
+    candidates = []
+    runtime = spec.get('runtime') if isinstance(spec, dict) else None
+    if isinstance(runtime, dict):
+        candidates.append(runtime.get('generation'))
+        candidates.append(runtime.get('generation_path'))
+    manifest_name = spec.get('manifest') if isinstance(spec, dict) else None
+    if isinstance(manifest_name, str):
+        manifest = Path(manifest_name)
+        if manifest.is_file() and not manifest.is_symlink():
+            try:
+                info = json.loads(manifest.read_text(encoding='utf-8'))
+                if isinstance(info, dict):
+                    candidates.append(info.get('generation'))
+            except (OSError, ValueError, TypeError):
+                pass
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        generation = Path(candidate)
+        if (generation.is_absolute() and not generation.is_symlink()
+                and generation.name.startswith('.appinstall-')
+                and generation.is_dir()):
+            return generation
+    return None
+
+
+def standalone_launcher_path(spec, action=None):
+    """Choose an application-owned destination for a standalone launcher."""
+    digest_key = spec['key'] + (('\0' + action) if action else '')
+    name = hashlib.sha256(digest_key.encode()).hexdigest() + '.sh'
+    generation = _managed_generation(spec)
+    if generation is not None:
+        return generation / '.appinstall-launchers' / name
+    return application_launchers_root() / name
+
+
 def state_root():
     path = Path(os.environ.get('XDG_STATE_HOME', Path.home()/'.local/state'))/'appinstall'
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -180,6 +230,19 @@ def update_registry(key, value=None, *, expected_transaction=None):
         atomic_json(root/'launchers.json', records)
 
 
+@contextmanager
+def appimage_operation_lock():
+    with export_directory(data_root(), create=True) as directory:
+        fd = os.open('appimage-updates.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+    with os.fdopen(fd, 'w') as guard:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('An AppImage operation is active. Wait for it to finish and retry.') from None
+        yield
+
+
 def container_operation_lock():
     root = data_root()/'containers'
     with export_directory(root, create=True) as directory:
@@ -300,9 +363,19 @@ def wrap_desktop(key, path, format, **extra):
             if not script or not Path(script).is_file():
                 raise RuntimeError('Use container re-export to repair the missing standalone launcher.')
             return old
+        expected = standalone_launcher_path(old)
         if script and not Path(script).is_file():
             standalone_launcher(old)
             rewrite_launcher(old)
+        elif script and str(script) != str(expected):
+            # Migrate a legacy launcher without ever overwriting a customized
+            # desktop entry: rewrite_launcher refuses modified files.
+            try:
+                standalone_launcher(old)
+                rewrite_launcher(old)
+            except (OSError, ValueError, RuntimeError, AttributeError,
+                    TypeError, configparser.Error):
+                pass
         return old
     actions = {}
     parser = configparser.ConfigParser(interpolation=None, strict=False)
@@ -338,16 +411,16 @@ def standalone_launcher(spec, action=None):
     """Write a self-contained launcher that works without AppInstall files.
 
     The script prefers the monitored helper while it exists and otherwise
-    executes the originally recorded command directly. It lives in the
-    user-owned launchers directory, never in AppInstall program files.
+    executes the originally recorded command directly. Application runtime
+    assets live in an application-owned directory or AppImage generation, never
+    inside the manager-owned AppInstall data tree.
     """
-    root = data_root()/'launchers'
+    path = standalone_launcher_path(spec, action)
+    root = path.parent
     if root.is_symlink():
         raise RuntimeError('The launcher directory is a symbolic link and cannot be used safely.')
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(root, 0o700)
-    digest_key = spec['key'] + (('\0' + action) if action else '')
-    path = root/(hashlib.sha256(digest_key.encode()).hexdigest()+'.sh')
     command = spec.get('command') or desktop_values(spec['original_text']).get('Exec', '')
     try:
         tokens = shlex.split(command)
@@ -358,18 +431,22 @@ def standalone_launcher(spec, action=None):
     if not tokens:
         raise RuntimeError('The managed launcher has no command to preserve.')
     env_lines = []
-    manifest = Path(spec.get('manifest', ''))
-    if manifest.is_file():
-        try:
-            details = json.loads(manifest.read_text())
-            appdir = details.get('fallback', '')
-            if appdir and (Path(appdir)/'AppRun').is_file():
-                env_lines = ['export APPIMAGELAUNCHER_DISABLE=1',
-                             'export APPDIR='+shlex.quote(str(appdir)),
-                             'export APPIMAGE='+shlex.quote(str(details.get('target',''))),
-                             'cd '+shlex.quote(str(appdir))]
-        except (OSError, ValueError, AttributeError, TypeError):
-            pass
+    runtime = spec.get('runtime') if isinstance(spec, dict) else None
+    if not isinstance(runtime, dict) or not runtime.get('target'):
+        manifest = Path(spec.get('manifest', ''))
+        if manifest.is_file() and not manifest.is_symlink():
+            try:
+                runtime = json.loads(manifest.read_text(encoding='utf-8'))
+            except (OSError, ValueError, TypeError):
+                runtime = None
+    if isinstance(runtime, dict):
+        appdir = runtime.get('fallback') or runtime.get('appdir') or ''
+        target = runtime.get('target') or ''
+        if appdir and target and (Path(appdir) / 'AppRun').is_file():
+            env_lines = ['export APPIMAGELAUNCHER_DISABLE=1',
+                         'export APPDIR=' + shlex.quote(str(appdir)),
+                         'export APPIMAGE=' + shlex.quote(str(target)),
+                         'cd ' + shlex.quote(str(appdir))]
     monitor = str(Path(__file__).resolve())
     lines = ['#!/bin/sh'] + env_lines + [
              'monitor='+shlex.quote(monitor),
@@ -754,7 +831,12 @@ def wrap_appimage(path, manifest):
     else:
         tokens=info.get('desktop_args',info['args']+['%U'])
         command=desktop_quote(target)+' '+ ' '.join(desktop_quote(token,fields=True) for token in tokens)
-    return wrap_desktop('appimage:'+ident,path,'appimage',manifest=str(manifest),command_override=command,cwd_override=info.get('working_directory',''))
+    return wrap_desktop('appimage:'+ident,path,'appimage',manifest=str(manifest),
+                        command_override=command,cwd_override=info.get('working_directory',''),
+                        runtime=dict(target=str(info.get('target','')),
+                                     generation=str(info.get('generation','')),
+                                     appdir=str(info.get('fallback','')),
+                                     working_directory=info.get('working_directory','')))
 
 
 
@@ -797,13 +879,51 @@ def _migrate_standalone_launchers():
                     break
             else:
                 script = spec.get('standalone_launcher', '')
-                if script and Path(script).is_file() and str(script) in current.get('Exec',''):
+                expected = standalone_launcher_path(spec)
+                if (script and Path(script).is_file() and str(script) == str(expected)
+                        and str(script) in current.get('Exec', '')):
                     continue
                 rewrite_launcher(spec)
                 migrated.append(name)
         except (OSError, ValueError, RuntimeError, AttributeError, TypeError,
                 configparser.Error):
             skipped.append(spec.get('name', key) if isinstance(spec, dict) else key)
+    return dict(migrated=migrated, skipped=skipped)
+
+
+def migrate_export_launchers():
+    from container_backend import Engine
+    migrated, skipped = [], []
+    if not (data_root()/'containers/registry.json').is_file():
+        return dict(migrated=migrated, skipped=skipped)
+    try:
+        engine = Engine()
+    except BlockingIOError:
+        return dict(migrated=[],
+                    skipped=['another AppInstall container operation is active'])
+    except (OSError, RuntimeError, ValueError) as error:
+        return dict(migrated=[], skipped=[str(error)])
+    try:
+        legacy = str(data_root()/'launchers') + '/'
+        for key, record in list(engine.registry.items()):
+            if not isinstance(record, dict) or not isinstance(record.get('desktop'), str):
+                continue
+            try:
+                path, _, _, _, _ = engine._export_plan(
+                    record, record['desktop'], '[Desktop Entry]\nExec=/placeholder\n')
+                if not any(entry.get('path') == str(path) for entry in record.get('exports', [])
+                           if isinstance(entry, dict)):
+                    continue
+                if legacy.encode() not in read_export_file(path):
+                    continue
+                engine._export(record, record['desktop'])
+                migrated.append(key)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, configparser.Error) as error:
+                skipped.append(f'{key}: {error}')
+                if engine._export_journal.exists():
+                    break
+    finally:
+        engine.close()
     return dict(migrated=migrated, skipped=skipped)
 
 
@@ -858,17 +978,23 @@ def synchronize():
     return errors
 
 
-def restore_launchers(preserve_records=False):
+def restore_launchers(preserve_records=False, *, container_guard=None):
     """Explicit rollback: restore only files still matching our managed hash."""
     restored=[];skipped=[]
-    if not registry():
-        recover_registry_from_backups()
     container_file=data_root()/'containers/registry.json'
     lock=None
     try:
-        lock=container_operation_lock()
+        if container_guard is None:
+            lock=container_operation_lock()
+    except BlockingIOError:
+        return dict(restored=restored,
+                    skipped_modified=['another AppInstall container operation is active'])
+    try:
+        if not registry():
+            recover_registry_from_backups()
         containers=json.loads(read_export_file(container_file)) if container_file.exists() else {}
         changed_container_exports = False
+        candidates = []
         for key,spec in registry().items():
             if not isinstance(spec, dict) or 'original_text' not in spec:
                 skipped.append(spec.get('name', key) if isinstance(spec, dict) else key)
@@ -888,6 +1014,23 @@ def restore_launchers(preserve_records=False):
                 except (OSError, UnicodeError, configparser.Error):
                     pass
                 skipped.append(spec['name']);continue
+            if preserve_records and spec.get('format') == 'appimage' and _managed_generation(spec):
+                launcher = standalone_launcher_path(spec)
+                if (str(launcher) != spec.get('standalone_launcher')
+                        or not launcher.is_file() or launcher.is_symlink()
+                        or not os.access(launcher, os.X_OK)
+                        or launcher.resolve().is_relative_to(data_root().resolve())):
+                    skipped.append('Repair missing or unsafe AppImage wrapper: '+spec['name'])
+                else:
+                    candidates.append((key, spec, path, True))
+                continue
+            candidates.append((key, spec, path, False))
+        if preserve_records and skipped:
+            return dict(restored=[], skipped_modified=skipped)
+        for key, spec, path, independent in candidates:
+            if independent:
+                restored.append(spec['name'])
+                continue
             text = spec['original_text']
             if preserve_records and spec['format'] == 'appimage':
                 text = re.sub(r'^Exec=.*$', lambda _: 'Exec='+spec['command'], text,

@@ -87,7 +87,7 @@ def archive_for(version, directory, inject_failure=False):
                 payload = payload.replace(original, ('VERSION="' + version + '"').encode())
                 found_launcher += 1
             if relative == "integration.py" and inject_failure:
-                anchor = b"from source_transaction import SourceTransaction\n"
+                anchor = b"from source_transaction import SourceTransaction, SourceTransactionError\n"
                 assert payload.count(anchor) == 1
                 injection = (
                     b"\n# Test-only failure injected in this synthetic archive.\n"

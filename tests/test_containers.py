@@ -105,6 +105,14 @@ class ContainerTests(unittest.TestCase):
         engine.enter = lambda *_a, **_k: b'EVIL VERSION WITH SPACES\n'
         self.assertEqual(engine._installed_version(info), '')
 
+    def test_debian_installed_version_uses_dpkg_status(self):
+        engine = self.engine()
+        with patch.object(engine, 'enter', return_value=(
+                b'Package: xterm\nStatus: install ok installed\nVersion: 398-1\n')) as enter:
+            self.assertEqual(engine._installed_version({'kind': 'deb', 'name': 'xterm'}), '398-1')
+        enter.assert_called_once_with({'kind': 'deb', 'name': 'xterm'},
+                                     ['dpkg-query', '-s', '--', 'xterm'])
+
     def test_deb_metadata_and_spaces(self):
         payload=deb(); info=self.inspect(payload); self.assertEqual(info['name'],'example'); self.assertEqual(info['dependencies'],'libc6')
         self.assertEqual(Path(info['file']).read_bytes(),payload); self.assertIn('spaces',info['source'])
