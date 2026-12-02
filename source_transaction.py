@@ -43,6 +43,7 @@ class SourceTransaction:
         self.txdir = self.state / '.source-update'
         self.journal = self.txdir / 'journal.json'
         self.done = self.txdir / 'committed'
+        self.quarantine = self.state / '.source-update-quarantine'
         self.lock = None
 
     def __enter__(self):
@@ -64,7 +65,7 @@ class SourceTransaction:
 
     def _quarantine_journal(self):
         """Preserve a corrupt journal outside the recovery path, never use it."""
-        directory = self.state / '.source-update-quarantine'
+        directory = self.quarantine
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         if directory.is_symlink():
             raise SourceTransactionError(
@@ -138,6 +139,11 @@ class SourceTransaction:
 
     def recover(self):
         """Restore original files after a killed or interrupted source update."""
+        if self.quarantine.exists() or self.quarantine.is_symlink():
+            raise SourceTransactionError(
+                f'Recovery is blocked by the quarantined source update at {self.quarantine}. '
+                'Preserve the quarantine and adjacent backups. Have the deployment '
+                'verified before archiving the quarantine outside AppInstall state and retrying.')
         if not self.journal.exists():
             if self.done.exists():
                 self.done.unlink()
@@ -150,8 +156,8 @@ class SourceTransaction:
             preserved = self._quarantine_journal()
             raise SourceTransactionError(
                 str(error) + ' The corrupt journal was preserved at ' +
-                str(preserved) + '; no source files were changed. Inspect it '
-                ' before retrying.') from error
+                str(preserved) + '; no source files were changed during recovery. '
+                'Further source operations are blocked pending repair.') from error
         if not self.done.exists():
             # Check every backup before touching any destination. A missing
             # backup leaves the active journal in place and blocks retries.

@@ -300,6 +300,21 @@ with SourceTransaction(state, (first, second)) as transaction:
         self.assertEqual(self.first.read_bytes(), b'new executable')
         self.assertEqual(self.second.read_bytes(), b'new mime defaults')
 
+    def test_quarantined_journal_blocks_retry_after_partial_publication(self):
+        self.interrupt_publish(after=1)
+        journal = self.state/'.source-update/journal.json'
+        journal.write_text('{interrupted')
+        backups = {p: p.read_bytes() for p in self.root.rglob('*.appinstall-backup-*')}
+        self.assertEqual(len(backups), 2)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with self.assertRaisesRegex(RuntimeError, 'quarantin'):
+                    with self.transaction(self.state, (self.first, self.second)):
+                        self.fail('partial publication still needs recovery')
+                self.assertEqual(self.first.read_bytes(), b'new executable')
+                self.assertEqual(self.second.read_bytes(), b'old mime defaults')
+                self.assertEqual({p: p.read_bytes() for p in backups}, backups)
+
     def test_next_run_recovers_after_abrupt_process_exit(self):
         self.interrupt_publish(after=1)
         self.assertEqual(self.first.read_bytes(), b'new executable')

@@ -187,10 +187,11 @@ class SourceTransactionReliabilityTests(unittest.TestCase):
             self.transaction(self.state, (self.target,)).__enter__()
         self.assertNotIsInstance(caught.exception, KeyError)
         self.assertEqual(self.target.read_bytes(), b'ORIGINAL')
-        # The corrupt journal is quarantined once; a retry is a no-op, not a crash.
+        # Quarantine preserves evidence and blocks unattended publication.
         self.assertFalse(self.journal.exists())
-        with self.transaction(self.state, (self.target,)):
-            pass
+        with self.assertRaisesRegex(RuntimeError, 'quarantined'):
+            with self.transaction(self.state, (self.target,)):
+                self.fail('quarantine must block subsequent transactions')
         self.assertEqual(self.target.read_bytes(), b'ORIGINAL')
 
 
