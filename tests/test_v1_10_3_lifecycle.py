@@ -419,6 +419,17 @@ class CompleteRemovalIndependenceTests(unittest.TestCase):
         self.assertIn('APPIMAGE=' + runtime['target'], mark.read_text())
         self.assertIn('--flag', mark.read_text())
 
+    def test_uninstall_rejects_missing_extracted_wrapper_without_rewriting_desktop(self):
+        desktop = Path(self.spec['desktop'])
+        original = desktop.read_bytes()
+        Path(self.spec['standalone_launcher']).unlink()
+        uninstall = run([str(self.home / '.local/bin/abood-appinstall-uninstall')],
+                        env=self.env)
+        self.assertNotEqual(uninstall.returncode, 0)
+        self.assertIn('repair', uninstall.stderr.lower())
+        self.assertEqual(desktop.read_bytes(), original)
+        self.assertTrue((self.state / 'launch_monitor.py').is_file())
+
     def test_appimage_launcher_is_outside_manager_data_and_survives_purge(self):
         launcher = Path(self.spec['standalone_launcher'])
         self.assertTrue(launcher.is_file())

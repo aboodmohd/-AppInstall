@@ -994,6 +994,7 @@ def restore_launchers(preserve_records=False, *, container_guard=None):
             recover_registry_from_backups()
         containers=json.loads(read_export_file(container_file)) if container_file.exists() else {}
         changed_container_exports = False
+        candidates = []
         for key,spec in registry().items():
             if not isinstance(spec, dict) or 'original_text' not in spec:
                 skipped.append(spec.get('name', key) if isinstance(spec, dict) else key)
@@ -1013,17 +1014,25 @@ def restore_launchers(preserve_records=False, *, container_guard=None):
                 except (OSError, UnicodeError, configparser.Error):
                     pass
                 skipped.append(spec['name']);continue
+            if preserve_records and spec.get('format') == 'appimage' and _managed_generation(spec):
+                launcher = standalone_launcher_path(spec)
+                if (str(launcher) != spec.get('standalone_launcher')
+                        or not launcher.is_file() or launcher.is_symlink()
+                        or not os.access(launcher, os.X_OK)
+                        or launcher.resolve().is_relative_to(data_root().resolve())):
+                    skipped.append('Repair missing or unsafe AppImage wrapper: '+spec['name'])
+                else:
+                    candidates.append((key, spec, path, True))
+                continue
+            candidates.append((key, spec, path, False))
+        if preserve_records and skipped:
+            return dict(restored=[], skipped_modified=skipped)
+        for key, spec, path, independent in candidates:
+            if independent:
+                restored.append(spec['name'])
+                continue
             text = spec['original_text']
             if preserve_records and spec['format'] == 'appimage':
-                launcher = standalone_launcher_path(spec)
-                if (_managed_generation(spec) is not None
-                        and str(launcher) == spec.get('standalone_launcher')
-                        and launcher.is_file() and not launcher.is_symlink()
-                        and not launcher.resolve().is_relative_to(data_root().resolve())):
-                    # The verified desktop already uses an independent wrapper.
-                    # Keep its arguments and extracted runtime environment intact.
-                    restored.append(spec['name'])
-                    continue
                 text = re.sub(r'^Exec=.*$', lambda _: 'Exec='+spec['command'], text,
                               flags=re.MULTILINE)
                 cwd = spec.get('cwd', '')

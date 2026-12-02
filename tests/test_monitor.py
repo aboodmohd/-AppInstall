@@ -142,6 +142,18 @@ class MonitorTests(unittest.TestCase):
         second = m.restore_launchers(preserve_records=True)
         self.assertEqual(second['skipped_modified'], [])
 
+    def test_detach_preflights_all_launchers_before_writing(self):
+        first = self.root/'first.desktop'
+        second = self.root/'second.desktop'
+        for entry in (first, second):
+            entry.write_text(f'[Desktop Entry]\nName={entry.stem}\nExec=/bin/true\n')
+            m.wrap_desktop('test:'+entry.stem, entry, 'test')
+        original = first.read_bytes()
+        second.write_bytes(second.read_bytes()+b'Comment=User customization\n')
+        result = m.restore_launchers(preserve_records=True)
+        self.assertEqual(result['skipped_modified'], ['second'])
+        self.assertEqual(first.read_bytes(), original)
+
     def test_missing_registry_recovers_launchers_from_backups(self):
         path = self.root/'data/applications/lost.desktop'
         path.parent.mkdir(parents=True)

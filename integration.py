@@ -253,7 +253,8 @@ with registration_transaction() as (transaction, container_guard):
                 'retry uninstall; no AppInstall files were changed yet.'
             )
         if detached['skipped_modified']:
-            raise SystemExit('Some managed launchers were edited; review them before uninstalling.')
+            raise SystemExit('Review or repair these managed launchers before uninstalling:\n' +
+                             '\n'.join(str(item) for item in detached['skipped_modified']))
         for mime, previous in old.items():
             if defaults.get(mime) == 'io.github.aboodmohd.AppInstall.desktop;':
                 if previous is None:
