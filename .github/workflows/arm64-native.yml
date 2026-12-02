@@ -190,8 +190,8 @@ jobs:
               assert 'architecture' in str(error), error
           else:
               raise AssertionError('foreign amd64 package was accepted')
-           print('PASS: foreign amd64 package refused on native ARM64 host')
-           PY
+          print('PASS: foreign amd64 package refused on native ARM64 host')
+          PY
       - name: Genuine DEB and RPM launcher independence
         run: python3 tools/ci_distrobox_independence.py
 
