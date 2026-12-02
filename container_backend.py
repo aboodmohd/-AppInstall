@@ -593,11 +593,18 @@ class Engine:
                 value = self.enter(info, ['rpm', '-q', '--qf',
                                           '%{VERSION}-%{RELEASE}', info['name']])
             else:
-                value = self.enter(info, ['dpkg-query', '-W', '-f=${Version}',
-                                          info['name']])
+                # Do not send a shell-expandable dpkg format through old
+                # Distrobox versions. Verify that dpkg considers it installed.
+                value = self.enter(info, ['dpkg-query', '-s', '--', info['name']])
         except (OSError, ValueError, IndexError, AttributeError, TypeError, RuntimeError):
             return ''
         lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]
+        if info['kind'] == 'deb':
+            statuses = [line for line in lines if line.startswith('Status:')]
+            if statuses != ['Status: install ok installed']:
+                return ''
+            lines = [line.removeprefix('Version: ').strip()
+                     for line in lines if line.startswith('Version: ')]
         if len(lines) != 1 or not re.fullmatch(r'[0-9][A-Za-z0-9._+~:^:-]{0,159}', lines[0].strip()):
             return ''
         return lines[0].strip()
@@ -890,8 +897,11 @@ class Engine:
             transaction = desktop_values(read_export_file(path).decode()).get('X-AppInstall-ExportTransaction', '')
         path, output, scripts, spec, executables = self._export_plan(info, desktop, source, transaction)
         self._verify_export_source(info, desktop, executables)
-        if self._installed_version(info) != info.get('version'):
-            raise RuntimeError('Installed package version could not be verified for export.')
+        installed = self._installed_version(info)
+        if installed != info.get('version'):
+            raise RuntimeError(
+                f"Installed package version could not be verified for export "
+                f"(expected {info.get('version')!r}, read {installed or 'unavailable'!r}).")
         if self._export_container_id(info) != container_id:
             raise RuntimeError('Export container changed during verification.')
         migration = previous is not None and previous != spec['desktop_hash']

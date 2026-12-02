@@ -66,5 +66,7 @@ if __name__ == '__main__':
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.geteuid() == 0):
         raise SystemExit('Refusing: requires a non-root GitHub-hosted disposable VM.')
-    with tempfile.TemporaryDirectory(prefix='appinstall-distrobox-', dir=os.environ['RUNNER_TEMP']) as folder:
-        exercise(Path(__file__).resolve().parents[1], Path(folder))
+    # Subordinate-UID files in rootless Podman storage aren't necessarily
+    # removable by the runner user. Let VM teardown dispose of the directory.
+    folder = tempfile.mkdtemp(prefix='appinstall-distrobox-', dir=os.environ['RUNNER_TEMP'])
+    exercise(Path(__file__).resolve().parents[1], Path(folder))
