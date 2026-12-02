@@ -136,7 +136,7 @@ jobs:
   containers:
     name: Podman and Distrobox on native ARM64
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Install Podman and Distrobox
@@ -190,8 +190,10 @@ jobs:
               assert 'architecture' in str(error), error
           else:
               raise AssertionError('foreign amd64 package was accepted')
-          print('PASS: foreign amd64 package refused on native ARM64 host')
-          PY
+           print('PASS: foreign amd64 package refused on native ARM64 host')
+           PY
+      - name: Genuine DEB and RPM launcher independence
+        run: python3 tools/ci_distrobox_independence.py
 
   apps:
     name: Flatpak and AppImage on native ARM64
