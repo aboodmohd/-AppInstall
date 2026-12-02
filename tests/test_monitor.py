@@ -15,6 +15,11 @@ import diagnostics_core as core
 import runtime_probe as probe
 
 class MonitorTests(unittest.TestCase):
+    def test_default_runtime_follows_isolated_data_home(self):
+        with patch.dict(os.environ, {'APPINSTALL_APP_RUNTIME': ''}):
+            self.assertEqual(m.application_runtime_root(), self.root/'data/appinstall-apps')
+            self.assertFalse(m.application_runtime_root().is_relative_to(m.data_root()))
+
     def test_native_flatpak_export_rejects_symlink(self):
         appid = 'org.example.Link'
         root = self.root/'data/flatpak/exports/share/applications'

@@ -1,19 +1,37 @@
-# AppInstall v1.10.2 — Incomplete installation recovery (release candidate)
+# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup
 
-Unpublished development candidate. The latest published stable release is v1.10.1.
+Unreleased development candidate. The current published stable release is v1.10.2.
 
-Fixes two live OpenCode RPM failures: a first attempt that failed with
-`[Errno 2] No such file or directory` on a stale Flatpak desktop symlink, and a
-retry that refused its own partially exported launcher as "unrelated or
-modified". Export now ignores broken/non-regular desktop entries, recovers
-verified AppInstall-generated launchers and icons from an interrupted export,
-and skips package reinstallation when the exact version is already installed.
-Genuinely unrelated or customized launchers are still refused and untouched.
-
-Candidate artifact prefix: `appinstall-1.10.2-portable.tar.gz`; native packages
-use `abood-appinstall` version `1.10.2-1`.
+- Application runtime assets are separated from AppInstall manager files.
+  AppImage launchers live with their managed AppImage generation; DEB/RPM export
+  launchers live under `$XDG_DATA_HOME/appinstall-apps/launchers`.
+- Existing v1.10.2 launchers migrate on the next registration. Only AppInstall
+  generated, hash-verified entries are moved; customized desktop entries are
+  skipped and never overwritten.
+- Source uninstall now removes manager-owned executable files with a deployment
+  manifest, while preserving installed applications, containers, registries,
+  settings, launch logs and launcher backups.
+- Uninstall during an active container operation returns a clear retry state
+  instead of a traceback.
+- Corrupt source-transaction journals are quarantined, not executed.
+- Failed extracted AppImage installs roll back newly created shared icons.
+- Malformed AppImage desktop metadata falls back instead of raising raw
+  parser exceptions.
+- Portable artifact prefix: `appinstall-1.10.3-portable.tar.gz`; native packages
+  use `abood-appinstall` version `1.10.3-1`.
 
 ## Previous release notes
+
+# AppInstall v1.10.2 — Incomplete installation recovery (published stable release)
+
+v1.10.2 was published to fix two live OpenCode RPM failures. Export ignores
+broken or non-regular desktop entries, recovers verified AppInstall-generated
+launchers and icons from interrupted exports, and skips package reinstallation
+when the exact version is already installed. Genuinely unrelated or customized
+launchers are still refused and untouched.
+
+Published artifact: `appinstall-1.10.2-portable.tar.gz`; native packages
+used `abood-appinstall` version `1.10.2-1`.
 
 # AppInstall v1.9.4 — Update check reliability (candidate)
 
