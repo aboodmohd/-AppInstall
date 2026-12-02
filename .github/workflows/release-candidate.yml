@@ -114,6 +114,7 @@ jobs:
           merge-multiple: true
           path: release
       - name: Verify exact version and common checksum manifest
+        id: candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -132,9 +133,10 @@ jobs:
           sha256sum -- "${expected[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 4
+          echo "version=$pkgver" >> "$GITHUB_OUTPUT"
           echo "The four candidate archives and one manifest are ready for review."
       - uses: actions/upload-artifact@v4
         with:
-          name: appinstall-v1.10.2-release-candidate
+          name: appinstall-v${{ steps.candidate.outputs.version }}-release-candidate
           path: release/
           if-no-files-found: error
