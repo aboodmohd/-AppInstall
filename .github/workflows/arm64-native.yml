@@ -136,7 +136,7 @@ jobs:
   containers:
     name: Podman and Distrobox on native ARM64
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Install Podman and Distrobox
@@ -144,9 +144,27 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            podman distrobox python3 dpkg-dev libarchive-tools curl
+            podman python3 dpkg-dev libarchive-tools curl
+          # Ubuntu 24.04 ships distrobox 1.7.0. Its init feeds a bare MD5 hex
+          # string to `chpasswd -e`; Fedora's shadow-utils rejects that hash
+          # and aborts container setup at "Ensuring user's access...".
+          # Distrobox >= 1.8 uses plain `chpasswd` with failure tolerance.
+          curl -fsSL --retry 3 -o /tmp/distrobox.tar.gz \
+            https://github.com/89luca89/distrobox/archive/refs/tags/1.8.2.6.tar.gz
+          tar -xzf /tmp/distrobox.tar.gz -C /tmp
+          # AppInstall's standalone launchers call /usr/bin/distrobox-enter,
+          # so the supported version must be installed at that exact path.
+          sudo /tmp/distrobox-1.8.2.6/install --prefix /usr
+          hash -r
+          test -x /usr/bin/distrobox-enter
           podman --version
           distrobox --version
+          version="$(/usr/bin/distrobox-enter --version | awk '{print $NF}')"
+          case "$version" in
+            1.[0-7].*|0.*) echo "Distrobox $version is too old for Fedora containers" >&2; exit 1 ;;
+            1.[8-9].*|2.*) ;;
+            *) echo "Unexpected distrobox version: $version" >&2; exit 1 ;;
+          esac
       - name: Native ARM64 Podman and Distrobox runtimes
         run: |
           set -euo pipefail
@@ -192,6 +210,8 @@ jobs:
               raise AssertionError('foreign amd64 package was accepted')
           print('PASS: foreign amd64 package refused on native ARM64 host')
           PY
+      - name: Genuine DEB and RPM launcher independence
+        run: python3 tools/ci_distrobox_independence.py
 
   apps:
     name: Flatpak and AppImage on native ARM64

@@ -103,8 +103,10 @@ class InstallerTests(unittest.TestCase):
                        env=self.env, check=True, capture_output=True)
         custom = '[Desktop Entry]\\nName=Replaced by user\\n'
         menu.write_text(custom)
-        subprocess.run([str(self.home / '.local/bin/abood-appinstall-uninstall')],
-                       env=self.env, check=True, capture_output=True)
+        result = subprocess.run([str(self.home / '.local/bin/abood-appinstall-uninstall')],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(str(menu), result.stderr)
         self.assertEqual(menu.read_text(), custom)
 
     def test_desktop_entry_fields(self):
