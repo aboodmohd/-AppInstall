@@ -152,11 +152,14 @@ jobs:
           curl -fsSL --retry 3 -o /tmp/distrobox.tar.gz \
             https://github.com/89luca89/distrobox/archive/refs/tags/1.8.2.6.tar.gz
           tar -xzf /tmp/distrobox.tar.gz -C /tmp
-          sudo /tmp/distrobox-1.8.2.6/install --prefix /usr/local
+          # AppInstall's standalone launchers call /usr/bin/distrobox-enter,
+          # so the supported version must be installed at that exact path.
+          sudo /tmp/distrobox-1.8.2.6/install --prefix /usr
           hash -r
+          test -x /usr/bin/distrobox-enter
           podman --version
           distrobox --version
-          version="$(distrobox --version | awk '{print $NF}')"
+          version="$(/usr/bin/distrobox-enter --version | awk '{print $NF}')"
           case "$version" in
             1.[0-7].*|0.*) echo "Distrobox $version is too old for Fedora containers" >&2; exit 1 ;;
             1.[8-9].*|2.*) ;;
