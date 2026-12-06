@@ -1,6 +1,6 @@
 # AppInstall Changelog
 
-## 1.10.3 — Lifecycle Reliability & Cleanup (unreleased)
+## 1.10.3 — Lifecycle Reliability & Cleanup (published 2026-12-06)
 
 - Application runtime assets now live outside the AppInstall manager data tree.
   AppImage launchers are stored with their managed generation; DEB/RPM export

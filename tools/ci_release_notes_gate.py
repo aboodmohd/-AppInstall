@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI gate: release documentation must match the candidate and stable versions."""
+"""CI gate: release documentation must not describe a published release as unpublished."""
 import re
 import sys
 from pathlib import Path
@@ -38,19 +38,19 @@ def main():
         print('Version mismatch for ' + ', '.join(failures) + f'; appinstall VERSION={current}.', file=sys.stderr)
         return 2
 
-    section, _, history = notes.partition('## Previous release notes')
-    stable = re.search(
-        r'^Unreleased development candidate\. The current published stable release is v(\d+\.\d+\.\d+)\.$',
-        section, re.MULTILINE)
-    published = re.search(
-        r'^# AppInstall v(\d+\.\d+\.\d+) — .* \(published stable release\)$',
-        history, re.MULTILINE)
-    if (not stable or not published or stable.group(1) != published.group(1)
-            or tuple(map(int, stable.group(1).split('.'))) >= tuple(map(int, current.split('.')))):
-        print('Current candidate and latest published stable release are inconsistent.', file=sys.stderr)
+    section = notes.split('## Previous release notes', 1)[0]
+    lowered = section.lower()
+    if 'unpublished development candidate' in lowered:
+        print('Release notes call the current release an unpublished candidate.', file=sys.stderr)
+        return 2
+    if 'release candidate)' in lowered:
+        print('Release notes call the current release a candidate.', file=sys.stderr)
+        return 2
+    if '(published stable release)' not in section:
+        print('Release notes must mark the current release as a published stable release.', file=sys.stderr)
         return 2
 
-    print(f'Release metadata consistent: {current} candidate, {stable.group(1)} stable.')
+    print(f'Release metadata consistent: {current} published.')
     return 0
 
 

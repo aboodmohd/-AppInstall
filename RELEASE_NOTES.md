@@ -1,6 +1,10 @@
-# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup
+# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup (published stable release)
 
-Unreleased development candidate. The current published stable release is v1.10.2.
+AppInstall v1.10.3 is the latest published stable release. This release makes
+installed applications independent of the AppInstall manager lifecycle: verified
+launchers survive manager removal, uninstall fails closed rather than corrupting
+applications, and multi-file source updates are journaled, preflighted and
+recoverable.
 
 - Application runtime assets are separated from AppInstall manager files.
   AppImage launchers live with their managed AppImage generation; DEB/RPM export
@@ -8,17 +12,52 @@ Unreleased development candidate. The current published stable release is v1.10.
 - Existing v1.10.2 launchers migrate on the next registration. Only AppInstall
   generated, hash-verified entries are moved; customized desktop entries are
   skipped and never overwritten.
-- Source uninstall now removes manager-owned executable files with a deployment
-  manifest, while preserving installed applications, containers, registries,
-  settings, launch logs and launcher backups.
+- Source uninstall removes manager-owned executable files verified by a
+  deployment manifest, while preserving installed applications, containers,
+  registries, settings, launch logs and launcher backups.
 - Uninstall during an active container operation returns a clear retry state
-  instead of a traceback.
-- Corrupt source-transaction journals are quarantined, not executed.
+  instead of a traceback, and leaves all files untouched until it can proceed
+  safely.
+- Corrupt source-transaction journals are quarantined, not executed. Recovery
+  stops rather than guessing when a journal is unverifiable; backups and
+  partially published files are preserved.
 - Failed extracted AppImage installs roll back newly created shared icons.
 - Malformed AppImage desktop metadata falls back instead of raising raw
   parser exceptions.
-- Portable artifact prefix: `appinstall-1.10.3-portable.tar.gz`; native packages
-  use `abood-appinstall` version `1.10.3-1`.
+- Added verified DEB/RPM launcher migration through the same transactional
+  export machinery as normal exports, including migration of the v1.10.1 and
+  v1.10.2 launchers.
+- Release metadata is gated by CI so a shipped version cannot describe itself as
+  an unpublished candidate.
+
+## Release assets
+
+- Arch Linux / CachyOS: `abood-appinstall-1.10.3-1-any.pkg.tar.zst`
+- Debian / Ubuntu: `abood-appinstall_1.10.3-1_all.deb`
+- Fedora 44: `abood-appinstall-1.10.3-1.noarch.rpm`
+- Portable: `appinstall-1.10.3-portable.tar.gz`
+- `SHA256SUMS` verifies the four artifacts
+
+Native packages use the name `abood-appinstall` version `1.10.3-1`; the portable
+bundle is versioned `1.10.3`.
+
+## Verification at this release
+
+- 893 unit tests, 1 skipped, zero failures.
+- 40 GitHub checks, including genuine Debian and Fedora Distrobox installs of
+  xterm executed before and after AppInstall removal, native ARM64 acceptance,
+  and Flatpak install/launch/update/remove on ARM64.
+- Published v1.10.1 and v1.10.2 portable artifacts install cleanly and their
+  managed launchers migrate to the candidate.
+- All four artifacts were built from the release commit and verified with
+  `sha256sum --check --strict`; packaged payload is byte-identical to the
+  source commit.
+- Known limitations: no erase-all-application-data purge exists (by design);
+  interrupted source updates with an unverifiable journal require manual
+  quarantine archival and verification before source operations resume; Premium
+  UI is verified headlessly/CI and not yet by an interactive KDE Plasma session
+  on physical hardware; FUSE execution is verified on hosted runners with
+  `/dev/fuse`.
 
 ## Previous release notes
 

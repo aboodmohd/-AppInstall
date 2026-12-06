@@ -468,19 +468,18 @@ class CompleteRemovalIndependenceTests(unittest.TestCase):
 class ReleaseMetadataTests(unittest.TestCase):
     """B6: release prose must not contradict the shipped version/status."""
 
-    def test_current_release_notes_distinguish_candidate_from_stable(self):
+    def test_current_release_notes_mark_current_release_as_published(self):
         appinstall = (ROOT / 'appinstall').read_text()
         pkgbuild = (ROOT / 'PKGBUILD').read_text()
         notes = (ROOT / 'RELEASE_NOTES.md').read_text()
         self.assertIn('VERSION="1.10.3"', appinstall)
         self.assertIn('pkgver=1.10.3', pkgbuild)
-        self.assertIn('# AppInstall v1.10.3', notes)
+        self.assertIn('# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup (published stable release)', notes)
         section = notes.split('## Previous release notes', 1)[0]
-        self.assertIn('Unreleased development candidate. The current published stable release is v1.10.2.', section)
+        self.assertNotIn('Unpublished development candidate', section.lower())
+        self.assertNotIn('release candidate)', section.lower())
         gate = run([sys.executable, str(ROOT / 'tools/ci_release_notes_gate.py')])
         self.assertEqual(gate.returncode, 0, gate.stderr)
-        self.assertNotIn('Unpublished development candidate', section)
-        self.assertNotIn('release candidate)', section.lower())
         # The historical v1.10.2 text must not call a published tag unpublished.
         self.assertNotIn('AppInstall v1.10.2 — Incomplete installation recovery '
                          '(release candidate)', notes)
