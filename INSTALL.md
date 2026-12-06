@@ -160,6 +160,8 @@ cd appinstall
 
 ## Uninstall
 
+See [the removal and purge contract](REMOVAL_AND_PURGE_CONTRACT.md) for exactly what is removed, what is preserved, and how blocked removals are handled.
+
 For a source/user installation:
 
 ```sh
