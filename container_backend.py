@@ -601,7 +601,11 @@ class Engine:
         lines = [line for line in value.decode(errors='replace').splitlines() if line.strip()]
         if info['kind'] == 'deb':
             statuses = [line for line in lines if line.startswith('Status:')]
-            if statuses != ['Status: install ok installed']:
+            # The first field is dpkg's desired selection: a held package is
+            # still installed. The second and third fields report the actual
+            # state and must both be "ok installed".
+            if len(statuses) != 1 or not re.fullmatch(
+                    r'Status: (?:install|hold) ok installed', statuses[0]):
                 return ''
             lines = [line.removeprefix('Version: ').strip()
                      for line in lines if line.startswith('Version: ')]
