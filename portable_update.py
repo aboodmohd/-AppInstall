@@ -20,11 +20,14 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+import release_manifest
+
 REPO = "aboodmohd/-AppInstall"
 API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 MAX_JSON = 1024 * 1024
 MAX_ARCHIVE = 100 * 1024 * 1024
+MAX_SIGNATURE = 16 * 1024
 MAX_UNPACKED = 180 * 1024 * 1024
 MAX_MEMBERS = 4096
 ALLOWED_HOSTS = frozenset((
@@ -97,7 +100,8 @@ def parse_release(data):
         raise PortableUpdateError("Invalid stable release version.")
     version = tag[1:]
     archive_name = "appinstall-" + version + "-portable.tar.gz"
-    names = (archive_name, "SHA256SUMS")
+    names = (archive_name, "SHA256SUMS", "appinstall-release.json",
+             "appinstall-release.json.asc")
     assets = data.get("assets")
     if not isinstance(assets, list):
         raise PortableUpdateError("Release assets are missing.")
@@ -111,12 +115,16 @@ def parse_release(data):
         url = asset.get("browser_download_url")
         expected = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
         size = asset.get("size")
-        if url != expected or type(size) is not int or not (0 < size <= (MAX_ARCHIVE if name == archive_name else MAX_JSON)):
+        limit = MAX_ARCHIVE if name == archive_name else (
+            MAX_SIGNATURE if name.endswith(".asc") else MAX_JSON)
+        if url != expected or type(size) is not int or not (0 < size <= limit):
             raise PortableUpdateError("Release asset URL or size is not trusted: " + name)
         selected[name] = {"name": name, "url": url, "size": size}
     if any(name not in selected for name in names):
         raise PortableUpdateError("This release does not include the verified portable source asset.")
-    return version, tag, selected[archive_name], selected["SHA256SUMS"]
+    return (version, tag, selected[archive_name], selected["SHA256SUMS"],
+            selected["appinstall-release.json"],
+            selected["appinstall-release.json.asc"])
 
 
 def current_release():
@@ -251,7 +259,7 @@ def unpack_archive(archive, directory, version):
 
 def apply_update(tag, installation, release, downloader=_fetch):
     """Install verified user-source files via the existing recoverable transaction."""
-    version, release_tag, archive, manifest = release
+    version, release_tag, archive, manifest, signed_manifest, signature = release
     if tag != release_tag:
         raise PortableUpdateError("Published release changed; check for updates again.")
     current, launcher, state = installation
@@ -262,7 +270,26 @@ def apply_update(tag, installation, release, downloader=_fetch):
         checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
         if checksum_size != manifest["size"]:
             raise PortableUpdateError("Checksum manifest length changed during download.")
-        wanted = expected_digest(checksum, archive["name"])
+        signed, _, signed_size = downloader(signed_manifest["url"], limit=MAX_JSON)
+        if signed_size != signed_manifest["size"]:
+            raise PortableUpdateError("Signed release manifest length changed during download.")
+        signature_bytes, _, signature_size = downloader(signature["url"], limit=MAX_SIGNATURE)
+        if signature_size != signature["size"]:
+            raise PortableUpdateError("Release signature length changed during download.")
+        manifest_file = directory / "appinstall-release.json"
+        signature_file = directory / "appinstall-release.json.asc"
+        sums_file = directory / "SHA256SUMS"
+        manifest_file.write_bytes(signed)
+        signature_file.write_bytes(signature_bytes)
+        sums_file.write_bytes(checksum)
+        try:
+            authenticated = release_manifest.verify_manifest(
+                manifest_file, signature_file, sums_path=sums_file, tag=release_tag,
+                expected_names={"portable": archive["name"]})
+            wanted = release_manifest.artifact(authenticated, "portable")["sha256"]
+            trust_digest = release_manifest.check_sequence(authenticated)
+        except release_manifest.ManifestError as error:
+            raise PortableUpdateError("Release authentication failed: " + str(error)) from error
         archive_file = directory / archive["name"]
         _, received, archive_size = downloader(archive["url"], destination=archive_file, limit=MAX_ARCHIVE)
         if archive_size != archive["size"] or received != wanted:
@@ -283,6 +310,11 @@ def apply_update(tag, installation, release, downloader=_fetch):
                 (result.stderr or result.stdout)[-1200:])
         if installed_version(launcher) != version:
             raise PortableUpdateError("Updated launcher version could not be verified.")
+        try:
+            release_manifest.advance_trust_state(authenticated, trust_digest)
+        except (OSError, release_manifest.TrustStateError) as error:
+            print("Warning: the update succeeded but the trust-state floor could not be recorded: "
+                  + str(error), file=sys.stderr)
     return release_tag
 
 

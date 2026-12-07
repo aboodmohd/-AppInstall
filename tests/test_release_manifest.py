@@ -306,7 +306,7 @@ class TrustStateTests(unittest.TestCase):
 
     def test_equal_sequence_with_different_manifest_is_refused(self):
         first = manifest(sequence=5)
-        digest = rm.check_sequence(first)
+        digest = rm.check_sequence(first, rm.read_trust_state(self.state))
         rm.advance_trust_state(first, digest, self.state)
         other = manifest(sequence=5, published_at='2027-01-01T00:00:00Z')
         with self.assertRaisesRegex(rm.TrustStateError, 'different release'):
@@ -314,7 +314,7 @@ class TrustStateTests(unittest.TestCase):
 
     def test_equal_sequence_same_manifest_is_idempotent(self):
         first = manifest()
-        digest = rm.check_sequence(first)
+        digest = rm.check_sequence(first, rm.read_trust_state(self.state))
         rm.advance_trust_state(first, digest, self.state)
         rm.advance_trust_state(first, digest, self.state)
         self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)

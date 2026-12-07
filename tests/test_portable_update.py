@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -24,6 +25,12 @@ def stable(version="1.8.1"):
             {"name": "SHA256SUMS", "size": 100,
              "browser_download_url":
              "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/SHA256SUMS"},
+            {"name": "appinstall-release.json", "size": 200,
+             "browser_download_url":
+             "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/appinstall-release.json"},
+            {"name": "appinstall-release.json.asc", "size": 50,
+             "browser_download_url":
+             "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/appinstall-release.json.asc"},
         ],
     }
 
@@ -107,7 +114,8 @@ class PortableInstallTests(unittest.TestCase):
         self.homePatch = patch.object(portable.Path, "home", return_value=self.home)
         self.homePatch.start()
         self.addCleanup(self.homePatch.stop)
-        self.xdgPatch = patch.dict(os.environ, {"XDG_DATA_HOME": str(self.home / ".local/share")})
+        self.xdgPatch = patch.dict(os.environ, {"XDG_DATA_HOME": str(self.home / ".local/share"),
+                                               "XDG_STATE_HOME": str(self.home / ".local/state")})
         self.xdgPatch.start()
         self.addCleanup(self.xdgPatch.stop)
         self.rootPatch = patch.object(portable.os, "geteuid", return_value=1000)
@@ -169,11 +177,17 @@ class PortableInstallTests(unittest.TestCase):
         release = portable.parse_release(stable())
         release[2]["size"] = len(content)
         release[3]["size"] = len(manifest)
+        release[4]["size"] = len(manifest)
+        release[5]["size"] = 9
+        authenticated = {"release": "1.8.1", "sequence": 3,
+                         "artifacts": [{"family": "portable", "name": filename,
+                                        "size": len(content), "sha256": digest}]}
         calls = []
         def downloader(url, destination=None, limit=0):
             calls.append(url)
             if destination is None:
-                return manifest, hashlib.sha256(manifest).hexdigest(), len(manifest)
+                payload = b"signature" if url.endswith(".asc") else manifest
+                return payload, "", len(payload)
             destination.write_bytes(content)
             return None, digest, len(content)
 
@@ -185,11 +199,65 @@ class PortableInstallTests(unittest.TestCase):
 
         current = ("1.8.0", self.bin / "abood-appinstall", self.state)
         with patch.object(portable, "require_user_install", return_value=current), \
-             patch.object(portable.subprocess, "run", side_effect=run):
+             patch.object(portable.subprocess, "run", side_effect=run), \
+             patch.object(portable.release_manifest, "verify_manifest",
+                          return_value=authenticated), \
+             patch.object(portable.release_manifest, "check_sequence", return_value="d"), \
+             patch.object(portable.release_manifest, "advance_trust_state"):
             self.assertEqual(portable.apply_update("v1.8.1", current, release, downloader),
                              "v1.8.1")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(portable.installed_version(self.bin / "abood-appinstall"), "1.8.1")
+
+    def test_genuine_signature_at_updater_entry_point(self):
+        from tests.test_release_manifest import artifact_set, generate_key, manifest, sign
+        home = Path(self.tmp.name) / "gnupg"
+        fingerprint, public = generate_key(home, "Portable Test <p@example.invalid>")
+        content = archive_bytes("1.8.1")
+        digest = hashlib.sha256(content).hexdigest()
+        filename = "appinstall-1.8.1-portable.tar.gz"
+        artifacts = artifact_set("1.8.1")
+        for item in artifacts:
+            if item["family"] == "portable":
+                item.update(size=len(content), sha256=digest)
+        value = manifest(release="1.8.1", sequence=10, artifacts=artifacts)
+        manifest_file = Path(self.tmp.name) / "appinstall-release.json"
+        manifest_file.write_text(json.dumps(value, sort_keys=True))
+        signature_file = Path(self.tmp.name) / "appinstall-release.json.asc"
+        sign(home, fingerprint, manifest_file, signature_file)
+        sums = portable.release_manifest.sha256sums_text(value).encode()
+        signature = signature_file.read_bytes()
+        signed = manifest_file.read_bytes()
+
+        def downloader(url, destination=None, limit=0):
+            if destination is None:
+                if url.endswith(".asc"):
+                    return signature, "", len(signature)
+                if url.endswith(".json"):
+                    return signed, "", len(signed)
+                return sums, "", len(sums)
+            destination.write_bytes(content)
+            return None, digest, len(content)
+
+        real_run = subprocess.run
+        def run(cmd, **kwargs):
+            if len(cmd) > 1 and str(cmd[1]).endswith("integration.py"):
+                (self.bin / "abood-appinstall").write_bytes(launcher("1.8.1"))
+                return type("Result", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+            return real_run(cmd, **kwargs)
+
+        release = portable.parse_release(stable())
+        release[2]["size"] = len(content)
+        release[3]["size"] = len(sums)
+        release[4]["size"] = len(signed)
+        release[5]["size"] = len(signature)
+        current = ("1.8.0", self.bin / "abood-appinstall", self.state)
+        with patch.object(portable, "require_user_install", return_value=current), \
+             patch.object(portable.subprocess, "run", side_effect=run), \
+             patch.object(portable.release_manifest, "PUBLIC_KEY", public), \
+             patch.object(portable.release_manifest, "KEY_FINGERPRINT", fingerprint):
+            self.assertEqual(portable.apply_update("v1.8.1", current, release, downloader),
+                             "v1.8.1")
 
     def test_bad_digest_or_tag_cannot_call_install(self):
         release = portable.parse_release(stable())
@@ -199,11 +267,18 @@ class PortableInstallTests(unittest.TestCase):
         release[3]["size"] = len(manifest)
         def downloader(url, destination=None, limit=0):
             if destination is None:
-                return manifest, "", len(manifest)
+                return (b"signature" if url.endswith(".asc") else manifest), "", len(manifest)
             destination.write_bytes(archive)
             return None, hashlib.sha256(archive).hexdigest(), len(archive)
         installation = ("1.8.0", self.bin / "abood-appinstall", self.state)
-        with patch.object(portable.subprocess, "run") as runner:
+        authenticated = {"release": "1.8.1", "sequence": 3,
+                         "artifacts": [{"family": "portable", "name": "appinstall-1.8.1-portable.tar.gz",
+                                        "size": len(archive), "sha256": "0" * 64}]}
+        with patch.object(portable.release_manifest, "verify_manifest",
+                          return_value=authenticated), \
+             patch.object(portable.release_manifest, "check_sequence", return_value="d"), \
+             patch.object(portable.release_manifest, "advance_trust_state"), \
+             patch.object(portable.subprocess, "run") as runner:
             with self.assertRaises(portable.PortableUpdateError):
                 portable.apply_update("v1.8.1", installation, release, downloader)
             with self.assertRaises(portable.PortableUpdateError):
