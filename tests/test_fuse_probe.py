@@ -17,8 +17,8 @@ def device(**overrides):
     values = {
         'device_path': '/dev/fuse', 'device_exists': True, 'device_state': 'ok',
         'kernel_fuse': True, 'fusermount': '/usr/bin/fusermount',
-        'fusermount3': '', 'libfuse2': True, 'libfuse3': False,
-        'unprivileged_userns': '15000',
+        'fusermount3': '', 'helper_setuid': True, 'libfuse2': True,
+        'libfuse3': False, 'unprivileged_userns': '15000',
     }
     values.update(overrides)
     return values
@@ -72,7 +72,7 @@ class VerdictTests(unittest.TestCase):
                          'fuse-device-missing')
 
     def test_inaccessible_device(self):
-        result = self.verdict(device_state='inaccessible')
+        result = self.verdict(device_state='inaccessible', helper_setuid=False)
         self.assertEqual(result['verdict'], 'fuse-device-inaccessible')
         self.assertIn('read/write', result['reason'])
 
@@ -91,6 +91,15 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(self.verdict(fusermount='', fusermount3='')['verdict'],
                          'fusermount-missing')
 
+    def test_inaccessible_device_without_setuid_helper_blocks(self):
+        self.assertEqual(self.verdict(device_state='inaccessible',
+                                      helper_setuid=False)['verdict'],
+                         'fuse-device-inaccessible')
+
+    def test_setuid_helper_can_open_an_inaccessible_device(self):
+        result = self.verdict(device_state='inaccessible', helper_setuid=True)
+        self.assertEqual(result['verdict'], 'fuse2-compatible')
+
     def test_device_presence_alone_is_not_compatible(self):
         result = self.verdict(libfuse2=False)
         self.assertFalse(result['compatible'])
@@ -107,6 +116,19 @@ class VerdictTests(unittest.TestCase):
                 fuse_probe.assess(image)
         called = [str(call) for call in run.call_args_list]
         self.assertFalse(any(str(image) in call for call in called), called)
+
+
+class LibraryLookupTests(unittest.TestCase):
+    def test_real_fuse_sonames_are_matched(self):
+        output = ('\tlibfuse.so.2 (libc6,x86-64) => /usr/lib/libfuse.so.2\n'
+                  '\tlibfuse3.so.4 (libc6,x86-64) => /usr/lib/libfuse3.so.4\n')
+        completed = subprocess.CompletedProcess([], 0, output, '')
+        with patch('subprocess.run', return_value=completed), \
+                patch.object(fuse_probe.shutil, 'which', return_value='/usr/bin/ldconfig'), \
+                patch.object(Path, 'glob', return_value=iter(())):
+            self.assertTrue(fuse_probe._library_found('libfuse.so.2'))
+            self.assertTrue(fuse_probe._library_found('libfuse3.so'))
+            self.assertFalse(fuse_probe._library_found('libfuse.so.3'))
 
 
 class StrategyTests(unittest.TestCase):
@@ -208,7 +230,7 @@ class JsonContractTests(unittest.TestCase):
         self.assertFalse(encoded['verified_by_execution'])
         self.assertEqual(set(encoded['facts']), {
             'device_path', 'device_exists', 'device_state', 'kernel_fuse',
-            'fusermount', 'fusermount3', 'libfuse2', 'libfuse3',
+            'fusermount', 'fusermount3', 'helper_setuid', 'libfuse2', 'libfuse3',
             'unprivileged_userns'})
 
 

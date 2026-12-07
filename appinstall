@@ -353,11 +353,15 @@ install_appimage_pkg() {
   if [ -f "$probe" ]; then
     strategy=$(python3 "$probe" --strategy "$src" 2>/dev/null) || true
     reason=$(python3 "$probe" --reason "$src" 2>/dev/null) || true
-  elif ldconfig -p 2>/dev/null | grep -q 'libfuse.so.2'; then
-    strategy=fuse
-  else
-    strategy=extract
-    reason='FUSE 2 was not detected.'
+  fi
+  if [ -z "$strategy" ]; then
+    # A missing or crashed probe must not silently claim FUSE works.
+    if ldconfig -p 2>/dev/null | grep -q 'libfuse.so.2'; then
+      strategy=fuse
+    else
+      strategy=extract
+      reason='FUSE compatibility could not be determined.'
+    fi
   fi
   case "${strategy:-fuse}" in
     extract)

@@ -227,6 +227,23 @@ class AppImageTests(unittest.TestCase):
             self.assertFalse(list((root/'data/appinstall').glob('*.json')))
             self.assertEqual(list(dest.iterdir()), [])
 
+    def test_failed_registration_restores_the_registry(self):
+        with tempfile.TemporaryDirectory(prefix='appinstall registry ') as temp:
+            root = Path(temp)
+            source = root / 'Example App.AppImage'
+            source.write_bytes(fixture_appimage())
+            env = {'XDG_DATA_HOME': str(root / 'data'), 'XDG_STATE_HOME': str(root / 'state')}
+            import launch_monitor
+            with patch.dict(os.environ, env), \
+                    patch.object(backend, 'preview_contents',
+                                 side_effect=backend.PreviewUnavailable('no passive reader')), \
+                    patch.object(launch_monitor, 'rewrite_launcher',
+                                 side_effect=RuntimeError('registration failed')):
+                with self.assertRaisesRegex(RuntimeError, 'registration failed'):
+                    backend.install(source, root / 'Applications')
+                self.assertEqual(launch_monitor.registry(), {})
+                self.assertEqual(list((root / 'Applications').iterdir()), [])
+
     def test_cli_stdout_is_desktop_path_and_open_manifest_is_usable(self):
         with tempfile.TemporaryDirectory(prefix='appinstall cli ') as temp:
             root = Path(temp)

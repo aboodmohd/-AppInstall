@@ -278,6 +278,29 @@ class MonitorTests(unittest.TestCase):
                                           APPIMAGE_EXTRACT_AND_RUN='1'))
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
 
+    @unittest.skipUnless(Path('/dev/fuse').exists(), 'FUSE device not available')
+    def test_wrapper_accepts_fusermount3_without_fusermount(self):
+        target = self.root/'fuse3.AppImage'
+        target.write_text('#!/bin/sh\nexit 0\n')
+        target.chmod(0o755)
+        path = self.root/'fuse3.desktop'
+        path.write_text('[Desktop Entry]\nName=Fuse3 Example\nExec='+m.desktop_quote(target)+'\n')
+        spec = m.wrap_desktop('appimage:fuse3-example', path, 'appimage',
+                              command_override=m.desktop_quote(target),
+                              runtime=dict(target=str(target), generation='',
+                                           appdir='', working_directory=''))
+        wrapper = Path(spec['standalone_launcher'])
+        self.assertIn('fusermount3', wrapper.read_text())
+        (m.data_root()/'launchers.json').unlink()
+        bindir = self.root/'bin'
+        bindir.mkdir()
+        helper = bindir/'fusermount3'
+        helper.write_text('#!/bin/sh\nexit 0\n')
+        helper.chmod(0o755)
+        result = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                env=dict(os.environ, PATH=str(bindir)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_uninstall_detaches_appimage_but_preserves_registry(self):
         target = self.root/'app.AppImage'
         target.write_text('#!/bin/sh\nexit 0\n')

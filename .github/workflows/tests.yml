@@ -59,6 +59,7 @@ jobs:
           mksquashfs fixture/AppDir fixture/payload.squashfs -noappend -no-progress
           curl -fsSL --retry 3 -o fixture/runtime \
             https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          echo '617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  fixture/runtime' | sha256sum -c -
           cat fixture/runtime fixture/payload.squashfs > fixture/FuseFixture.AppImage
           chmod +x fixture/FuseFixture.AppImage
       - name: Verify passive verdict and genuine execution
@@ -105,6 +106,6 @@ jobs:
           run_entries
           echo 'PASS: both strategies run after manager removal'
           python3 integration.py
-          python3 -c 'import json, os, pathlib; records = json.loads((pathlib.Path(os.environ["XDG_DATA_HOME"]) / "appinstall/launchers.json").read_text()); assert len(records) == 2, records; print("PASS: rediscovered", sorted(records))'
+          PYTHONPATH="$XDG_DATA_HOME/appinstall" python3 -c 'import launch_monitor, pathlib; records = launch_monitor.registry(); assert len(records) == 2, records; assert all(pathlib.Path(r["standalone_launcher"]).is_file() for r in records.values()); print("PASS: manager rediscovered", sorted(records))'
           run_entries
           echo 'PASS: both strategies run after reinstallation and rediscovery'

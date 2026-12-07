@@ -39,10 +39,11 @@ VERDICTS = (
 EXPLANATIONS = {
     'fuse2-compatible': 'FUSE 2 prerequisites are present. This is passive detection, '
                         'not proof that mounting works; a launch is still required.',
-    'fuse3-only': 'Only FUSE 3 is available. The AppImage type-2 runtime needs FUSE 2, '
-                  'so an extracted copy is recommended.',
-    'fuse2-library-missing': 'libfuse.so.2 is missing. Install FUSE 2 (fuse2 / libfuse2) '
-                             'or use an extracted copy.',
+    'fuse3-only': 'Only FUSE 3 was found. Older type-2 runtimes need FUSE 2; a runtime '
+                  'that bundles its own FUSE may still work. An extracted copy is the conservative choice.',
+    'fuse2-library-missing': 'libfuse.so.2 was not found. Older type-2 runtimes need FUSE 2; '
+                             'a runtime that bundles its own FUSE may still work. Install FUSE 2 '
+                             '(fuse2 / libfuse2) or use an extracted copy.',
     'fuse-device-missing': '/dev/fuse is missing. FUSE mounting is unavailable; '
                            'an extracted copy can still run.',
     'fuse-device-inaccessible': '/dev/fuse exists but cannot be opened read/write. '
@@ -86,8 +87,8 @@ def _library_found(name):
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
-    patterns = ('usr/lib*/' + name, 'usr/lib/*/' + name, 'lib*/' + name,
-                'usr/local/lib*/' + name)
+    patterns = ('usr/lib*/' + name + '*', 'usr/lib/*/' + name + '*',
+                'lib*/' + name + '*', 'usr/local/lib*/' + name + '*')
     for pattern in patterns:
         try:
             if any(Path('/').glob(pattern)):
@@ -129,17 +130,32 @@ def facts():
     except OSError:
         device_exists = False
     state = _device_state(device) if device_exists else 'missing'
+    fusermount = shutil.which('fusermount') or ''
+    fusermount3 = shutil.which('fusermount3') or ''
     return {
         'device_path': str(device),
         'device_exists': device_exists,
         'device_state': state,
         'kernel_fuse': _kernel_fuse(),
-        'fusermount': shutil.which('fusermount') or '',
-        'fusermount3': shutil.which('fusermount3') or '',
+        'fusermount': fusermount,
+        'fusermount3': fusermount3,
+        'helper_setuid': _setuid_helper(fusermount, fusermount3),
         'libfuse2': _library_found('libfuse.so.2'),
-        'libfuse3': _library_found('libfuse.so.3'),
+        # FUSE3 is libfuse3.so.3/.4; libfuse.so.3 does not exist.
+        'libfuse3': _library_found('libfuse3.so'),
         'unprivileged_userns': _userns_fact(),
     }
+
+
+def _setuid_helper(*paths):
+    """True when a fusermount helper can open /dev/fuse for the user."""
+    for path in paths:
+        try:
+            if path and os.stat(path).st_mode & 0o4000:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _userns_fact():
@@ -172,7 +188,9 @@ def assess(path=None):
         verdict = 'unsupported-runtime'
     elif not info['device_exists']:
         verdict = 'fuse-device-missing'
-    elif info['device_state'] != 'ok':
+    elif info['device_state'] != 'ok' and not (
+            info['device_state'] == 'inaccessible' and info['helper_setuid']):
+        # A setuid fusermount helper can open /dev/fuse on the user's behalf.
         verdict = 'fuse-device-inaccessible'
     elif not info['kernel_fuse']:
         verdict = 'fuse-kernel-unsupported'

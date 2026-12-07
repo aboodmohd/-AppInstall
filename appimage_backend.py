@@ -311,6 +311,8 @@ def _install(source, destination, fallback=False):
         staged_manifest.replace(manifest)
         staged_entry.replace(entry)
         import launch_monitor
+        registry_key = 'appimage:' + ident
+        previous_record = launch_monitor.registry().get(registry_key)
         try:
             launch_monitor.wrap_appimage(entry, manifest)
         except Exception:
@@ -322,6 +324,12 @@ def _install(source, destination, fallback=False):
                 manifest.unlink(missing_ok=True)
             else:
                 manifest.write_bytes(old_manifest)
+            try:
+                if previous_record is not None or registry_key in launch_monitor.registry():
+                    launch_monitor.update_registry(registry_key, previous_record)
+            except (OSError, ValueError) as registry_error:
+                print('Could not restore the launcher registry: ' +
+                      str(registry_error), file=sys.stderr)
             raise
     except Exception:
         shutil.rmtree(generation, ignore_errors=True)
