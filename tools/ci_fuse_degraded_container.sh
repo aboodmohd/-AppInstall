@@ -29,10 +29,15 @@ fresh_home() {
   chown -R tester:tester "$1"
 }
 
+reset_mark() {
+  : > "$mark"
+  chmod 666 "$mark"
+}
+
 launch_entry() { # entry
   local entry=$1 home=$2 command
   command="$(sed -n 's/^Exec=//p' "$entry" | sed 's/ *%[fFuU]*$//')"
-  : > "$mark"
+  reset_mark
   as_tester "$home" sh -c "$command" >/dev/null 2>&1 || true
   sleep 1
   grep -q 'PASS|--flag' "$mark"
@@ -43,7 +48,8 @@ home="$work/home-fuse3"; fresh_home "$home"
 verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage" || true)"
 echo "fuse3-only verdict: $verdict"
 test "$verdict" = extract
-if : > "$mark"; as_tester "$home" "$work/FuseMatrix.AppImage" --flag; then
+reset_mark
+if as_tester "$home" "$work/FuseMatrix.AppImage" --flag; then
   grep -q 'PASS|--flag' "$mark" && echo 'FUSE3_ONLY_GENUINE_EXECUTION_PASS'
 else
   echo 'FUSE3_ONLY_GENUINE_EXECUTION_BLOCKED (recorded, not a pass)'
@@ -61,9 +67,10 @@ echo "fuse2 verdict: $verdict"
 test "$verdict" = fuse
 as_tester "$home" python3 "$repo/appimage_backend.py" "$work/FuseMatrix.AppImage" \
   "$home/Apps-fuse" >/dev/null
-entry="$(ls "$home"/data/applications/appinstall-*.desktop | head -1)"
+fuse_spec="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps(next(v for v in r.values() if not (v.get("runtime") or {}).get("appdir"))))' "$home/data/appinstall/launchers.json")"
+entry="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["desktop"])' "$fuse_spec")"
+wrapper="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["standalone_launcher"])' "$fuse_spec")"
 launch_entry "$entry" "$home" && echo 'FUSE2_STANDARD_LAUNCH_RUNS'
-wrapper="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(next(iter(r.values()))["standalone_launcher"])' "$home/data/appinstall/launchers.json")"
 
 echo '=== phase 3: FUSE becomes inaccessible ==='
 as_tester "$home" python3 "$repo/integration.py" >/dev/null
