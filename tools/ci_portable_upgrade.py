@@ -8,6 +8,7 @@ the production apply_update + subprocess integration + SourceTransaction path.
 """
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -111,13 +112,35 @@ def archive_for(version, directory, inject_failure=False):
 
 
 def offline_release(archive, version, wrong_checksum=False):
-    """Use the actual published-release field parser; intercept transport only."""
+    """Use the actual published-release field parser; intercept transport only.
+
+    The signature policy itself is covered by genuine GPG tests in
+    tests/test_release_manifest.py and tests/test_portable_update.py; this
+    harness verifies the update/rollback flow, so it stubs the verifier.
+    """
     tag = "v" + version
     filename = archive.name
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     if wrong_checksum:
         digest = "0" * 64
     manifest = (digest + "  " + filename + "\n").encode()
+    signed = json.dumps({
+        "schema": 1, "product": "abood-appinstall",
+        "repository": "https://github.com/aboodmohd/-AppInstall",
+        "release": version, "tag": tag, "channel": "stable", "sequence": 100,
+        "published_at": "2026-12-07T00:00:00Z", "source_commit": "0" * 40,
+        "next_key": None,
+        "artifacts": [
+            {"family": "arch", "name": f"abood-appinstall-{version}-1-any.pkg.tar.zst", "size": 1, "sha256": "1" * 64},
+            {"family": "debian", "name": f"abood-appinstall_{version}-1_all.deb", "size": 1, "sha256": "2" * 64},
+            {"family": "fedora", "name": f"abood-appinstall-{version}-1.noarch.rpm", "size": 1, "sha256": "3" * 64},
+            {"family": "portable", "name": filename, "size": archive.stat().st_size, "sha256": digest},
+        ],
+    }, sort_keys=True).encode()
+    signature = b"TEST-ONLY SIGNATURE"
+    updater.release_manifest.verify_manifest = lambda *a, **k: json.loads(signed)
+    updater.release_manifest.check_sequence = lambda value: "test-digest"
+    updater.release_manifest.advance_trust_state = lambda *a, **k: None
     release = updater.parse_release({
         "tag_name": tag,
         "draft": False,
@@ -135,10 +158,26 @@ def offline_release(archive, version, wrong_checksum=False):
                 "browser_download_url":
                     f"https://github.com/{updater.REPO}/releases/download/{tag}/SHA256SUMS",
             },
+            {
+                "name": "appinstall-release.json",
+                "size": len(signed),
+                "browser_download_url":
+                    f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json",
+            },
+            {
+                "name": "appinstall-release.json.asc",
+                "size": len(signature),
+                "browser_download_url":
+                    f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json.asc",
+            },
         ],
     })
 
     def downloader(url, destination=None, limit=None):
+        if url == release[4]["url"] and destination is None:
+            return signed, hashlib.sha256(signed).hexdigest(), len(signed)
+        if url == release[5]["url"] and destination is None:
+            return signature, hashlib.sha256(signature).hexdigest(), len(signature)
         if url == release[3]["url"] and destination is None:
             return manifest, hashlib.sha256(manifest).hexdigest(), len(manifest)
         if url == release[2]["url"] and destination is not None:
