@@ -447,8 +447,22 @@ def standalone_launcher(spec, action=None):
                          'export APPDIR=' + shlex.quote(str(appdir)),
                          'export APPIMAGE=' + shlex.quote(str(target)),
                          'cd ' + shlex.quote(str(appdir))]
+    fuse_guard = []
+    if (not env_lines and isinstance(runtime, dict) and runtime.get('target')
+            and spec.get('format') == 'appimage'):
+        # Explain an unavailable FUSE instead of failing inside the runtime.
+        # Never retry the application through extraction: that could execute
+        # it twice after an ambiguous failure.
+        fuse_guard = [
+            'if [ -z "${APPIMAGE_EXTRACT_AND_RUN:-}" ] && '
+            '{ [ ! -e /dev/fuse ] || ! command -v fusermount >/dev/null 2>&1; }; then',
+            '  echo "This application was installed for FUSE execution, but FUSE is unavailable." >&2',
+            '  echo "Reinstall it as an extracted copy, or set APPIMAGE_EXTRACT_AND_RUN=1 to try extraction." >&2',
+            '  exit 1',
+            'fi',
+        ]
     monitor = str(Path(__file__).resolve())
-    lines = ['#!/bin/sh'] + env_lines + [
+    lines = ['#!/bin/sh'] + env_lines + fuse_guard + [
              'monitor='+shlex.quote(monitor),
              'registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"',
              'if [ -f "$monitor" ] && [ -f "$registry" ] && '

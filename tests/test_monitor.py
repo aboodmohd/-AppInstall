@@ -254,6 +254,30 @@ class MonitorTests(unittest.TestCase):
         after = json.loads((containers/'registry.json').read_text())
         self.assertEqual(after['deb:one']['exports'][1]['sha256'], second_hash)
 
+    def test_nonextracted_wrapper_explains_missing_fuse_after_manager_removal(self):
+        target = self.root/'fuse.AppImage'
+        target.write_text('#!/bin/sh\nexit 0\n')
+        target.chmod(0o755)
+        path = self.root/'fuse.desktop'
+        path.write_text('[Desktop Entry]\nName=Fuse Example\nExec='+m.desktop_quote(target)+'\n')
+        spec = m.wrap_desktop('appimage:fuse-example', path, 'appimage',
+                              command_override=m.desktop_quote(target),
+                              runtime=dict(target=str(target), generation='',
+                                           appdir='', working_directory=''))
+        wrapper = Path(spec['standalone_launcher'])
+        # Remove the registry so the wrapper uses its independent fallback.
+        (m.data_root()/'launchers.json').unlink()
+        blocked = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                 env=dict(os.environ, PATH='/nonexistent'))
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn('FUSE is unavailable', blocked.stderr)
+        self.assertNotIn('Traceback', blocked.stderr)
+        # An explicit override still allows extraction without a second launch.
+        allowed = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                 env=dict(os.environ, PATH='/nonexistent',
+                                          APPIMAGE_EXTRACT_AND_RUN='1'))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
     def test_uninstall_detaches_appimage_but_preserves_registry(self):
         target = self.root/'app.AppImage'
         target.write_text('#!/bin/sh\nexit 0\n')

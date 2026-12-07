@@ -282,7 +282,7 @@ def _install(source, destination, fallback=False):
             if not (Path(extracted)/'AppRun').exists():
                 raise RuntimeError('Extracted AppImage has no AppRun launcher.')
         shutil.rmtree(scratch)
-        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation))
+        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation), runtime_strategy='extracted' if fallback else 'fuse')
         helper = Path(__file__).resolve()
         comment = desktop_text(meta.get('Comment', 'AppImage application' if root else 'AppImage application. Detailed preview unavailable; the image was not executed.'))
         lines = ['[Desktop Entry]', 'Type=Application', 'Name='+name,
