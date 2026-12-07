@@ -29,7 +29,7 @@
 #
 # Exit codes: 0 ok, 1 generic error, 2 unsupported environment or refused
 # conflict, 3 checksum verification failure, 4 network/API failure,
-# 5 package installation failure, 130 interrupted.
+# 5 package installation failure, 6 trust-state could not be recorded, 130 interrupted.
 
 # Propagate strictness when sourced into a test harness too. Function bodies
 # assume errexit/unset-nounset exist (this file is bash >= 4 only).
@@ -43,6 +43,190 @@ DESKTOP_ID="io.github.aboodmohd.AppInstall.desktop"
 APP_BIN="/usr/bin/abood-appinstall"
 PACKAGE_ID="abood-appinstall"
 PROJECT_URL="https://github.com/aboodmohd/-AppInstall"
+
+# Signed release trust. The owner installs the production public key after
+# approval; empty means "not configured" and verification refuses. There is no
+# environment or configuration bypass.
+RELEASE_FINGERPRINT=''
+RELEASE_PUBLIC_KEY=''
+
+# Self-contained verifier for fresh systems: it must not import AppInstall
+# modules from the release it is checking. Policy parity with
+# release_manifest.py is enforced by tests/test_install_trust_parity.py.
+_trust_python() { # mode dir [pkg tag family]
+  local dir="${2:-}"
+  if [ -n "$dir" ] && [ -n "$RELEASE_PUBLIC_KEY" ]; then
+    printf '%s\n' "$RELEASE_PUBLIC_KEY" > "$dir/release-key.asc" || return 3
+  fi
+  python3 - "$@" "$RELEASE_FINGERPRINT" <<'TRUST'
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+mode, directory = sys.argv[1], Path(sys.argv[2])
+pkg = sys.argv[3] if len(sys.argv) > 3 else ''
+tag = sys.argv[4] if len(sys.argv) > 4 else ''
+family = sys.argv[5] if len(sys.argv) > 5 else ''
+fingerprint = sys.argv[6] if len(sys.argv) > 6 else ''
+MAX_MANIFEST = 64 * 1024
+FAMILIES = {'arch', 'debian', 'fedora', 'portable'}
+
+def fail(message):
+    print('Release verification failed: ' + message, file=sys.stderr)
+    sys.exit(3)
+
+def check(value, message):
+    if not value:
+        fail(message)
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        check(key not in result, 'duplicate manifest key')
+        result[key] = value
+    return result
+
+def read_state(path):
+    if not path.is_file():
+        check(not path.is_symlink(), 'trust state is a symbolic link')
+        parent = path.parent
+        check(not any((parent / n).exists() for n in
+                      ('launchers.json', 'deployment.json', 'containers', 'launchers')),
+              'trust state is missing although AppInstall state exists; not resetting')
+        return {'sequence': 0, 'manifest_sha256': ''}
+    check(not path.is_symlink(), 'trust state is a symbolic link')
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        fail('trust state is corrupt; it was preserved')
+    check(isinstance(value, dict) and value.get('schema') == 1
+          and type(value.get('sequence')) is int and value['sequence'] >= 0
+          and isinstance(value.get('manifest_sha256', ''), str),
+          'trust state is invalid; it was preserved')
+    return value
+
+state_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall/trust-state.json'
+if mode == 'advance':
+    pending = json.loads((directory / 'trust-advance.json').read_text(encoding='utf-8'))
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state_path.parent / '.trust-state.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        current = read_state(state_path)
+        check(pending['sequence'] >= current['sequence'], 'refusing to lower the trust sequence')
+        check(not (pending['sequence'] == current['sequence'] and current['manifest_sha256']
+                   and pending['manifest_sha256'] != current['manifest_sha256']),
+              'refusing a different manifest at the trusted sequence')
+        if pending['sequence'] != current['sequence'] or not current['manifest_sha256']:
+            temporary = state_path.with_name('.' + state_path.name + '.tmp')
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(pending, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, state_path)
+    print('Trust state recorded: v' + pending['release'])
+    sys.exit(0)
+
+check(fingerprint and re.fullmatch(r'[0-9A-F]{40}', fingerprint), 'no pinned release key is configured')
+key_file = directory / 'release-key.asc'
+manifest_path = directory / 'appinstall-release.json'
+signature_path = directory / 'appinstall-release.json.asc'
+sums_path = directory / 'SHA256SUMS'
+for path in (key_file, manifest_path, signature_path, sums_path):
+    check(path.is_file() and not path.is_symlink(), 'signed manifest, signature, key or SHA256SUMS is missing')
+for tool in ('gpg', 'gpgv'):
+    check(shutil.which(tool), tool + ' is required to verify releases')
+with tempfile.TemporaryDirectory() as folder:
+    home = Path(folder)
+    home.chmod(0o700)
+    env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+    imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                              input=key_file.read_bytes(), env=env, capture_output=True)
+    check(imported.returncode == 0, 'the pinned public key could not be loaded')
+    listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'], env=env,
+                             capture_output=True, text=True).stdout
+    check(fingerprint in listing, 'the pinned key fingerprint does not match')
+    result = subprocess.run(['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+                             str(signature_path), str(manifest_path)],
+                            env=env, capture_output=True, text=True)
+    status = result.stdout
+    valid = [line.split()[2] for line in status.splitlines()
+             if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+    check(result.returncode == 0 and valid == [fingerprint]
+          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status,
+          'signature is missing, invalid, expired, revoked or from another key')
+raw = manifest_path.read_bytes()
+check(len(raw) <= MAX_MANIFEST, 'manifest exceeds the size limit')
+try:
+    manifest = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs)
+except (ValueError, UnicodeError):
+    fail('manifest is not valid UTF-8 JSON')
+required = {'schema', 'product', 'repository', 'release', 'tag', 'channel', 'sequence',
+            'published_at', 'source_commit', 'next_key', 'artifacts'}
+check(isinstance(manifest, dict) and set(manifest) == required, 'manifest fields are invalid')
+check(type(manifest['schema']) is int and manifest['schema'] == 1, 'unsupported manifest schema')
+check(manifest['product'] == 'abood-appinstall'
+      and manifest['repository'] == 'https://github.com/aboodmohd/-AppInstall'
+      and manifest['channel'] == 'stable', 'manifest is for another product, repository or channel')
+check(isinstance(manifest['release'], str)
+      and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest['release']),
+      'invalid release version')
+check(manifest['tag'] == 'v' + manifest['release'] and manifest['tag'] == tag,
+      'manifest does not match the requested tag')
+check(type(manifest['sequence']) is int and 1 <= manifest['sequence'] <= 10**9,
+      'invalid release sequence')
+check(isinstance(manifest['source_commit'], str)
+      and re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit']), 'invalid source commit')
+artifacts = manifest['artifacts']
+check(isinstance(artifacts, list) and len(artifacts) == 4, 'manifest must describe four artifacts')
+seen_families, seen_names = set(), set()
+for item in artifacts:
+    check(isinstance(item, dict) and set(item) == {'family', 'name', 'size', 'sha256'},
+          'artifact fields are invalid')
+    check(item['family'] in FAMILIES and item['family'] not in seen_families,
+          'artifact family is repeated or invalid')
+    check(isinstance(item['name'], str)
+          and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~-]{0,199}', item['name'])
+          and item['name'] not in seen_names, 'artifact name is unsafe or duplicated')
+    check(type(item['size']) is int and 0 < item['size'] <= 4 * 1024 ** 3,
+          'artifact size is invalid')
+    check(isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']),
+          'artifact hash is invalid')
+    seen_families.add(item['family'])
+    seen_names.add(item['name'])
+check(seen_families == FAMILIES, 'artifact families are incomplete')
+selected = [item for item in artifacts if item['family'] == family]
+check(len(selected) == 1 and selected[0]['name'] == pkg, 'selected package is not the signed artifact')
+patterns = {
+    'arch': r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-any\.pkg\.tar\.zst',
+    'debian': r'abood-appinstall_([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)_all\.deb',
+    'fedora': r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.noarch\.rpm',
+    'portable': r'appinstall-([0-9]+\.[0-9]+\.[0-9]+)-portable\.tar\.gz',
+}
+match = re.fullmatch(patterns.get(family, r'(never)'), pkg)
+check(match and match.group(1) == manifest['release'] and int(match.group(2)) >= 1,
+      'package identity does not match the signed manifest')
+sums = []
+for line in sums_path.read_text(encoding='utf-8').splitlines():
+    item = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+    check(item, 'SHA256SUMS contains an invalid line')
+    sums.append((item.group(1).lower(), item.group(2)))
+check(sorted(sums) == sorted((a['sha256'], a['name']) for a in artifacts),
+      'SHA256SUMS does not match the signed manifest')
+current = read_state(state_path)
+digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+check(manifest['sequence'] >= current['sequence'],
+      'release is older than the trusted sequence (unauthorized downgrade)')
+check(not (manifest['sequence'] == current['sequence'] and current['manifest_sha256']
+           and digest != current['manifest_sha256']),
+      'a different release claims an already trusted sequence')
+(directory / 'trust-advance.json').write_text(json.dumps(
+    {'schema': 1, 'sequence': manifest['sequence'], 'manifest_sha256': digest,
+     'release': manifest['release']}, sort_keys=True), encoding='utf-8')
+print('Signed release verified: v' + manifest['release'] + ' sequence ' + str(manifest['sequence']))
+TRUST
+}
+verify_signed_release() { _trust_python verify "$@"; }
+advance_signed_release() { _trust_python advance "$@"; }
 APP_LOCAL_BIN="$HOME/.local/bin/abood-appinstall"
 
 # Every MIME type advertised in io.github.aboodmohd.AppInstall.desktop (handlers + aliases).
@@ -328,7 +512,7 @@ api_get() { # path -> stdout
   printf '%s\n' "$out"
 }
 
-# resolve_release -> "tag|pkg_url|sums_url|pkg_name"
+# resolve_release -> "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url"
 resolve_release() {
   local json
   local family="${1:-arch}"
@@ -355,21 +539,25 @@ try:
     found = {}
     for asset in data["assets"]:
         name, url = asset["name"], asset["browser_download_url"]
-        if name == "SHA256SUMS" or re.fullmatch(package_pattern, name):
+        if (name in ("SHA256SUMS", "appinstall-release.json",
+                    "appinstall-release.json.asc")
+                or re.fullmatch(package_pattern, name)):
             expected = "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/" + name
             local_fixture = bool(sys.argv[1]) and urlparse(url).scheme == "file" and url.endswith("/" + name)
             if url != expected and not local_fixture:
                 raise ValueError("unexpected asset URL")
-            key = "sums" if name == "SHA256SUMS" else "pkg"
+            key = {"SHA256SUMS": "sums", "appinstall-release.json": "manifest",
+                   "appinstall-release.json.asc": "signature"}.get(name, "pkg")
             if key in found:
                 raise ValueError("ambiguous release assets")
             found[key] = (name, url)
     pkg, sums = found["pkg"], found["sums"]
+    manifest_asset, signature = found["manifest"], found["signature"]
     if sys.argv[2] == "debian" and not pkg[0].startswith("abood-appinstall_" + tag[1:] + "-"):
         raise ValueError("Debian package version does not match release")
     if sys.argv[2] == "fedora" and not pkg[0].startswith("abood-appinstall-" + tag[1:] + "-"):
         raise ValueError("Fedora RPM version does not match release")
-    print("|".join((tag, pkg[1], sums[1], pkg[0])))
+    print("|".join((tag, pkg[1], sums[1], pkg[0], manifest_asset[1], signature[1])))
 except (ValueError, KeyError, TypeError):
     sys.exit(4)
 ' "$TEST_RELEASES_JSON" "$family" <<<"$json" || return 4
@@ -1082,7 +1270,7 @@ main() {
   local release tag pkg_url sums_url pkg_name
   release="$(resolve_release "$family")" ||
     die 4 "No $PACKAGE_ID asset for $family in the latest stable release, or the release could not be fetched. Legacy appinstall assets are not accepted."
-  IFS='|' read -r tag pkg_url sums_url pkg_name <<<"$release"
+  IFS='|' read -r tag pkg_url sums_url pkg_name manifest_url signature_url <<<"$release"
   local pkg_ver
   pkg_ver="$(package_version_from_asset "$pkg_name")"
   info "Latest stable: ${tag} — asset: ${pkg_name}"
@@ -1147,12 +1335,28 @@ main() {
     fi
   fi
 
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
+  info "Downloading the signed release manifest to a private temp directory…"
+  download_to "$manifest_url" "${TMP_DIR}/appinstall-release.json" ||
+    die 4 "Signed release manifest download failed; nothing was installed."
+  download_to "$signature_url" "${TMP_DIR}/appinstall-release.json.asc" ||
+    die 4 "Release signature download failed; nothing was installed."
+  download_to "$sums_url" "${TMP_DIR}/SHA256SUMS" ||
+    die 4 "Checksum manifest download failed; nothing was installed."
+  info "Verifying the signed release manifest…"
+  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family"; then
+    bad "Release signature verification FAILED."
+    bad "Nothing was installed. Do not disable verification; check your network or proxy,"
+    bad "or report this at $PROJECT_URL/issues."
+    log_write "signature-failed tag=${tag}"
+    exit 3
+  fi
+  info "Signed release manifest verified."
+
   if ((already_current == 0)); then
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
-    info "Downloading package and checksum manifest to a private temp directory…"
+    info "Downloading package to the private temp directory…"
     download_to "$pkg_url"  "${TMP_DIR}/${pkg_name}"   || die 4 "Package download failed; nothing was installed."
-    download_to "$sums_url" "${TMP_DIR}/SHA256SUMS"    || die 4 "Manifest download failed; nothing was installed."
-    info "Verifying checksum (sha256sum -c SHA256SUMS)…"
+    info "Verifying checksum against the signed manifest (sha256sum -c SHA256SUMS)…"
     if ! verify_checksums "$TMP_DIR" "$pkg_name"; then
       bad "Checksum verification FAILED (or manifest mismatch)."
       bad "The downloaded package has been deleted. Nothing was installed."
@@ -1185,6 +1389,9 @@ main() {
     install_package_file "${TMP_DIR}/${pkg_name}" "$family"
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] ||
       die 5 "The installed package identity and version could not be verified."
+  fi
+  if ! advance_signed_release "$TMP_DIR"; then
+    die 6 "The package is installed, but the trust-state floor could not be recorded. Re-run the installer to reconcile; the previous floor still blocks older releases."
   fi
 
   if [[ -n "$DESKTOP_UPDATE" ]]; then

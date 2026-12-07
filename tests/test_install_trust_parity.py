@@ -1,0 +1,161 @@
+"""Parity between install.sh's embedded verifier and release_manifest.py.
+
+The installer must verify releases on a fresh system without importing
+AppInstall modules, so it carries its own copy of the policy. These tests run
+real GPG signatures through both implementations and require identical
+accept/refuse decisions for every case.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import release_manifest as rm
+from tests.test_release_manifest import generate_key, manifest, sign
+
+
+class EmbeddedVerifierParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix='appinstall-parity-')
+        cls.root = Path(cls.temp.name)
+        cls.home = cls.root / 'gnupg'
+        cls.fingerprint, cls.public = generate_key(
+            cls.home, 'Installer Parity <parity@example.invalid>')
+        cls.script = cls.root / 'install.sh'
+        text = (ROOT / 'install.sh').read_text()
+        text = text.replace("RELEASE_FINGERPRINT=''",
+                            "RELEASE_FINGERPRINT='" + cls.fingerprint + "'", 1)
+        text = text.replace("RELEASE_PUBLIC_KEY=''",
+                            "RELEASE_PUBLIC_KEY='" + cls.public + "'", 1)
+        cls.script.write_text(text)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def case(self, name, *, sequence=7, mutate=None, signer_home=None, signer=None,
+             remove_signature=False):
+        directory = self.root / name
+        directory.mkdir()
+        value = manifest(sequence=sequence)
+        manifest_file = directory / 'appinstall-release.json'
+        manifest_file.write_text(json.dumps(value, sort_keys=True))
+        signature = directory / 'appinstall-release.json.asc'
+        sign(signer_home or self.home, signer or self.fingerprint, manifest_file, signature)
+        (directory / 'SHA256SUMS').write_text(rm.sha256sums_text(value))
+        if mutate is not None:
+            mutate(directory, value)
+        if remove_signature:
+            signature.unlink()
+        return directory, value
+
+    def embedded(self, directory, state_home):
+        snippet = (f'source "{self.script}"; '
+                   f'verify_signed_release "{directory}" "abood-appinstall-1.10.4-1-any.pkg.tar.zst" '
+                   f'"v1.10.4" arch')
+        result = subprocess.run(['bash', '-c', snippet], capture_output=True, text=True,
+                                timeout=120, env=dict(os.environ, XDG_STATE_HOME=str(state_home)))
+        return result.returncode == 0, result.stderr.strip()
+
+    def shared(self, directory, state_home):
+        try:
+            rm.verify_manifest(
+                directory / 'appinstall-release.json',
+                directory / 'appinstall-release.json.asc',
+                sums_path=directory / 'SHA256SUMS', tag='v1.10.4',
+                public_key=self.public, fingerprint=self.fingerprint)
+            # The embedded verifier also enforces the floor; mirror the read.
+            rm.check_sequence(rm.parse_manifest(
+                (directory / 'appinstall-release.json').read_bytes()),
+                rm.read_trust_state(state_home / 'appinstall/trust-state.json'))
+            return True, ''
+        except rm.ManifestError as error:
+            return False, str(error)
+
+    def assert_parity(self, directory, state_home, expected):
+        state_home.mkdir(parents=True, exist_ok=True)
+        embedded_ok, embedded_error = self.embedded(directory, state_home)
+        shared_ok, shared_error = self.shared(directory, state_home)
+        self.assertEqual(embedded_ok, shared_ok,
+                         f'installer={embedded_ok} ({embedded_error}) module={shared_ok} ({shared_error})')
+        self.assertEqual(embedded_ok, expected, embedded_error)
+
+    def test_valid_manifest_is_accepted_by_both(self):
+        directory, _ = self.case('valid')
+        self.assert_parity(directory, self.root / 'state-valid', True)
+
+    def test_modified_manifest_is_refused_by_both(self):
+        def mutate(directory, _):
+            with (directory / 'appinstall-release.json').open('a') as stream:
+                stream.write(' ')
+        directory, _ = self.case('modified', mutate=mutate)
+        self.assert_parity(directory, self.root / 'state-modified', False)
+
+    def test_wrong_key_is_refused_by_both(self):
+        other_home = self.root / 'other'
+        other_fpr, _ = generate_key(other_home, 'Other <other@example.invalid>')
+        directory, _ = self.case('wrongkey', signer_home=other_home, signer=other_fpr)
+        self.assert_parity(directory, self.root / 'state-wrongkey', False)
+
+    def test_missing_signature_is_refused_by_both(self):
+        directory, _ = self.case('nosig', remove_signature=True)
+        self.assert_parity(directory, self.root / 'state-nosig', False)
+
+    def test_sha256sums_mismatch_is_refused_by_both(self):
+        def mutate(directory, _):
+            (directory / 'SHA256SUMS').write_text('f' * 64 + '  appinstall-1.10.4-portable.tar.gz\n')
+        directory, _ = self.case('sums', mutate=mutate)
+        self.assert_parity(directory, self.root / 'state-sums', False)
+
+    def test_lower_sequence_is_refused_by_both(self):
+        directory, _ = self.case('lower', sequence=7)
+        state = self.root / 'state-lower'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 9, 'manifest_sha256': 'a' * 64, 'release': '1.10.4'}))
+        self.assert_parity(directory, state, False)
+
+    def test_equal_sequence_substitution_is_refused_by_both(self):
+        directory, _ = self.case('equal', sequence=7)
+        state = self.root / 'state-equal'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 7, 'manifest_sha256': 'b' * 64, 'release': '1.10.4'}))
+        self.assert_parity(directory, state, False)
+
+    def test_missing_state_with_existing_appinstall_state_is_refused_by_both(self):
+        directory, _ = self.case('missingstate')
+        state = self.root / 'state-missing'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/launchers.json').write_text('{}')
+        self.assert_parity(directory, state, False)
+
+    def test_advance_records_and_never_lowers_the_floor(self):
+        directory, value = self.case('advance', sequence=8)
+        state = self.root / 'state-advance'
+        env = dict(os.environ, XDG_STATE_HOME=str(state))
+        verify = (f'source "{self.script}"; verify_signed_release "{directory}" '
+                  f'"abood-appinstall-1.10.4-1-any.pkg.tar.zst" "v1.10.4" arch')
+        verified = subprocess.run(['bash', '-c', verify], env=env, capture_output=True, text=True)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        advance = (f'source "{self.script}"; advance_signed_release "{directory}"')
+        self.assertEqual(subprocess.run(['bash', '-c', advance], env=env,
+                                        capture_output=True, text=True).returncode, 0)
+        floor = json.loads((state / 'appinstall/trust-state.json').read_text())
+        self.assertEqual(floor['sequence'], 8)
+        lower, _ = self.case('advance-lower', sequence=5)
+        result = subprocess.run(['bash', '-c',
+                                 f'source "{self.script}"; advance_signed_release "{lower}"'],
+                                env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads((state / 'appinstall/trust-state.json').read_text())['sequence'], 8)
+
+
+if __name__ == '__main__':
+    unittest.main()
