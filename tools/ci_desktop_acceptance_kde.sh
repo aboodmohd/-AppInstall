@@ -14,7 +14,11 @@ evidence=""
 screenshot=1
 while [ $# -gt 0 ]; do
   case "$1" in
-    --evidence) evidence="${2:-}"; shift 2 ;;
+    --evidence)
+      if [ $# -lt 2 ] || [ "${2:0:2}" = '--' ]; then
+        echo '--evidence needs a directory' >&2; exit 2
+      fi
+      evidence="$2"; shift 2 ;;
     --no-screenshot) screenshot=0; shift ;;
     -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -38,15 +42,10 @@ exec > >(tee -a "$log") 2>&1
 echo "AppInstall Plasma acceptance: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "Session: ${XDG_CURRENT_DESKTOP:-} ${XDG_SESSION_TYPE:-}  Evidence: $evidence"
 
-python3 "$root/tools/desktop_probe.py" --evidence --output "$evidence/desktop-probe.json" ||
-  { echo 'FAIL: desktop probe could not run'; exit 1; }
+timeout 120 python3 "$root/tools/desktop_probe.py" --evidence --output "$evidence/desktop-probe.json" ||
+  { echo 'FAIL: desktop probe could not run (or exceeded 120 s)'; exit 1; }
 
 fail=0
-check() { # name, condition command...
-  local name="$1"; shift
-  if "$@"; then printf 'PASS  %s\n' "$name"; else printf 'FAIL  %s\n' "$name"; fail=$((fail+1)); fi
-}
-
 python3 - "$evidence/desktop-probe.json" <<'PY'
 import json, sys
 probe = json.load(open(sys.argv[1]))

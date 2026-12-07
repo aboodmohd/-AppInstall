@@ -85,6 +85,24 @@ Existing CLI flags remain backward compatible.
 | Health/repair | Per-launch only | — | Read-only engine, CLI, GUI, transactional repair |
 | ARM64 | Hosted CI | Preserve | Preserve |
 
+
+## Mandatory M4 release acceptance (deferred from M1)
+
+A disposable CachyOS KDE Plasma VM is required before v1.10.4 is released. These
+are NOT passed; they carry forward from M1 Phase C/D:
+
+- genuine application installation and removal through AppImage, Flatpak, DEB, RPM, Discover and URL;
+- application independence after manager removal;
+- full fractional scaling matrix (100/125/150/200 %);
+- Breeze Light and Dark;
+- suspend/resume;
+- logout/login;
+- reboot persistence;
+- destructive transaction recovery and rollback.
+
+Owner approval is required to install virtualization tooling or to provide an
+existing VM. Until then M1 acceptance is conditional and M4 is blocked.
+
 ## M0 acceptance checklist
 
 - [x] Exact v1.10.3 baseline verified (commit, tag, release assets, 40/40 checks, 893 tests)

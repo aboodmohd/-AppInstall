@@ -1,7 +1,8 @@
 """Deterministic checks for the KDE Plasma acceptance tooling.
 
-These tests never open a real window and never touch the live session: they
-exercise the probe's parsing and safety behavior in disposable directories.
+These tests never open a real window and never mutate the live session. Two
+tests call the probe's read-only ``collect()``, which queries the host; the
+rest exercise parsing and safety behavior in disposable directories.
 Owner-confirmed visual checks are deliberately not simulated as passes.
 """
 import importlib.util
@@ -41,6 +42,8 @@ class ScaleParsingTests(unittest.TestCase):
     def test_empty_or_malformed_output_is_not_a_scale(self):
         self.assertEqual(probe.parse_scale(''), [])
         self.assertEqual(probe.parse_scale('Scale: 2\n'), [])
+        # A malformed token must not abort evidence collection.
+        self.assertEqual(probe.parse_scale('Output: 1 eDP-1 x\n\tScale: 1.2.3\n'), [])
 
 
 class EvidenceSafetyTests(unittest.TestCase):
@@ -88,14 +91,36 @@ class EvidenceSafetyTests(unittest.TestCase):
                 state = probe.launcher_state()
         self.assertEqual(state['registry_entries'], 0)
 
+    def test_missing_system_files_degrade_to_partial_evidence(self):
+        original = Path.read_text
+        missing = {'/etc/os-release', 'index.theme'}
+
+        def read_text(self, *args, **kwargs):
+            if self.name in missing:
+                raise OSError('simulated missing file')
+            return original(self, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', read_text):
+            evidence = probe.collect()
+            theme = probe.theme_state()
+        self.assertIn('os_release', evidence)
+        self.assertEqual(theme['icon_inherits'], [])
+
+    def test_kreadconfig5_is_used_when_plasma5_is_installed(self):
+        with patch.object(probe.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name if name == 'kreadconfig5' else None):
+            with patch.object(probe, 'command', return_value='value') as command:
+                self.assertEqual(probe.kde_config('kdeglobals', 'Icons', 'Theme'), 'value')
+        command.assert_called_once_with(['kreadconfig5', '--file', 'kdeglobals',
+                                        '--group', 'Icons', '--key', 'Theme'])
+
     def test_missing_notification_service_is_not_a_false_pass(self):
         with patch.object(probe.shutil, 'which', return_value=None):
             state = probe.service_state()
         self.assertFalse(state['notifications_available'])
 
     def test_probe_imports_when_gi_lacks_atspi_support(self):
-        # Fedora ships a ``gi`` module without require_version; the probe must
-        # degrade to Atspi = None instead of failing to import.
+        # Some environments expose a partial ``gi`` module without
+        # require_version; the probe must degrade to Atspi = None instead.
         spec_without_atspi = importlib.util.spec_from_file_location(
             'desktop_probe_without_atspi', ROOT / 'tools/desktop_probe.py')
         module = importlib.util.module_from_spec(spec_without_atspi)
@@ -128,14 +153,30 @@ class AcceptanceScriptSafetyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('only in a KDE Plasma session', result.stderr)
 
-    def test_script_is_non_destructive(self):
-        text = ACCEPTANCE.read_text()
-        for forbidden in (r'\bpacman\s+-S\b', r'\bapt(-get)?\s+install\b',
-                          r'\bdnf\s+install\b', r'\bsystemctl\s+(reboot|poweroff|suspend)\b',
-                          r'\bloginctl\s+(terminate|kill|suspend|hibernate|lock)\b',
-                          r'\bkscreen-doctor\s+-[sop]\b', r'\bkwriteconfig'):
-            self.assertIsNone(re.search(forbidden, text), forbidden)
-        self.assertIn('--no-screenshot', text)
+    def test_acceptance_tools_are_non_destructive(self):
+        probe_text = (ROOT / 'tools/desktop_probe.py').read_text()
+        for text in (ACCEPTANCE.read_text(), probe_text):
+            for forbidden in (r'\bpacman\s+-S\b', r'\bapt(-get)?\s+install\b',
+                              r'\bdnf\s+install\b', r'\bsystemctl\s+(reboot|poweroff|suspend)\b',
+                              r'\bloginctl\s+(terminate|kill|suspend|hibernate|lock)\b',
+                              r'kscreen-doctor[^\n\']*\.(?:scale|mode|enable|disable)',
+                              r'\bkwriteconfig', r'\bqdbus[^\n]*\b(activateWindow|toggleDisplay)\b'):
+                self.assertIsNone(re.search(forbidden, text), forbidden)
+        self.assertIn('--no-screenshot', ACCEPTANCE.read_text())
+        # Subprocesses stay bounded.
+        self.assertIn('def command(args, timeout=10)', probe_text)
+
+    def test_evidence_option_requires_a_value(self):
+        for args in (['--evidence'], ['--evidence', '--no-screenshot']):
+            with self.subTest(args=args):
+                try:
+                    result = subprocess.run(['bash', str(ACCEPTANCE), *args],
+                                            capture_output=True, text=True, timeout=10,
+                                            env=dict(os.environ, XDG_CURRENT_DESKTOP='KDE'))
+                except subprocess.TimeoutExpired:
+                    self.fail('argument parsing looped forever')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('--evidence needs a directory', result.stderr)
 
     def test_nine_mime_types_are_consistent_across_sources(self):
         expected = set(probe.MIME_TYPES)

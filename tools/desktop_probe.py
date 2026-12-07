@@ -59,8 +59,11 @@ def command(args, timeout=10):
 
 
 def kde_config(file, group, key, default=''):
-    value = command(['kreadconfig6', '--file', file, '--group', group, '--key', key])
-    return value or default
+    for reader in ('kreadconfig6', 'kreadconfig5'):
+        if shutil.which(reader):
+            value = command([reader, '--file', file, '--group', group, '--key', key])
+            return value or default
+    return default
 
 
 def session_environment():
@@ -93,7 +96,10 @@ def parse_scale(kscreen_output):
             name = match.group(1)
         scale = re.search(r'Scale:\s*([0-9.]+)', line)
         if scale and name:
-            found.append((name, float(scale.group(1))))
+            try:
+                found.append((name, float(scale.group(1))))
+            except ValueError:
+                continue
     return found
 
 
@@ -112,10 +118,12 @@ def theme_state():
     font = kde_config('kdeglobals', 'General', 'font', '')
     inherits = []
     index = Path('/usr/share/icons') / icon_theme / 'index.theme'
-    if index.is_file():
+    try:
         for line in index.read_text(errors='replace').splitlines():
             if line.startswith('Inherits='):
                 inherits = [name.strip() for name in line.split('=', 1)[1].split(',') if name.strip()]
+    except OSError:
+        pass
     return {'icon_theme': icon_theme, 'icon_inherits': inherits,
             'color_scheme': scheme, 'font': font}
 
@@ -200,12 +208,16 @@ def launcher_state():
 
 
 def collect():
+    try:
+        os_lines = Path('/etc/os-release').read_text().splitlines()
+    except OSError:
+        os_lines = []
     return {
         'schema': 1,
         'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'hostname': os.uname().nodename,
         'os_release': next((line.removeprefix('PRETTY_NAME=')
-                            for line in Path('/etc/os-release').read_text().splitlines()
+                            for line in os_lines
                             if line.startswith('PRETTY_NAME=')), ''),
         'session': session_environment(),
         'kde': kde_versions(),
