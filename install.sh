@@ -98,12 +98,24 @@ def read_state(path):
         value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
     except (OSError, ValueError):
         fail('trust state is corrupt; it was preserved')
+    allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
+               'bootstrap', 'authenticated'}
     check(isinstance(value, dict) and value.get('schema') == 1
           and type(value.get('sequence')) is int and value['sequence'] >= 0
           and isinstance(value.get('manifest_sha256'), str)
-          and (not value['manifest_sha256'] or re.fullmatch(r'[0-9a-f]{64}', value['manifest_sha256']))
-          and isinstance(value.get('release'), str),
+          and isinstance(value.get('release'), str)
+          and set(value).issubset(allowed),
           'trust state is invalid; it was preserved')
+    if value['sequence'] == 0:
+        check(value['manifest_sha256'] == '' and value['release'] == ''
+              and value.get('bootstrap') == 'legacy-unsigned-migration'
+              and value.get('authenticated') is False,
+              'zero-sequence trust state is not the explicit legacy bootstrap; it was preserved')
+    else:
+        check(re.fullmatch(r'[0-9a-f]{64}', value['manifest_sha256'])
+              and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value['release'])
+              and 'bootstrap' not in value and value.get('authenticated') is not False,
+              'authenticated trust state is inconsistent; it was preserved')
     return value
 
 state_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall/trust-state.json'

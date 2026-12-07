@@ -31,6 +31,7 @@ MAX_MANIFEST = 64 * 1024
 MAX_SIGNATURE = 16 * 1024
 MAX_KEY = 32 * 1024
 MAX_SEQUENCE = 10 ** 9
+BOOTSTRAP_MARKER = 'legacy-unsigned-migration'
 MAX_ARTIFACT = 4 * 1024 ** 3
 FAMILIES = ('arch', 'debian', 'fedora', 'portable')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -299,13 +300,33 @@ def read_trust_state(path=None):
                            object_pairs_hook=_reject_duplicates)
     except (OSError, ValueError, ManifestError) as error:
         raise TrustStateError('Trust state is corrupt; it was preserved. Recovery is required: ' + str(error)) from error
+    _validate_trust_state(value)
+    return value
+
+
+def _validate_trust_state(value):
+    """Enforce exactly two states: bootstrap pending or authenticated."""
+    allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
+               'bootstrap', 'authenticated'}
     if (not isinstance(value, dict) or value.get('schema') != 1
             or not _is_int(value.get('sequence')) or value['sequence'] < 0
             or not isinstance(value.get('manifest_sha256'), str)
-            or (value['manifest_sha256'] and not SHA256.fullmatch(value['manifest_sha256']))
-            or not isinstance(value.get('release'), str)):
+            or not isinstance(value.get('release'), str)
+            or not set(value).issubset(allowed)):
         raise TrustStateError('Trust state is invalid; it was preserved. Recovery is required.')
-    return value
+    sequence, digest, release = value['sequence'], value['manifest_sha256'], value['release']
+    if sequence == 0:
+        if not (digest == '' and release == ''
+                and value.get('bootstrap') == BOOTSTRAP_MARKER
+                and value.get('authenticated') is False):
+            raise TrustStateError(
+                'Zero-sequence trust state must be the explicit unauthenticated legacy bootstrap; '
+                'it was preserved. Recovery is required.')
+    else:
+        if (not SHA256.fullmatch(digest) or not VERSION.fullmatch(release)
+                or 'bootstrap' in value or value.get('authenticated') is False):
+            raise TrustStateError(
+                'Authenticated trust state is inconsistent; it was preserved. Recovery is required.')
 
 
 def check_sequence(manifest, state=None):
@@ -355,8 +376,6 @@ def advance_trust_state(manifest, digest, path=None):
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
-
-BOOTSTRAP_MARKER = 'legacy-unsigned-migration'
 
 
 def bootstrap_trust_state(legacy_evidence, path=None):

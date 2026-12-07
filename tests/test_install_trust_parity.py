@@ -142,6 +142,35 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         (state / 'appinstall/launcher-backups').mkdir(parents=True)
         self.assert_parity(directory, state, False)
 
+    def test_zero_sequence_requires_the_explicit_bootstrap(self):
+        directory, _ = self.case('zero-plain')
+        state = self.root / 'state-zero-plain'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': ''}))
+        self.assert_parity(directory, state, False)
+
+    def test_valid_bootstrap_is_accepted_by_both(self):
+        directory, _ = self.case('zero-bootstrap')
+        state = self.root / 'state-zero-bootstrap'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
+             'bootstrap': 'legacy-unsigned-migration', 'authenticated': False}))
+        self.assert_parity(directory, state, True)
+
+    def test_authenticated_state_with_bootstrap_fields_is_refused_by_both(self):
+        for name, extra in (('auth-bootstrap', {'bootstrap': 'legacy-unsigned-migration'}),
+                            ('auth-false', {'authenticated': False})):
+            with self.subTest(name=name):
+                directory, _ = self.case(name)
+                state = self.root / ('state-' + name)
+                (state / 'appinstall').mkdir(parents=True)
+                value = {'schema': 1, 'sequence': 3, 'manifest_sha256': 'a' * 64,
+                         'release': '1.10.4', **extra}
+                (state / 'appinstall/trust-state.json').write_text(json.dumps(value))
+                self.assert_parity(directory, state, False)
+
     def test_invalid_state_is_refused_by_both(self):
         directory, _ = self.case('invalidstate')
         state = self.root / 'state-invalid'
