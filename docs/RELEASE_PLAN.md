@@ -1,0 +1,98 @@
+# AppInstall v1.10.4 / v1.11.0 Release Plan (owner-amended)
+
+Baseline: v1.10.3 at `8eebd04f4a755867f59913e39c8315ed6609ab70`.
+Status: M0 complete; M1–M10 require owner approval, one milestone at a time.
+
+## Governing principles
+
+- CachyOS KDE Plasma is the primary development and acceptance platform; other supported distributions and x64/ARM64 remain compatible.
+- Preserve the Premium QML UI design, application independence, existing security protections, and working backend components.
+- One milestone at a time; owner approval before advancing.
+- Genuine runtime evidence over test counts; no arbitrary test-count target.
+- No live system changes, package installs, merges, tags or releases without approval.
+
+## v1.10.4
+
+### M1 — Real KDE Plasma desktop acceptance (next up)
+- Non-destructive checks on the owner's live CachyOS KDE session; destructive checks only in disposable CachyOS VMs.
+- Matrix: Breeze Light/Dark, 100/125/150/200% scaling, Wayland/XWayland, X11 where supported, KRunner, Dolphin, application menus, taskbar grouping, notifications, accessibility, suspend/resume, reboot.
+- Deliverables: `tools/ci_desktop_acceptance_kde.sh` + probe log template, `docs/KDE_PLASMA_ACCEPTANCE.md`, deterministic regressions where possible.
+- No settings changes or package installs on the live system without approval.
+
+### M2 — FUSE compatibility and verified extracted fallback
+- Passive capability detection (device, fusermount, kernel fs, userns mount test) strictly separated from genuine runtime execution testing.
+- Never execute untrusted AppImages for preview or detection.
+- Standalone applications keep working strategies after AppInstall removal; no dependency on `launch_monitor.py` or other manager-owned modules.
+- Verify both genuine FUSE execution and extracted fallback; never silently install dependencies, alter kernel permissions, or mask unrelated crashes.
+
+### M3 — Release trust
+- Trust model designed and approved before implementation: owner-controlled signing, signed `SHA256SUMS`, signed tags, pinned public keys, GitHub build attestations.
+- Authenticate version, expected filenames and hashes; defend against downgrade, replay, wrong key, missing signature, invalid attestation.
+- No general signature bypass in normal install/update paths; a separate documented migration procedure covers historical unsigned releases.
+- Key rotation, revocation and initial trust bootstrap documented.
+- Production signing keys remain exclusively under owner control; no agent access.
+
+### M4 — Release notes, runtime acceptance, independent security review
+- User-friendly notes reviewed against evidence; acceptance runbook; independent review closed.
+
+## v1.11.0
+
+### M5 — Read-only health engine
+- Scans never start containers, launch apps, install dependencies, change permissions, write registries, or repair.
+- A stopped container whose internals cannot be inspected without starting it is reported as *unverified*.
+- Bounded, deterministic, redacted reports with a versioned schema.
+
+### M6 — CLI diagnostics and repair
+Final contract to be approved before implementation:
+
+```
+abood-appinstall doctor
+abood-appinstall doctor --json
+abood-appinstall doctor --app ID
+abood-appinstall repair --check
+abood-appinstall repair --dry-run
+abood-appinstall repair --app ID
+abood-appinstall repair --journal
+abood-appinstall repair --report
+```
+
+Existing CLI flags remain backward compatible.
+
+### M7 — Verified transactional recovery
+- Transactional recovery foundation lands before any mutating CLI repair.
+- Lock ordering across existing production entry points verified before new locks are added.
+- Repairs classified as reversible file repairs, external package-manager operations, or unverifiable; external operations are never claimed reversible unless demonstrated.
+- User confirmation never bypasses ownership, integrity, or safety checks.
+- Quarantined evidence and backups preserved.
+
+### M8 — Graphical Repair Center
+- Integrated into the existing Premium QML interface: system health, per-app diagnostics, repairable and blocked issues, plan previews, progress, history, exportable reports.
+- Expensive scans asynchronous and non-blocking; same verified repair backend as the CLI.
+- My Apps, Discover and Updates are not redesigned.
+
+### M9 — Independent adversarial testing
+### M10 — Final desktop, runtime and release acceptance
+
+## Acceptance matrix (M0 baseline)
+
+| Area | Baseline evidence | v1.10.4 target | v1.11.0 target |
+|---|---|---|---|
+| Unit/integration tests | 893 passed, 1 skipped | Keep green + targeted additions | Keep green + targeted additions |
+| GitHub checks | 40/40 at `8eebd04` | 40/40 + new desktop/signing gates | 40/40 + repair gates |
+| Plasma acceptance | Not automated | Physical CachyOS KDE matrix | Repeat |
+| FUSE | No probe | Verified probe + both strategies | Reuse in health engine |
+| Signing | None | Signed tag/sums/attestations, pinned key | Enforced end to end |
+| Health/repair | Per-launch only | — | Read-only engine, CLI, GUI, transactional repair |
+| ARM64 | Hosted CI | Preserve | Preserve |
+
+## M0 acceptance checklist
+
+- [x] Exact v1.10.3 baseline verified (commit, tag, release assets, 40/40 checks, 893 tests)
+- [x] Architecture, schemas, ownership boundaries and lock ordering documented
+- [x] Reusable FUSE/diagnostics/repair/transaction functionality identified
+- [x] Live CachyOS KDE environment recorded read-only
+- [x] Acceptance matrix established
+- [x] Owner amendments incorporated
+- [x] Branch `release/v1.10.4` prepared
+
+No production behavior changes were made in M0.
