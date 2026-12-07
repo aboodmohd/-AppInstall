@@ -133,7 +133,7 @@ class AppImageTests(unittest.TestCase):
                 (appdir/'app.desktop').write_text('[Desktop Entry]\nType=Application\nName=Example App\nExec=AppRun --example %U\nCategories=Entertainment;\nIcon=icon\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 meta = backend.desktop(entry)
@@ -174,7 +174,8 @@ class AppImageTests(unittest.TestCase):
                 self.assertEqual(Path(current['target']).read_bytes(), before_payload)
                 self.assertEqual(set(destination.iterdir()), generations)
                 # An extracted launch cannot silently accept unreadable contents.
-                with patch.object(backend.subprocess, 'run', return_value=
+                with patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', return_value=
                                   subprocess.CompletedProcess([], 1, b'broken image')):
                     with self.assertRaisesRegex(RuntimeError, 'Extracted launches require'):
                         backend.install(source, destination, True)
@@ -194,6 +195,7 @@ class AppImageTests(unittest.TestCase):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch.dict(os.environ, env), \
                      patch.object(backend, 'preview_contents', side_effect=error), \
+                     patch.object(backend, 'extracted_size', return_value=None), \
                      patch.object(backend.subprocess, 'run') as run, \
                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                     result = backend.install(source, root / 'Applications')
@@ -350,7 +352,8 @@ exit "$result"
             with patch.dict(os.environ, env), \
                  patch.object(backend.shutil, 'which',
                               lambda name: '/usr/bin/unsquashfs' if name == 'unsquashfs' else None), \
-                 patch.object(backend.subprocess, 'run', side_effect=extract):
+                 patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', side_effect=extract):
                 backend.install(source, destination)
             self.assertTrue(legacy.exists())
             self.assertEqual(old_payload.read_bytes(), b'important previous version')
@@ -383,7 +386,7 @@ exit "$result"
                     'StartupWMClass=example-app\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 meta = backend.desktop(entry)
@@ -416,7 +419,8 @@ exit "$result"
             with patch.dict(os.environ, env), \
                  patch.object(backend.shutil, 'which',
                               lambda name: '/usr/bin/unsquashfs' if name == 'unsquashfs' else None), \
-                 patch.object(backend.subprocess, 'run', side_effect=extract):
+                 patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', side_effect=extract):
                 backend.install(source, destination)
             launcher = next((root/'data/applications').glob('*.desktop'))
             text = launcher.read_text()
@@ -469,7 +473,7 @@ exit "$result"
                     'Exec=AppRun --example %U\nCategories=Entertainment;\nIcon=icon\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 text = entry.read_text()

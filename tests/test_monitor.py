@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -153,6 +154,39 @@ class MonitorTests(unittest.TestCase):
         result = m.restore_launchers(preserve_records=True)
         self.assertEqual(result['skipped_modified'], ['second'])
         self.assertEqual(first.read_bytes(), original)
+
+    def test_recovered_appimage_command_is_independent_of_the_manager(self):
+        target = self.root/'app.AppImage'
+        target.write_text('#!/bin/sh\nprintf ran >> "$MARK"\n')
+        target.chmod(0o755)
+        manifest = self.root/'data/appinstall/abc.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'target': str(target), 'generation': '',
+                                        'fallback': '', 'working_directory': ''}))
+        path = self.root/'data/applications/app.desktop'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('[Desktop Entry]\nName=Recovered\n'
+                        'Exec="/usr/bin/python3" "/removed/appimage_backend.py" --run "/removed/abc.json" %U\n'
+                        'X-AppInstall-LaunchID=appimage:abc\n'
+                        'X-AppInstall-Exec='+str(target)+'\n'
+                        'X-AppInstall-Manifest='+str(manifest)+'\n')
+        backup = m.state_root()/'launcher-backups'/hashlib.sha256(b'appimage:abc').hexdigest()
+        backup.parent.mkdir(parents=True)
+        backup.write_text(path.read_text())
+        self.assertEqual(m.recover_registry_from_backups(), 1)
+        spec = m.registry()['appimage:abc']
+        self.assertNotIn('appimage_backend.py', spec['command'])
+        self.assertEqual(spec['runtime']['target'], str(target))
+        m.rewrite_launcher(spec)
+        wrapper = Path(spec['standalone_launcher'])
+        self.assertNotIn('appimage_backend.py', wrapper.read_text())
+        (m.data_root()/'launchers.json').unlink()
+        mark = self.root/'mark'
+        result = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                env=dict(os.environ, MARK=str(mark),
+                                         APPIMAGE_EXTRACT_AND_RUN='1'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(mark.read_text(), 'ran')
 
     def test_missing_registry_recovers_launchers_from_backups(self):
         path = self.root/'data/applications/lost.desktop'

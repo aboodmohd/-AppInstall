@@ -197,12 +197,35 @@ def recover_registry_from_backups():
                 continue
             original = re.sub(r'^Exec=.*$', lambda _: 'Exec='+command,
                               path.read_text(), flags=re.MULTILINE)
+        runtime = None
+        if key.startswith('appimage:'):
+            # The backup's Exec is AppInstall's own monitor command. Rebuild an
+            # independent command from the launcher's verified AppImage fields
+            # so the entry keeps working after the manager is removed.
+            manifest = Path(values.get('X-AppInstall-Manifest', ''))
+            try:
+                if (manifest.is_file() and not manifest.is_symlink()
+                        and manifest.resolve().is_relative_to(data_root().resolve())):
+                    details = json.loads(manifest.read_text(encoding='utf-8'))
+                    if isinstance(details, dict):
+                        runtime = dict(target=str(details.get('target', '')),
+                                       generation=str(details.get('generation', '')),
+                                       appdir=str(details.get('fallback', '')),
+                                       working_directory=str(details.get('working_directory', '')))
+            except (OSError, ValueError, TypeError):
+                runtime = None
+            target = values.get('X-AppInstall-Exec', '')
+            appdir = runtime.get('appdir') if runtime else ''
+            if appdir and not Path(appdir).is_symlink() and (Path(appdir)/'AppRun').is_file():
+                command = desktop_quote(str(Path(appdir)/'AppRun'))
+            elif target and not Path(target).is_symlink() and Path(target).is_file():
+                command = desktop_quote(target)
         spec = dict(key=key, name=values.get('Name', key), format='recovered',
                     desktop=str(path), original_text=original,
                     desktop_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
                     command=command, cwd='',
                     icon=values.get('Icon', ''), terminal=False, actions={},
-                    backup=str(backup))
+                    backup=str(backup), **({'runtime': runtime} if runtime else {}))
         update_registry(key, spec)
         recovered += 1
     return recovered
@@ -449,7 +472,7 @@ def standalone_launcher(spec, action=None):
                          'cd ' + shlex.quote(str(appdir))]
     fuse_guard = []
     if (not env_lines and isinstance(runtime, dict) and runtime.get('target')
-            and spec.get('format') == 'appimage'):
+            and spec.get('format') in ('appimage', 'recovered')):
         # Explain an unavailable FUSE instead of failing inside the runtime.
         # Never retry the application through extraction: that could execute
         # it twice after an ambiguous failure.
