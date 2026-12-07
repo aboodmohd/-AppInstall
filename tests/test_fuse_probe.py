@@ -162,9 +162,14 @@ class CliTests(unittest.TestCase):
     def test_cli_fuse_status_dispatch_is_read_only(self):
         result = subprocess.run(['bash', str(ROOT / 'appinstall'), '--fuse-status'],
                                 capture_output=True, text=True, timeout=30)
-        self.assertIn(result.returncode, (0, 2), result.stderr)
+        # 0 = FUSE prerequisites found, 3 = refused (e.g. no /dev/fuse on CI).
+        self.assertIn(result.returncode, (0, 3), result.stderr)
         self.assertIn('FUSE verdict:', result.stdout)
         self.assertIn('passive', result.stdout)
+        if result.returncode == 0:
+            self.assertIn('fuse2-compatible', result.stdout)
+        else:
+            self.assertNotIn('fuse2-compatible', result.stdout)
         help_text = subprocess.run(['bash', str(ROOT / 'appinstall'), '--help'],
                                    capture_output=True, text=True, timeout=30).stdout
         self.assertIn('--fuse-status', help_text)
