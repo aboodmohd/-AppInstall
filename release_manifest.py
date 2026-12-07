@@ -354,3 +354,49 @@ def advance_trust_state(manifest, digest, path=None):
             return value
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+BOOTSTRAP_MARKER = 'legacy-unsigned-migration'
+
+
+def bootstrap_trust_state(legacy_evidence, path=None):
+    """Create the explicit zero floor for a verified legacy migration only.
+
+    ``legacy_evidence`` must name pre-existing legacy artifacts (for example
+    the launcher registry and the deployment record). The state is marked
+    unauthenticated so it can never be confused with an authenticated floor.
+    Existing state is never overwritten and missing state is never recreated
+    by normal registration.
+    """
+    path = Path(path) if path is not None else trust_state_path()
+    evidence = [Path(item) for item in legacy_evidence]
+    if not evidence or not all(item.exists() and not item.is_symlink() for item in evidence):
+        raise TrustStateError(
+            'Legacy migration evidence is incomplete; refusing to initialize trust state.')
+    if path.exists() or path.is_symlink():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = path.parent / '.trust-state.lock'
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            if path.exists() or path.is_symlink():
+                return False
+            value = {'schema': 1, 'sequence': 0, 'manifest_sha256': '',
+                     'release': '', 'bootstrap': BOOTSTRAP_MARKER,
+                     'authenticated': False}
+            temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+                json.dump(value, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

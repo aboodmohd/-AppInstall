@@ -321,6 +321,41 @@ class TrustStateTests(unittest.TestCase):
         rm.advance_trust_state(first, digest, self.state)
         self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)
 
+    def test_bootstrap_requires_legacy_evidence(self):
+        with self.assertRaisesRegex(rm.TrustStateError, 'evidence'):
+            rm.bootstrap_trust_state([self.root / 'missing'], self.state)
+
+    def test_bootstrap_is_explicit_unauthenticated_and_never_overwrites(self):
+        legacy = self.root / 'legacy-launchers.json'
+        legacy.write_text('{}')
+        self.assertTrue(rm.bootstrap_trust_state([legacy], self.state))
+        value = rm.read_trust_state(self.state)
+        self.assertEqual(value['sequence'], 0)
+        self.assertEqual(value['bootstrap'], rm.BOOTSTRAP_MARKER)
+        self.assertFalse(value['authenticated'])
+        self.assertFalse(rm.bootstrap_trust_state([legacy], self.state))
+        # A later authenticated floor is never replaced by a bootstrap.
+        signed = manifest(sequence=5)
+        rm.advance_trust_state(signed, rm.check_sequence(signed, rm.read_trust_state(self.state)),
+                               self.state)
+        self.assertFalse(rm.bootstrap_trust_state([legacy], self.state))
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
+
+    def test_concurrent_bootstrap_creates_one_state(self):
+        legacy = self.root / 'legacy.json'
+        legacy.write_text('{}')
+        results = []
+        def attempt():
+            try:
+                results.append(rm.bootstrap_trust_state([legacy], self.state))
+            except rm.TrustStateError:
+                results.append(False)
+        threads = [threading.Thread(target=attempt) for _ in range(4)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(results.count(True), 1, results)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 0)
+
     def test_failed_write_leaves_the_floor_unchanged_and_retry_succeeds(self):
         first = manifest(sequence=5)
         rm.advance_trust_state(first, rm.check_sequence(first, rm.read_trust_state(self.state)),
