@@ -319,6 +319,14 @@ class TrustStateTests(unittest.TestCase):
         rm.advance_trust_state(first, digest, self.state)
         self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)
 
+    def test_leftover_temporary_file_does_not_block_advance(self):
+        self.state.parent.mkdir(parents=True)
+        (self.state.parent / '.trust-state.json.tmp').write_text('stale')
+        value = manifest()
+        rm.advance_trust_state(value, rm.check_sequence(value, rm.read_trust_state(self.state)),
+                               self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
+
     def test_concurrent_advances_never_lower_the_floor(self):
         errors = []
         def advance(sequence):

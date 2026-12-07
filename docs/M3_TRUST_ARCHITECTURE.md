@@ -1,5 +1,14 @@
 # M3 Trust Architecture
 
+> **Implementation status (2026-12-07, `b581e37`):** M3.1-M3.5 are implemented.
+> M3.6 (attestations/publication gates), M3.7 (key rotation), M3.8 (user trust
+> docs) and M3.9 (final review) are **not implemented or enforced yet**.
+> `next_key` is validated for shape only; it is not stored or required, and a
+> dual-signed transition manifest is not yet accepted. `install.sh` carries an
+> embedded copy of the verifier policy locked by parity tests, not the same
+> function as `release_manifest.py`. No pinned production key exists, so every
+> install and update currently refuses until the owner configures one.
+
 Status: architecture only. No production behavior changed, no keys generated.
 Baseline: v1.10.3/v1.10.4 development, commit `315b52f`.
 Owner: Abood. Releasing authority always remains with the owner.

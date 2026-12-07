@@ -339,7 +339,7 @@ def advance_trust_state(manifest, digest, path=None):
                 return state
             value = {'schema': 1, 'sequence': manifest['sequence'],
                      'manifest_sha256': digest, 'release': manifest['release']}
-            temporary = path.with_name('.' + path.name + '.tmp')
+            temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
                 json.dump(value, stream, sort_keys=True)

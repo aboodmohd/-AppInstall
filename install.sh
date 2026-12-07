@@ -88,11 +88,11 @@ def pairs(items):
 def read_state(path):
     if not path.is_file():
         check(not path.is_symlink(), 'trust state is a symbolic link')
-        parent = path.parent
-        check(not any((parent / n).exists() for n in
-                      ('launchers.json', 'deployment.json', 'containers', 'launchers')),
+        data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+        names = ('launchers.json', 'deployment.json', 'containers', 'launchers', 'launcher-backups')
+        check(not any((folder / n).exists() for folder in (path.parent, data) for n in names),
               'trust state is missing although AppInstall state exists; not resetting')
-        return {'sequence': 0, 'manifest_sha256': ''}
+        return {'sequence': 0, 'manifest_sha256': '', 'release': ''}
     check(not path.is_symlink(), 'trust state is a symbolic link')
     try:
         value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
@@ -100,7 +100,9 @@ def read_state(path):
         fail('trust state is corrupt; it was preserved')
     check(isinstance(value, dict) and value.get('schema') == 1
           and type(value.get('sequence')) is int and value['sequence'] >= 0
-          and isinstance(value.get('manifest_sha256', ''), str),
+          and isinstance(value.get('manifest_sha256'), str)
+          and (not value['manifest_sha256'] or re.fullmatch(r'[0-9a-f]{64}', value['manifest_sha256']))
+          and isinstance(value.get('release'), str),
           'trust state is invalid; it was preserved')
     return value
 
@@ -116,13 +118,18 @@ if mode == 'advance':
                    and pending['manifest_sha256'] != current['manifest_sha256']),
               'refusing a different manifest at the trusted sequence')
         if pending['sequence'] != current['sequence'] or not current['manifest_sha256']:
-            temporary = state_path.with_name('.' + state_path.name + '.tmp')
+            temporary = state_path.with_name('.' + state_path.name + '.' + os.urandom(8).hex() + '.tmp')
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(pending, stream, sort_keys=True)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, state_path)
+            directory = os.open(state_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     print('Trust state recorded: v' + pending['release'])
     sys.exit(0)
 
@@ -152,7 +159,8 @@ with tempfile.TemporaryDirectory() as folder:
     valid = [line.split()[2] for line in status.splitlines()
              if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
     check(result.returncode == 0 and valid == [fingerprint]
-          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status,
+          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
+          and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status,
           'signature is missing, invalid, expired, revoked or from another key')
 raw = manifest_path.read_bytes()
 check(len(raw) <= MAX_MANIFEST, 'manifest exceeds the size limit')
@@ -176,6 +184,12 @@ check(type(manifest['sequence']) is int and 1 <= manifest['sequence'] <= 10**9,
       'invalid release sequence')
 check(isinstance(manifest['source_commit'], str)
       and re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit']), 'invalid source commit')
+check(isinstance(manifest['published_at'], str)
+      and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',
+                       manifest['published_at']), 'invalid publication time')
+check(manifest['next_key'] is None or (isinstance(manifest['next_key'], str)
+      and len(manifest['next_key']) <= 32768
+      and 'PRIVATE KEY' not in manifest['next_key']), 'invalid next key')
 artifacts = manifest['artifacts']
 check(isinstance(artifacts, list) and len(artifacts) == 4, 'manifest must describe four artifacts')
 seen_families, seen_names = set(), set()

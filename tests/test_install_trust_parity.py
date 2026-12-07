@@ -136,6 +136,20 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         (state / 'appinstall/launchers.json').write_text('{}')
         self.assert_parity(directory, state, False)
 
+    def test_missing_state_with_launcher_backups_is_refused_by_both(self):
+        directory, _ = self.case('missingbackups')
+        state = self.root / 'state-missing-backups'
+        (state / 'appinstall/launcher-backups').mkdir(parents=True)
+        self.assert_parity(directory, state, False)
+
+    def test_invalid_state_is_refused_by_both(self):
+        directory, _ = self.case('invalidstate')
+        state = self.root / 'state-invalid'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 1, 'manifest_sha256': 'not-a-hash', 'release': 5}))
+        self.assert_parity(directory, state, False)
+
     def test_advance_records_and_never_lowers_the_floor(self):
         directory, value = self.case('advance', sequence=8)
         state = self.root / 'state-advance'
