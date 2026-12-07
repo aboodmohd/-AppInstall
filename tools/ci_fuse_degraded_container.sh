@@ -40,7 +40,7 @@ launch_entry() { # entry
 
 echo '=== phase 1: FUSE3 only, no libfuse2 ==='
 home="$work/home-fuse3"; fresh_home "$home"
-verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage")"
+verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage" || true)"
 echo "fuse3-only verdict: $verdict"
 test "$verdict" = extract
 if : > "$mark"; as_tester "$home" "$work/FuseMatrix.AppImage" --flag; then
@@ -56,7 +56,7 @@ launch_entry "$(ls "$home"/data/applications/appinstall-*.desktop | head -1)" "$
 echo '=== phase 2: FUSE2 installed ==='
 apt-get install -y -qq libfuse2 >/dev/null
 home="$work/home-fuse2"; fresh_home "$home"
-verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage")"
+verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage" || true)"
 echo "fuse2 verdict: $verdict"
 test "$verdict" = fuse
 as_tester "$home" python3 "$repo/appimage_backend.py" "$work/FuseMatrix.AppImage" \
@@ -91,7 +91,7 @@ chmod 644 /dev/fuse
 echo '=== phase 4: /dev/fuse absent (container-only device node) ==='
 rm -f /dev/fuse
 home="$work/home-absent"; fresh_home "$home"
-verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage")"
+verdict="$(as_tester "$home" python3 "$repo/fuse_probe.py" --strategy "$work/FuseMatrix.AppImage" || true)"
 echo "absent verdict: $verdict"
 test "$verdict" = extract
 as_tester "$home" python3 "$repo/appimage_backend.py" "$work/FuseMatrix.AppImage" \
