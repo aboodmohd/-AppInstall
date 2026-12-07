@@ -1,4 +1,5 @@
 """Authenticated release manifests tested with real, disposable GPG keys."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -318,6 +320,20 @@ class TrustStateTests(unittest.TestCase):
         rm.advance_trust_state(first, digest, self.state)
         rm.advance_trust_state(first, digest, self.state)
         self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)
+
+    def test_failed_write_leaves_the_floor_unchanged_and_retry_succeeds(self):
+        first = manifest(sequence=5)
+        rm.advance_trust_state(first, rm.check_sequence(first, rm.read_trust_state(self.state)),
+                               self.state)
+        newer = manifest(sequence=6)
+        with patch('release_manifest.os.replace', side_effect=OSError(errno.ENOSPC, 'full')):
+            with self.assertRaises(OSError):
+                rm.advance_trust_state(
+                    newer, rm.check_sequence(newer, rm.read_trust_state(self.state)), self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
+        rm.advance_trust_state(newer, rm.check_sequence(newer, rm.read_trust_state(self.state)),
+                               self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 6)
 
     def test_leftover_temporary_file_does_not_block_advance(self):
         self.state.parent.mkdir(parents=True)

@@ -40,6 +40,10 @@ class PortableUpdateError(Exception):
     """A safe refusal: do not change the installed application."""
 
 
+class TrustStateRecoveryRequired(PortableUpdateError):
+    """The update was installed, but the anti-replay floor was not recorded."""
+
+
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parsed = urllib.parse.urlsplit(newurl)
@@ -313,9 +317,58 @@ def apply_update(tag, installation, release, downloader=_fetch):
         try:
             release_manifest.advance_trust_state(authenticated, trust_digest)
         except (OSError, release_manifest.TrustStateError) as error:
-            print("Warning: the update succeeded but the trust-state floor could not be recorded: "
-                  + str(error), file=sys.stderr)
+            raise TrustStateRecoveryRequired(
+                "The update was installed, but the trust-state floor could not be recorded: "
+                + str(error) + ". Re-run the updater to reconcile before installing another update."
+            ) from error
     return release_tag
+
+
+def trust_needs_reconciliation(installation):
+    """True only when a recorded floor is behind the installed release."""
+    state = release_manifest.read_trust_state()
+    return bool(state["sequence"]) and state.get("release") != installation[0]
+
+
+def reconcile_trust(installation, release, downloader=_fetch):
+    """Re-verify the installed release and advance a stale floor.
+
+    Returns True when the floor was advanced, False when it was already
+    current. Authentication failures raise instead of touching the floor.
+    """
+    version, tag, archive, manifest, signed_manifest, signature = release
+    current, launcher, state = installation
+    if _version(version) != _version(current):
+        raise PortableUpdateError("Trust reconciliation needs the installed release metadata.")
+    with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-") as temp:
+        directory = Path(temp)
+        checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
+        if checksum_size != manifest["size"]:
+            raise PortableUpdateError("Checksum manifest length changed during download.")
+        signed, _, signed_size = downloader(signed_manifest["url"], limit=MAX_JSON)
+        if signed_size != signed_manifest["size"]:
+            raise PortableUpdateError("Signed release manifest length changed during download.")
+        signature_bytes, _, signature_size = downloader(signature["url"], limit=MAX_SIGNATURE)
+        if signature_size != signature["size"]:
+            raise PortableUpdateError("Release signature length changed during download.")
+        manifest_file = directory / "appinstall-release.json"
+        signature_file = directory / "appinstall-release.json.asc"
+        sums_file = directory / "SHA256SUMS"
+        manifest_file.write_bytes(signed)
+        signature_file.write_bytes(signature_bytes)
+        sums_file.write_bytes(checksum)
+        try:
+            authenticated = release_manifest.verify_manifest(
+                manifest_file, signature_file, sums_path=sums_file, tag=tag,
+                expected_names={"portable": archive["name"]})
+            trust_digest = release_manifest.check_sequence(authenticated)
+        except release_manifest.ManifestError as error:
+            raise PortableUpdateError("Release authentication failed: " + str(error)) from error
+        existing = release_manifest.read_trust_state()
+        if existing["sequence"] >= authenticated["sequence"]:
+            return False
+        release_manifest.advance_trust_state(authenticated, trust_digest)
+        return True
 
 
 def main(argv=None):
@@ -334,6 +387,9 @@ def main(argv=None):
                 print("APPINSTALL_UPDATE=" + release[1])
             return 0
         if latest <= current:
+            if trust_needs_reconciliation(installation):
+                if reconcile_trust(installation, release):
+                    print("Trust state reconciled for installed v" + installation[0] + ".")
             raise PortableUpdateError("No newer published stable release is available.")
         tag = apply_update(options.desktop_update, installation, release)
         print("APPINSTALL_UPDATED=" + tag)
