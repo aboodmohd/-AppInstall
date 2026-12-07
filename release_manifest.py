@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Authenticated AppInstall release manifests.
+
+The signature over the exact manifest bytes is verified BEFORE the manifest is
+parsed. Verification uses gpgv with an isolated keyring containing only the
+pinned public key, never the user's keyring, and never a key downloaded with
+the release.
+
+No environment variable or configuration can disable these checks.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+PRODUCT = 'abood-appinstall'
+REPOSITORY = 'https://github.com/aboodmohd/-AppInstall'
+CHANNEL = 'stable'
+
+# The owner installs the production key here after approval. Empty means
+# "no key configured": verification refuses rather than skipping.
+KEY_FINGERPRINT = ''
+PUBLIC_KEY = ''
+
+MAX_MANIFEST = 64 * 1024
+MAX_SIGNATURE = 16 * 1024
+MAX_KEY = 32 * 1024
+MAX_SEQUENCE = 10 ** 9
+MAX_ARTIFACT = 4 * 1024 ** 3
+FAMILIES = ('arch', 'debian', 'fedora', 'portable')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+COMMIT = re.compile(r'[0-9a-f]{40}')
+VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+FINGERPRINT = re.compile(r'[0-9A-F]{40}')
+TIMESTAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
+SAFE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+~-]{0,199}')
+PACKAGE_PATTERNS = {
+    'arch': re.compile(r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-any\.pkg\.tar\.zst'),
+    'debian': re.compile(r'abood-appinstall_([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)_all\.deb'),
+    'fedora': re.compile(r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.noarch\.rpm'),
+    'portable': re.compile(r'appinstall-([0-9]+\.[0-9]+\.[0-9]+)-portable\.tar\.gz'),
+}
+MANIFEST_KEYS = {'schema', 'product', 'repository', 'release', 'tag', 'channel',
+                 'sequence', 'published_at', 'source_commit', 'next_key', 'artifacts'}
+ARTIFACT_KEYS = {'family', 'name', 'size', 'sha256'}
+
+
+class ManifestError(RuntimeError):
+    """A release could not be authenticated; nothing must be installed."""
+
+
+class TrustStateError(ManifestError):
+    """The anti-replay state is missing, corrupt or inconsistent."""
+
+
+def _reject_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ManifestError('Release manifest contains a duplicate key: ' + str(key))
+        result[key] = value
+    return result
+
+
+def _is_int(value):
+    return type(value) is int
+
+
+def parse_manifest(data, *, tag=None, expected_names=None):
+    """Validate a manifest that has ALREADY been authenticated."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ManifestError('Release manifest must be bytes.')
+    if len(data) > MAX_MANIFEST:
+        raise ManifestError('Release manifest exceeds the size limit.')
+    try:
+        text = bytes(data).decode('utf-8')
+    except UnicodeError as error:
+        raise ManifestError('Release manifest is not UTF-8.') from error
+    try:
+        manifest = json.loads(text, object_pairs_hook=_reject_duplicates)
+    except ManifestError:
+        raise
+    except ValueError as error:
+        raise ManifestError('Release manifest is not valid JSON: ' + str(error)) from error
+    if not isinstance(manifest, dict) or set(manifest) != MANIFEST_KEYS:
+        raise ManifestError('Release manifest has missing or unknown fields.')
+    if not _is_int(manifest['schema']) or manifest['schema'] != 1:
+        raise ManifestError('Unsupported release manifest schema.')
+    if manifest['product'] != PRODUCT or manifest['repository'] != REPOSITORY:
+        raise ManifestError('Release manifest is for a different product or repository.')
+    if manifest['channel'] != CHANNEL:
+        raise ManifestError('Release manifest is not for the stable channel.')
+    release, release_tag = manifest['release'], manifest['tag']
+    if not isinstance(release, str) or not VERSION.fullmatch(release):
+        raise ManifestError('Release manifest has an invalid version.')
+    if release_tag != 'v' + release:
+        raise ManifestError('Release manifest tag does not match its version.')
+    if tag is not None and release_tag != tag:
+        raise ManifestError('Release manifest does not match the requested release tag.')
+    if not _is_int(manifest['sequence']) or not 1 <= manifest['sequence'] <= MAX_SEQUENCE:
+        raise ManifestError('Release manifest has an invalid sequence.')
+    if not isinstance(manifest['published_at'], str) or not TIMESTAMP.fullmatch(manifest['published_at']):
+        raise ManifestError('Release manifest has an invalid publication time.')
+    if not isinstance(manifest['source_commit'], str) or not COMMIT.fullmatch(manifest['source_commit']):
+        raise ManifestError('Release manifest has an invalid source commit.')
+    if manifest['next_key'] is not None:
+        key = manifest['next_key']
+        if not isinstance(key, str) or len(key) > MAX_KEY or 'PRIVATE KEY' in key:
+            raise ManifestError('Release manifest has an invalid next key.')
+    artifacts = manifest['artifacts']
+    if not isinstance(artifacts, list) or len(artifacts) != len(FAMILIES):
+        raise ManifestError('Release manifest must describe exactly four artifacts.')
+    seen_families, seen_names = set(), set()
+    for item in artifacts:
+        if not isinstance(item, dict) or set(item) != ARTIFACT_KEYS:
+            raise ManifestError('Release manifest artifact fields are invalid.')
+        family, name = item['family'], item['name']
+        if family not in FAMILIES or family in seen_families:
+            raise ManifestError('Release manifest repeats or invents an artifact family.')
+        if not isinstance(name, str) or not SAFE_NAME.fullmatch(name) or name in seen_names:
+            raise ManifestError('Release manifest has an unsafe or duplicate artifact name.')
+        if not _is_int(item['size']) or not 0 < item['size'] <= MAX_ARTIFACT:
+            raise ManifestError('Release manifest has an invalid artifact size.')
+        if not isinstance(item['sha256'], str) or not SHA256.fullmatch(item['sha256']):
+            raise ManifestError('Release manifest has an invalid artifact digest.')
+        seen_families.add(family)
+        seen_names.add(name)
+    if seen_families != set(FAMILIES):
+        raise ManifestError('Release manifest is missing an artifact family.')
+    if expected_names:
+        for family, name in expected_names.items():
+            if name and artifact(manifest, family)['name'] != name:
+                raise ManifestError('Release asset name changed for ' + family + '.')
+    return manifest
+
+
+def artifact(manifest, family):
+    for item in manifest['artifacts']:
+        if item['family'] == family:
+            return item
+    raise ManifestError('Release manifest has no ' + family + ' artifact.')
+
+
+def package_identity(name):
+    """Return (version, revision) from an AppInstall artifact filename."""
+    for family, pattern in PACKAGE_PATTERNS.items():
+        match = pattern.fullmatch(name)
+        if match:
+            version, revision = match.group(1), int(match.group(2))
+            if revision < 1:
+                raise ManifestError('Package revision must be positive.')
+            return version, revision
+    raise ManifestError('Unrecognized AppInstall artifact name: ' + str(name))
+
+
+def compare_versions(first, second):
+    """Order release versions numerically; revisions do not order releases."""
+    left, right = tuple(map(int, first.split('.'))), tuple(map(int, second.split('.')))
+    return (left > right) - (left < right)
+
+
+def validate_artifact_identity(manifest, family, *, package_metadata=None):
+    """The artifact's own version must match the signed manifest."""
+    item = artifact(manifest, family)
+    version, _ = package_identity(item['name'])
+    if version != manifest['release']:
+        raise ManifestError('Artifact filename version does not match the manifest.')
+    if package_metadata:
+        if package_metadata.get('name') not in (None, PRODUCT):
+            raise ManifestError('Package name does not match the release product.')
+        if package_metadata.get('version') and str(package_metadata['version']).split('-')[0] != manifest['release']:
+            raise ManifestError('Package metadata version does not match the manifest.')
+    return item
+
+
+def sha256sums_text(manifest):
+    return ''.join(f"{item['sha256']}  {item['name']}\n" for item in manifest['artifacts'])
+
+
+def check_sha256sums(manifest, text):
+    """SHA256SUMS must be exactly the authenticated artifact set."""
+    lines = []
+    for line in text.splitlines():
+        match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+        if not match:
+            raise ManifestError('SHA256SUMS contains an invalid line.')
+        lines.append((match.group(1).lower(), match.group(2)))
+    expected = [(item['sha256'], item['name']) for item in manifest['artifacts']]
+    if sorted(lines) != sorted(expected):
+        raise ManifestError('SHA256SUMS does not match the authenticated manifest.')
+    return True
+
+
+def _run_keyring(public_key, fingerprint):
+    if not public_key or not fingerprint:
+        raise ManifestError('No release verification key is pinned; refusing to trust this release.')
+    if not isinstance(fingerprint, str) or not FINGERPRINT.fullmatch(fingerprint):
+        raise ManifestError('The pinned release fingerprint is malformed.')
+    if 'PRIVATE KEY' in public_key or len(public_key) > MAX_KEY:
+        raise ManifestError('The pinned release key is invalid.')
+    for tool in ('gpg', 'gpgv'):
+        if not shutil.which(tool):
+            raise ManifestError(tool + ' is required to verify releases; install gnupg.')
+    return fingerprint
+
+
+def verify_signature(manifest_path, signature_path, *, public_key=None,
+                     fingerprint=None, timeout=30):
+    """Verify the detached signature over exact bytes with an isolated keyring."""
+    public_key = PUBLIC_KEY if public_key is None else public_key
+    fingerprint = KEY_FINGERPRINT if fingerprint is None else fingerprint
+    fingerprint = _run_keyring(public_key, fingerprint)
+    manifest_path, signature_path = Path(manifest_path), Path(signature_path)
+    for path in (manifest_path, signature_path):
+        if path.is_symlink() or not path.is_file():
+            raise ManifestError('Signature input is not a regular file: ' + str(path))
+    if manifest_path.stat().st_size > MAX_MANIFEST or signature_path.stat().st_size > MAX_SIGNATURE:
+        raise ManifestError('Manifest or signature exceeds the size limit.')
+    with tempfile.TemporaryDirectory(prefix='appinstall-trust-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=public_key.encode(), env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=timeout)
+        if imported.returncode:
+            raise ManifestError('The pinned public key could not be loaded.')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=timeout)
+        if fingerprint not in listing.stdout:
+            raise ManifestError('The pinned key does not contain the expected fingerprint.')
+        keyring = home / 'pubring.kbx'
+        if not keyring.is_file():
+            raise ManifestError('The isolated keyring was not created.')
+        result = subprocess.run(
+            ['gpgv', '--status-fd', '1', '--keyring', str(keyring),
+             str(signature_path), str(manifest_path)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=timeout)
+        status = result.stdout
+        valid = [line.split()[2] for line in status.splitlines()
+                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        expired = '[GNUPG:] EXPKEYSIG' in status or '[GNUPG:] KEYEXPIRED' in status
+        revoked = '[GNUPG:] REVKEYSIG' in status or '[GNUPG:] KEYREVOKED' in status
+        if result.returncode or expired or revoked or valid != [fingerprint]:
+            raise ManifestError('Release signature is missing, invalid, expired, revoked or from an unpinned key.')
+    return True
+
+
+def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
+                    expected_names=None, public_key=None, fingerprint=None):
+    """Verify then parse then cross-check SHA256SUMS. Never executes a release."""
+    verify_signature(manifest_path, signature_path, public_key=public_key,
+                     fingerprint=fingerprint)
+    manifest = parse_manifest(Path(manifest_path).read_bytes(), tag=tag,
+                              expected_names=expected_names)
+    if sums_path is not None:
+        check_sha256sums(manifest, Path(sums_path).read_text(encoding='utf-8'))
+    return manifest
+
+
+# ── anti-replay trust state ──────────────────────────────────────────────────
+
+def trust_state_path():
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')
+                ) / 'appinstall/trust-state.json'
+
+
+def _other_state_present(state_dir):
+    for name in ('launchers.json', 'deployment.json', 'containers', 'launchers',
+                 'launcher-backups'):
+        if (state_dir / name).exists():
+            return True
+    return False
+
+
+def read_trust_state(path=None):
+    """Return the floor, refusing to reset established protection to zero."""
+    path = Path(path) if path is not None else trust_state_path()
+    if not path.is_file():
+        if path.is_symlink():
+            raise TrustStateError('Trust state is a symbolic link; refusing it.')
+        if _other_state_present(path.parent):
+            raise TrustStateError(
+                'Trust state is missing although AppInstall state exists. Restore it or seek support; '
+                'protection is not silently reset.')
+        return {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': ''}
+    try:
+        if path.is_symlink():
+            raise ValueError('symbolic link')
+        value = json.loads(path.read_text(encoding='utf-8'),
+                           object_pairs_hook=_reject_duplicates)
+    except (OSError, ValueError, ManifestError) as error:
+        raise TrustStateError('Trust state is corrupt; it was preserved. Recovery is required: ' + str(error)) from error
+    if (not isinstance(value, dict) or value.get('schema') != 1
+            or not _is_int(value.get('sequence')) or value['sequence'] < 0
+            or not isinstance(value.get('manifest_sha256'), str)
+            or (value['manifest_sha256'] and not SHA256.fullmatch(value['manifest_sha256']))
+            or not isinstance(value.get('release'), str)):
+        raise TrustStateError('Trust state is invalid; it was preserved. Recovery is required.')
+    return value
+
+
+def check_sequence(manifest, state=None):
+    """Refuse lower sequences and different manifests claiming the same one."""
+    state = state if state is not None else read_trust_state()
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if manifest['sequence'] < state['sequence']:
+        raise TrustStateError(
+            f"Release sequence {manifest['sequence']} is older than the trusted {state['sequence']}; "
+            'refusing an unauthorized downgrade.')
+    if manifest['sequence'] == state['sequence'] and state['manifest_sha256'] and digest != state['manifest_sha256']:
+        raise TrustStateError('A different release claims an already trusted sequence; refusing it.')
+    return digest
+
+
+def advance_trust_state(manifest, digest, path=None):
+    """Raise the floor after a successful install; it is never lowered."""
+    path = Path(path) if path is not None else trust_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = path.parent / '.trust-state.lock'
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            state = read_trust_state(path)
+            if manifest['sequence'] < state['sequence']:
+                raise TrustStateError('Refusing to lower the trust-state sequence.')
+            if (manifest['sequence'] == state['sequence']
+                    and state['manifest_sha256'] and digest != state['manifest_sha256']):
+                raise TrustStateError('Refusing a different manifest at the trusted sequence.')
+            if (manifest['sequence'], digest) == (state['sequence'], state['manifest_sha256']):
+                return state
+            value = {'schema': 1, 'sequence': manifest['sequence'],
+                     'manifest_sha256': digest, 'release': manifest['release']}
+            temporary = path.with_name('.' + path.name + '.tmp')
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+                json.dump(value, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return value
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

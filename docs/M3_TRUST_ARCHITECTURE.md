@@ -258,3 +258,76 @@ Acceptance requires the full isolated suite, native x64 and ARM64 checks, all re
 - GPG is less user-friendly than minisign; the owner-facing runbook is therefore explicit.
 
 No production keys were generated and no production behavior was changed in this phase.
+
+---
+
+# M3 architecture amendments (owner-approved, supersede earlier text where they conflict)
+
+These amendments are normative. They were required before implementation.
+
+## A1. Bootstrap corrections
+
+- **The downloaded installer is itself unauthenticated on first contact.** If `install.sh` is modified in transit, its embedded key and verification logic can be replaced together; signature checking inside that script cannot defend against that. This is a TOFU limit, stated plainly.
+- **Independently authenticated installation** means the user obtained AppInstall through a channel with an independent trust root: a distribution repository package, or a source checkout whose contents and fingerprint were reviewed through a separate channel.
+- **Convenience `curl | bash` installation** is explicitly not independently authenticated. Users must compare the script's SHA-256 with the repository or documentation through a separate channel, or prefer a distribution package.
+- A **local native package** (`pacman -U`, `apt install ./file.deb`, `dnf install ./file.rpm`) or an **AUR package** is not automatically distribution-authenticated: a local file has no repository signature, and AUR is user-submitted content. Only repository-sourced packages inherit the distribution keyring.
+- **Never execute a remotely downloaded, unauthenticated verifier.** The verifier must be part of the already-trusted script/package, never fetched at verification time.
+- **Fresh-system verification:** `install.sh` contains a self-contained verifier (Python standard library + `gpgv`) with the pinned public key and fingerprint embedded. It verifies the manifest and artifact before any AppInstall module exists on disk; it never imports a module from the release it is checking.
+- The embedded verifier must behave identically to the shared verifier; CI compares both against the same signed fixtures.
+
+## A2. Manifest validation corrections
+
+- The incoming manifest version is compared with the **requested release tag** and the **incoming package metadata** (name, version, architecture). It is **not** required to equal the currently running AppInstall `VERSION`; the installed version is used only for upgrade/downgrade decisions.
+- Reject: duplicate JSON keys (via `object_pairs_hook`), wrong JSON types (including booleans used as integers), unsupported `schema`, duplicate artifact families or names, non-64-hex digests, unsafe filenames (separators, `..`, absolute paths, control characters), and metadata above the size limit.
+- Authenticate `product`, `repository`, `channel`, `release`/`tag`, `source_commit`, every artifact's family/name/size/sha256, and `sequence` under one signature.
+- **Package revision:** artifact names carry `<version>-<pkgrel>` (Arch/RPM) or `<version>-<pkgrel>` (Debian). `pkgrel` is a packaging revision, not a new release: manifest `release` must equal the upstream version in every filename; revisions must be positive integers and are compared for equality only, never used to order releases. Release ordering uses the numeric `X.Y.Z` version and, for replay, `sequence`.
+- `SHA256SUMS` must be exactly the manifest's artifact set (same names, sizes implied by hash lines, same digests), with no extra or missing lines.
+
+## A3. Anti-replay protection
+
+- Trust state stores the **highest trusted sequence**, the **manifest SHA-256** that established it, and the release version. A different manifest claiming the same sequence is refused even if correctly signed.
+- The high-water mark is **never lowered**, including during authorized historical recovery. Recovery may install an older release only by explicitly leaving the floor intact and warning that future newer releases remain eligible.
+- Trust-state updates use a dedicated lock and atomic replace, and are performed only after the installation transaction commits. They are ordered consistently with existing locks: source/container/AppImage operation locks → trust-state lock → registry lock. No new lock may be acquired while holding the trust-state lock.
+- **Corrupted or unexpectedly missing state:** if the state file is corrupt, or is missing while other AppInstall state exists (registry, deployment manifest, launchers), verification refuses with a recovery message instead of resetting to zero. A truly fresh installation (no other state) starts at zero.
+- **Interrupted upgrade:** the floor advances only after success; a failed install leaves the old floor.
+- **Manager removal:** trust state is preserved, like the application registry.
+- **Reinstallation:** the preserved floor is reused.
+- **Native-to-portable migration:** the floor lives in `$XDG_STATE_HOME/appinstall/trust-state.json` for both modes, so it carries over; if only the native state exists, it is read from the same location.
+- **Fresh-install and stale-release limits:** a new machine has no floor and could be offered an older correctly signed release if the release metadata is also replayed; an indefinitely old release remains installable by an owner who intentionally chooses it. These are documented, not silently ignored.
+- **Interactive recovery never bypasses signature validation** for releases that are required to be signed. It may only choose an older *signed* release after warning.
+- **Owner vs local user:** the project owner holds the signing key; a local user authorizing recovery on their own machine is a different role and cannot bypass signature checks or the floor.
+
+## A4. Key management
+
+- **Signing-subkey rotation** keeps the primary key. A new signing subkey is published; the manifest is dual-signed (old and new subkey). Clients verify the old signature, require the primary fingerprint to match the pin, and accept the new subkey only when it is listed in `next_key` and the transition manifest is signed by both keys. After one successful transition the new subkey fingerprint is stored in trust state.
+- **Primary-key replacement** cannot be authenticated by the old key if it is compromised. The only supported paths are: a rotation manifest signed by both primary keys while the old primary is still trusted; or a manual, out-of-band bootstrap (distribution package or verified fingerprint) with a documented advisory.
+- Clients that **skip intermediate releases** must still work: `next_key` transitions are cumulative in the manifest (a chain of authorized keys may be listed), and a client may accept a new key only if it can verify a path from its pinned primary key through dual-signed manifests. If it cannot, it refuses and instructs the user to upgrade through a signed intermediate or bootstrap manually.
+- **Identity checks:** the primary fingerprint must equal the pin; the signing subkey must be listed on that primary key and not expired/revoked at verification time. `gpgv` status output is parsed; `GOODSIG`, `VALIDSIG`, `EXPKEYSIG`, `REVKEYSIG`, `BADSIG`, `ERRSIG`, `NO_PUBKEY` are handled explicitly.
+- **Compromise recovery:** publish a revocation certificate and advisory, rotate keys, and require users to bootstrap the new fingerprint from an independent channel. Offline clients do **not** automatically learn of a revocation: revocation is only effective when the client has the updated key or checks the advisory. This is documented.
+- **A replacement key is never accepted merely because it was downloaded beside the release.** `next_key` only takes effect after a valid signature by the currently pinned key, and a key that is not authorized by that chain is refused.
+
+## A5. Attestations
+
+- Verification enforces the exact repository, signer workflow, source digest, source ref, and artifact digest; attestations from any other workflow, fork or repository are rejected.
+- Identity constraints are validated against genuine GitHub attestation evidence in CI, not mocks alone.
+- **PR candidate attestations** (from a pull request ref) are for testing only and are labelled as such. **Production attestations** must come from `refs/heads/main` for the merge commit and are required during publication.
+- **Installer signature verification is mandatory.** End-user provenance verification with `gh attestation verify` is optional and documented as an additional check.
+- Pinned action SHAs are verified to correspond to the intended upstream tags/releases by resolving each tag independently and recording the mapping in this document; they are reviewed when updated.
+- Workflow permissions are minimal (`contents: read`, `id-token: write`, `attestations: write` only in the attesting job). Production signing authority is never exposed to CI.
+
+## A6. Publication ordering (corrected runbook)
+
+The earlier runbook verified a tag before creating it. The correct order is:
+
+1. Merge the approved PR; record the merge commit.
+2. CI builds the four artifacts from the merge commit and attests them; the owner verifies the attestations (`gh attestation verify … --source-digest <merge commit> --source-ref refs/heads/main`).
+3. The owner downloads the exact artifacts, generates `appinstall-release.json` and `SHA256SUMS`, and signs the manifest offline with the production subkey.
+4. The owner verifies the signature locally against the pinned public key on a second machine.
+5. The owner creates the **signed tag** `git tag -s vX.Y.Z <merge commit>` and verifies it (`git tag -v vX.Y.Z`), then pushes it once.
+6. A publication workflow (owner-dispatched) checks that the pushed tag already exists, is signed, points at the approved merge commit, and that the uploaded manifest signature verifies. It never creates or replaces the tag; it refuses if the tag is unsigned, missing or points elsewhere.
+7. The owner publishes the GitHub release with the signed manifest, signature, `SHA256SUMS` and the four artifacts, then verifies the public downloads.
+8. Existing releases and assets are never modified; publication refuses if the tag or release already exists.
+
+## A7. Implementation stages
+
+M3.1 shared manifest schema and verifier · M3.2 keyring/fingerprint enforcement · M3.3 anti-replay state, locking, recovery · M3.4 fresh-installer and native verification · M3.5 portable/desktop updater · M3.6 attestations and publication gates · M3.7 rotation/revocation/recovery tests · M3.8 user documentation and owner runbook · M3.9 independent review and acceptance.

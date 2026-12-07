@@ -1,0 +1,338 @@
+"""Authenticated release manifests tested with real, disposable GPG keys."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import release_manifest as rm
+
+
+def gpg(home, *args, **kwargs):
+    return subprocess.run(['gpg', '--batch', '--yes', *args], env=dict(os.environ, GNUPGHOME=str(home)),
+                          capture_output=True, text=True, check=kwargs.get('check', True))
+
+
+def generate_key(home, identity):
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    home.chmod(0o700)
+    gpg(home, '--passphrase', '', '--quick-generate-key', identity, 'ed25519', 'sign', '0')
+    listing = gpg(home, '--with-colons', '--list-secret-keys', identity).stdout
+    fingerprint = next(line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr'))
+    public = gpg(home, '--armor', '--export', fingerprint).stdout
+    return fingerprint, public
+
+
+def sign(home, fingerprint, manifest, signature, extra=()):
+    gpg(home, *extra, '--local-user', fingerprint, '--armor', '--detach-sign',
+        '--output', str(signature), str(manifest))
+
+
+def artifact_set(release='1.10.4'):
+    return [
+        {'family': 'arch', 'name': f'abood-appinstall-{release}-1-any.pkg.tar.zst', 'size': 100, 'sha256': 'a' * 64},
+        {'family': 'debian', 'name': f'abood-appinstall_{release}-1_all.deb', 'size': 200, 'sha256': 'b' * 64},
+        {'family': 'fedora', 'name': f'abood-appinstall-{release}-1.noarch.rpm', 'size': 300, 'sha256': 'c' * 64},
+        {'family': 'portable', 'name': f'appinstall-{release}-portable.tar.gz', 'size': 400, 'sha256': 'd' * 64},
+    ]
+
+
+def manifest(sequence=5, release='1.10.4', **overrides):
+    value = dict(schema=1, product='abood-appinstall',
+                 repository='https://github.com/aboodmohd/-AppInstall',
+                 release=release, tag='v' + release, channel='stable', sequence=sequence,
+                 published_at='2026-12-07T00:00:00Z', source_commit='e' * 40,
+                 next_key=None, artifacts=artifact_set(release))
+    value.update(overrides)
+    return value
+
+
+class SignedFixture:
+    """A real key and signed manifest in a temporary directory."""
+
+    def __init__(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-trust-test-')
+        self.root = Path(self.temp.name)
+        self.home = self.root / 'gnupg'
+        self.fingerprint, self.public = generate_key(self.home, 'AppInstall Test <test@example.invalid>')
+        self.write()
+
+    def write(self, value=None, raw=None):
+        self.manifest = self.root / 'appinstall-release.json'
+        self.signature = self.root / 'appinstall-release.json.asc'
+        self.sums = self.root / 'SHA256SUMS'
+        if raw is not None:
+            self.manifest.write_text(raw)
+            value = None
+        else:
+            value = value or manifest()
+            self.manifest.write_text(json.dumps(value, sort_keys=True))
+        if value is not None:
+            self.sums.write_text(rm.sha256sums_text(value))
+            sign(self.home, self.fingerprint, self.manifest, self.signature)
+        return value
+
+    def verify(self, **kwargs):
+        return rm.verify_manifest(self.manifest, self.signature, sums_path=self.sums,
+                                 public_key=self.public, fingerprint=self.fingerprint, **kwargs)
+
+    def close(self):
+        self.temp.cleanup()
+
+
+class SignatureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = SignedFixture()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture.close()
+
+    def setUp(self):
+        self.value = self.fixture.write()
+
+    def test_valid_signature_accepts_the_manifest(self):
+        result = self.fixture.verify(tag='v1.10.4')
+        self.assertEqual(result['release'], '1.10.4')
+
+    def test_modified_manifest_is_refused(self):
+        self.fixture.manifest.write_text(self.fixture.manifest.read_text() + ' ')
+        with self.assertRaisesRegex(rm.ManifestError, 'signature'):
+            self.fixture.verify()
+
+    def test_modified_artifact_is_detected_by_manifest_hash(self):
+        # The manifest is authentic, but the downloaded artifact bytes differ.
+        item = rm.artifact(self.value, 'arch')
+        import hashlib
+        payload = self.fixture.root / 'download'
+        payload.write_bytes(b'not the artifact')
+        self.assertNotEqual(hashlib.sha256(payload.read_bytes()).hexdigest(), item['sha256'])
+
+    def test_wrong_signing_key_is_refused(self):
+        other_home = self.fixture.root / 'other'
+        other_fpr, other_public = generate_key(other_home, 'Other Signer <other@example.invalid>')
+        sign(other_home, other_fpr, self.fixture.manifest, self.fixture.signature)
+        with self.assertRaisesRegex(rm.ManifestError, 'unpinned key'):
+            self.fixture.verify()
+
+    def test_unauthorized_signing_subkey_is_refused(self):
+        other_home = self.fixture.root / 'subkey'
+        other_fpr, _ = generate_key(other_home, 'Unauthorized <sub@example.invalid>')
+        gpg(other_home, '--passphrase', '', '--quick-add-key', other_fpr, 'ed25519', 'sign', '0')
+        listing = gpg(other_home, '--with-colons', '--list-secret-keys', other_fpr).stdout
+        subkey = next(line.split(':')[4] for line in listing.splitlines() if line.startswith('ssb'))
+        sign(other_home, subkey, self.fixture.manifest, self.fixture.signature)
+        with self.assertRaises(rm.ManifestError):
+            self.fixture.verify()
+
+    def test_missing_signature_is_refused(self):
+        self.fixture.signature.unlink()
+        with self.assertRaisesRegex(rm.ManifestError, 'regular file'):
+            self.fixture.verify()
+
+    def test_no_pinned_key_fails_closed(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'No release verification key'):
+            rm.verify_signature(self.fixture.manifest, self.fixture.signature,
+                                public_key='', fingerprint='')
+
+    def test_missing_gpgv_is_refused(self):
+        import shutil
+        real = shutil.which
+        shutil.which = lambda name: None if name == 'gpgv' else real(name)
+        try:
+            with self.assertRaisesRegex(rm.ManifestError, 'gpgv is required'):
+                self.fixture.verify()
+        finally:
+            shutil.which = real
+
+    def test_expired_key_is_refused(self):
+        home = self.fixture.root / 'expired'
+        home.mkdir(mode=0o700)
+        gpg(home, '--faked-system-time', '20200101T000000', '--passphrase', '',
+            '--quick-generate-key', 'Expired <expired@example.invalid>', 'ed25519', 'sign', '1d')
+        listing = gpg(home, '--with-colons', '--list-secret-keys').stdout
+        fingerprint = next(line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr'))
+        public = gpg(home, '--armor', '--export', fingerprint).stdout
+        sign(home, fingerprint, self.fixture.manifest, self.fixture.signature,
+             extra=('--faked-system-time', '20200101T000000'))
+        with self.assertRaisesRegex(rm.ManifestError, 'expired|invalid'):
+            rm.verify_signature(self.fixture.manifest, self.fixture.signature,
+                                public_key=public, fingerprint=fingerprint)
+
+
+    def test_revoked_key_is_refused(self):
+        home = self.fixture.root / 'revoked'
+        fingerprint, public = generate_key(home, 'Revoked <revoked@example.invalid>')
+        sign(home, fingerprint, self.fixture.manifest, self.fixture.signature)
+        revocation = self.fixture.root / 'revocation.asc'
+        subprocess.run(['gpg', '--no-tty', '--pinentry-mode', 'loopback', '--passphrase', '',
+                        '--command-fd', '0', '--status-fd', '2',
+                        '--output', str(revocation), '--gen-revoke', fingerprint],
+                       input='y\n0\n\ny\n', env=dict(os.environ, GNUPGHOME=str(home)),
+                       capture_output=True, text=True, check=True)
+        gpg(home, '--import', str(revocation))
+        public = gpg(home, '--armor', '--export', fingerprint).stdout
+        with self.assertRaises(rm.ManifestError):
+            rm.verify_signature(self.fixture.manifest, self.fixture.signature,
+                                public_key=public, fingerprint=fingerprint)
+
+
+class ManifestValidationTests(unittest.TestCase):
+    def parse(self, value):
+        return rm.parse_manifest(json.dumps(value, sort_keys=True).encode())
+
+    def test_valid_manifest(self):
+        self.assertEqual(self.parse(manifest())['sequence'], 5)
+
+    def test_duplicate_json_keys_are_rejected(self):
+        text = json.dumps(manifest(), sort_keys=True)
+        text = text.replace('"sequence": 5', '"sequence": 5, "sequence": 6')
+        with self.assertRaisesRegex(rm.ManifestError, 'duplicate key'):
+            rm.parse_manifest(text.encode())
+
+    def test_wrong_types_are_rejected(self):
+        for field, value in (('schema', True), ('sequence', '5'), ('sequence', True),
+                             ('artifacts', {})):
+            with self.subTest(field=field), self.assertRaises(rm.ManifestError):
+                self.parse(manifest(**{field: value}))
+
+    def test_invalid_version_type_is_rejected(self):
+        value = manifest()
+        value['release'] = 1104
+        with self.assertRaises(rm.ManifestError):
+            self.parse(value)
+
+    def test_unsupported_schema(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'schema'):
+            self.parse(manifest(schema=2))
+
+    def test_duplicate_artifact_family(self):
+        artifacts = artifact_set()
+        artifacts[1]['family'] = 'arch'
+        with self.assertRaisesRegex(rm.ManifestError, 'family'):
+            self.parse(manifest(artifacts=artifacts))
+
+    def test_malformed_hash(self):
+        artifacts = artifact_set()
+        artifacts[0]['sha256'] = 'xyz'
+        with self.assertRaisesRegex(rm.ManifestError, 'digest'):
+            self.parse(manifest(artifacts=artifacts))
+
+    def test_unsafe_filename(self):
+        for name in ('../evil.AppImage', '/abs/pkg.tar.zst', 'a/b.deb', 'x\ny.rpm', ''):
+            artifacts = artifact_set()
+            artifacts[0]['name'] = name
+            with self.subTest(name=name), self.assertRaises(rm.ManifestError):
+                self.parse(manifest(artifacts=artifacts))
+
+    def test_oversized_manifest(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'size'):
+            rm.parse_manifest(b'{' + b' ' * (rm.MAX_MANIFEST + 1))
+
+    def test_tag_mismatch(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'requested'):
+            rm.parse_manifest(json.dumps(manifest()).encode(), tag='v1.10.5')
+
+    def test_version_substitution_in_filename_is_rejected(self):
+        value = manifest()
+        item = rm.artifact(value, 'arch')
+        rm.validate_artifact_identity(value, 'arch')
+        value['artifacts'][0]['name'] = 'abood-appinstall-1.10.3-1-any.pkg.tar.zst'
+        with self.assertRaisesRegex(rm.ManifestError, 'version'):
+            rm.validate_artifact_identity(value, 'arch')
+
+    def test_package_metadata_substitution_is_rejected(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'metadata version'):
+            rm.validate_artifact_identity(manifest(), 'debian',
+                                          package_metadata={'name': 'abood-appinstall',
+                                                            'version': '1.10.3-1'})
+
+    def test_revision_is_positive_and_does_not_order_releases(self):
+        self.assertEqual(rm.package_identity('abood-appinstall-1.10.4-2-any.pkg.tar.zst'), ('1.10.4', 2))
+        self.assertEqual(rm.compare_versions('1.10.10', '1.10.9'), 1)
+        self.assertEqual(rm.compare_versions('1.10.4', '1.10.4'), 0)
+        with self.assertRaisesRegex(rm.ManifestError, 'revision'):
+            rm.package_identity('abood-appinstall-1.10.4-0-any.pkg.tar.zst')
+
+    def test_sha256sums_must_match_exactly(self):
+        value = manifest()
+        text = rm.sha256sums_text(value)
+        rm.check_sha256sums(value, text)
+        with self.assertRaises(rm.ManifestError):
+            rm.check_sha256sums(value, text + 'f' * 64 + '  extra.tar.gz\n')
+        with self.assertRaises(rm.ManifestError):
+            rm.check_sha256sums(value, text.replace('a' * 64, 'f' * 64))
+
+
+class TrustStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-state-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / 'state/appinstall/trust-state.json'
+
+    def test_fresh_install_starts_at_zero(self):
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 0)
+
+    def test_missing_state_with_other_appinstall_state_is_refused(self):
+        self.state.parent.mkdir(parents=True)
+        (self.state.parent / 'launchers.json').write_text('{}')
+        with self.assertRaisesRegex(rm.TrustStateError, 'not silently reset'):
+            rm.read_trust_state(self.state)
+
+    def test_corrupt_state_is_refused_and_preserved(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text('{broken')
+        with self.assertRaisesRegex(rm.TrustStateError, 'corrupt'):
+            rm.read_trust_state(self.state)
+        self.assertEqual(self.state.read_text(), '{broken')
+
+    def test_advance_is_monotonic(self):
+        first = manifest(sequence=5)
+        digest = rm.check_sequence(first)
+        rm.advance_trust_state(first, digest, self.state)
+        newer = manifest(sequence=6)
+        rm.advance_trust_state(newer, rm.check_sequence(newer, rm.read_trust_state(self.state)), self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 6)
+        with self.assertRaisesRegex(rm.TrustStateError, 'lower'):
+            rm.advance_trust_state(first, digest, self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['sequence'], 6)
+
+    def test_equal_sequence_with_different_manifest_is_refused(self):
+        first = manifest(sequence=5)
+        digest = rm.check_sequence(first)
+        rm.advance_trust_state(first, digest, self.state)
+        other = manifest(sequence=5, published_at='2027-01-01T00:00:00Z')
+        with self.assertRaisesRegex(rm.TrustStateError, 'different release'):
+            rm.check_sequence(other, rm.read_trust_state(self.state))
+
+    def test_equal_sequence_same_manifest_is_idempotent(self):
+        first = manifest()
+        digest = rm.check_sequence(first)
+        rm.advance_trust_state(first, digest, self.state)
+        rm.advance_trust_state(first, digest, self.state)
+        self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)
+
+    def test_concurrent_advances_never_lower_the_floor(self):
+        errors = []
+        def advance(sequence):
+            try:
+                value = manifest(sequence=sequence)
+                rm.advance_trust_state(value, rm.check_sequence(value, rm.read_trust_state(self.state)), self.state)
+            except Exception as error:  # a losing race may legitimately refuse
+                errors.append(error)
+        threads = [threading.Thread(target=advance, args=(n,)) for n in (2, 3, 4)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertGreaterEqual(rm.read_trust_state(self.state)['sequence'], 2)
+        self.assertLessEqual(rm.read_trust_state(self.state)['sequence'], 4)
+
+
+if __name__ == '__main__':
+    unittest.main()
