@@ -325,6 +325,7 @@ class MonitorTests(unittest.TestCase):
                                            appdir='', working_directory=''))
         wrapper = Path(spec['standalone_launcher'])
         self.assertIn('fusermount3', wrapper.read_text())
+        self.assertIn('[ ! -r /dev/fuse ]', wrapper.read_text())
         (m.data_root()/'launchers.json').unlink()
         bindir = self.root/'bin'
         bindir.mkdir()

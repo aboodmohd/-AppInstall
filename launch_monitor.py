@@ -482,7 +482,7 @@ def standalone_launcher(spec, action=None):
             '  if command -v "$name" >/dev/null 2>&1; then fuse_helper=1; break; fi',
             'done',
             'if [ -z "${APPIMAGE_EXTRACT_AND_RUN:-}" ] && '
-            '{ [ ! -e /dev/fuse ] || [ -z "$fuse_helper" ]; }; then',
+            '{ [ ! -e /dev/fuse ] || [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ] || [ -z "$fuse_helper" ]; }; then',
             '  echo "This application was installed for FUSE execution, but FUSE is unavailable." >&2',
             '  echo "Reinstall it as an extracted copy, or set APPIMAGE_EXTRACT_AND_RUN=1 to try extraction." >&2',
             '  exit 1',

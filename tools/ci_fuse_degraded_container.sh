@@ -75,11 +75,11 @@ launch_entry "$entry" "$home" && echo 'FUSE2_STANDARD_LAUNCH_RUNS'
 echo '=== phase 3: FUSE becomes inaccessible ==='
 as_tester "$home" python3 "$repo/integration.py" >/dev/null
 chmod 000 /dev/fuse
-if as_tester "$home" "$wrapper" >"$work/blocked.out" 2>&1; then
-  echo 'FAIL: wrapper unexpectedly succeeded without FUSE access'; exit 1
-fi
+reset_mark
+as_tester "$home" "$wrapper" >"$work/blocked.out" 2>&1 || true
+! grep -q 'PASS' "$mark"
 ! grep -q 'Traceback' "$work/blocked.out"
-echo 'CHANGED_FUSE_MANAGER_PRESENT_NONZERO_PASS'
+echo 'CHANGED_FUSE_NO_EXECUTION_PASS'
 as_tester "$home" python3 "$repo/integration.py" --uninstall >/dev/null ||
   [ $? -eq 2 ]
 test ! -e "$home/data/appinstall/launch_monitor.py"

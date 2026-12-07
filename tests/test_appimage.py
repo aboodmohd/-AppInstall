@@ -229,6 +229,53 @@ class AppImageTests(unittest.TestCase):
             self.assertFalse(list((root/'data/appinstall').glob('*.json')))
             self.assertEqual(list(dest.iterdir()), [])
 
+    def test_registry_read_failure_rolls_back_publication(self):
+        with tempfile.TemporaryDirectory(prefix='appinstall registry read ') as temp:
+            root = Path(temp)
+            source = root / 'Example.AppImage'
+            source.write_bytes(fixture_appimage())
+            env = {'XDG_DATA_HOME': str(root / 'data'), 'XDG_STATE_HOME': str(root / 'state')}
+            import launch_monitor
+            with patch.dict(os.environ, env), \
+                    patch.object(backend, 'preview_contents',
+                                 side_effect=backend.PreviewUnavailable('fixture')), \
+                    patch.object(backend.shutil, 'which', return_value=None), \
+                    patch.object(launch_monitor, 'registry',
+                                 side_effect=ValueError('corrupt registry')):
+                with self.assertRaisesRegex(ValueError, 'corrupt registry'):
+                    backend.install(source, root / 'Applications')
+            self.assertFalse(list((root / 'data/applications').glob('*.desktop')))
+            self.assertFalse(list((root / 'data/appinstall').glob('*.json')))
+            self.assertEqual(list((root / 'Applications').iterdir()), [])
+
+    def test_missing_probe_does_not_abort_appimage_install(self):
+        script = (Path(backend.__file__).parent / 'appinstall').read_text()
+        def function(name):
+            start = script.index(name + '() {')
+            return script[start:script.index('\n}', start) + 2]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'Example.AppImage'
+            source.write_bytes(b'\x7fELF' + b'\0' * 100)
+            env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / 'data'),
+                       XDG_STATE_HOME=str(root / 'state'), APPS_DIR=str(root / 'data/applications'),
+                       INSTALL_DIR=str(root / 'Applications'))
+            harness = 'set -u\n' + function('desktop_key') + '\n' + function('install_appimage_pkg') + r'''
+validate_appimage() { return 0; }
+ldconfig() { return 1; }
+progress_start() { :; }; progress_close() { :; }
+have() { return 1; }
+dialog_confirm() { return 1; }
+notify_ok() { :; }
+error_dialog() { printf '%s\n' "$1" >&2; }
+install_appimage_pkg "$1"
+echo "rc=$?"
+'''
+            result = subprocess.run(['bash', '-c', harness, str(root / 'appinstall'), str(source)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotIn('unbound variable', result.stderr)
+            self.assertIn('rc=0', result.stdout)
+
     def test_failed_registration_restores_the_registry(self):
         with tempfile.TemporaryDirectory(prefix='appinstall registry ') as temp:
             root = Path(temp)

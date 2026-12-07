@@ -343,7 +343,7 @@ pick_icon() { # sqroot iconname — echo path of best icon or ""
 }
 
 install_appimage_pkg() {
-  local src=$1 helper probe strategy reason entry log
+  local src=$1 helper probe strategy='' reason='' entry log
   local -a options=()
   validate_appimage "$src" || return 1
   helper="$(dirname -- "$(realpath -- "$0")")/appimage_backend.py"
