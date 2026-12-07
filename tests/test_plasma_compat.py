@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +92,17 @@ class EvidenceSafetyTests(unittest.TestCase):
         with patch.object(probe.shutil, 'which', return_value=None):
             state = probe.service_state()
         self.assertFalse(state['notifications_available'])
+
+    def test_probe_imports_when_gi_lacks_atspi_support(self):
+        # Fedora ships a ``gi`` module without require_version; the probe must
+        # degrade to Atspi = None instead of failing to import.
+        spec_without_atspi = importlib.util.spec_from_file_location(
+            'desktop_probe_without_atspi', ROOT / 'tools/desktop_probe.py')
+        module = importlib.util.module_from_spec(spec_without_atspi)
+        with patch.dict(sys.modules, {'gi': types.ModuleType('gi')}):
+            spec_without_atspi.loader.exec_module(module)
+        self.assertIsNone(module.Atspi)
+        self.assertTrue(callable(module.walk))
 
     def test_evidence_mode_writes_valid_json(self):
         with tempfile.TemporaryDirectory() as folder:

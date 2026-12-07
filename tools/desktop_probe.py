@@ -26,7 +26,8 @@ try:
     import gi
     gi.require_version('Atspi', '2.0')
     from gi.repository import Atspi
-except (ImportError, ValueError):
+except (ImportError, ValueError, AttributeError):
+    # Some systems ship a ``gi`` module without the introspection API.
     Atspi = None
 
 ROOT = Path(__file__).resolve().parents[1]
