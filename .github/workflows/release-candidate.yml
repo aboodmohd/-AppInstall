@@ -14,6 +14,11 @@ jobs:
     name: Build native pacman package
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     container:
       image: archlinux:base-devel
     steps:
@@ -32,6 +37,11 @@ jobs:
           mkdir -p dist
           mv -- "abood-appinstall-${pkgver}-${pkgrel}-any.pkg.tar.zst" dist/
           test -s "dist/abood-appinstall-${pkgver}-${pkgrel}-any.pkg.tar.zst"
+      - name: Attest pacman candidate
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with:
+          subject-path: dist/abood-appinstall-*.pkg.tar.zst
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate-arch
@@ -42,6 +52,11 @@ jobs:
     name: Build native APT package
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     container:
       image: debian:13
     steps:
@@ -54,6 +69,11 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bash coreutils dpkg-dev sed
           bash tools/build_deb.sh dist
           test -n "$(find dist -maxdepth 1 -name 'abood-appinstall_*_all.deb' -print -quit)"
+      - name: Attest APT candidate
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with:
+          subject-path: dist/abood-appinstall_*_all.deb
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate-deb
@@ -64,6 +84,11 @@ jobs:
     name: Build native Fedora 44 package
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     container:
       image: fedora:44
     steps:
@@ -77,6 +102,11 @@ jobs:
           chown -R appbuilder:appbuilder "$GITHUB_WORKSPACE"
           runuser -u appbuilder -- bash -c 'cd "$1" && bash tools/build_rpm.sh dist' _ "$GITHUB_WORKSPACE"
           test -n "$(find dist -maxdepth 1 -name 'abood-appinstall-*.noarch.rpm' -print -quit)"
+      - name: Attest RPM candidate
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with:
+          subject-path: dist/abood-appinstall-*.noarch.rpm
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate-rpm
@@ -87,6 +117,11 @@ jobs:
     name: Build portable user-source bundle
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v5
       - name: Build source archive without vendored binaries
@@ -95,6 +130,11 @@ jobs:
           set -euo pipefail
           bash tools/build_portable.sh dist
           test -n "$(find dist -maxdepth 1 -name 'appinstall-*-portable.tar.gz' -print -quit)"
+      - name: Attest portable candidate
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with:
+          subject-path: dist/appinstall-*-portable.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate-portable
@@ -113,6 +153,18 @@ jobs:
           pattern: release-candidate-*
           merge-multiple: true
           path: release
+      - name: Verify exact build attestations
+        if: github.event_name != 'pull_request'
+        env:
+          SOURCE_DIGEST: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/verify_attestation.py \
+            --artifact release/abood-appinstall-*.pkg.tar.zst \
+            --artifact release/abood-appinstall_*_all.deb \
+            --artifact release/abood-appinstall-*.noarch.rpm \
+            --artifact release/appinstall-*-portable.tar.gz \
+            --source-digest "$SOURCE_DIGEST"
       - name: Verify exact version and common checksum manifest
         id: candidate
         shell: bash

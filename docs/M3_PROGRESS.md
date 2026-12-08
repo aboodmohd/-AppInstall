@@ -31,6 +31,11 @@ evidence of a defect.
 - [x] **M3.7:** Transition manifests require a second signature from `next_key`.
   The verified rotation fingerprint and public key are stored in trust state,
   and later releases may be authenticated by that authorized key.
+- [x] **M3.6:** Attestation verification pins repository, workflow, source ref and
+  digest. Release builds attest on non-PR runs; the manual publication gate only
+  verifies a signed tag, exact build run, artifacts, attestations and manifest.
+- [x] **M3.8:** `docs/TRUST.md` documents bootstrap limits, recovery, rotation and
+  the owner verification path.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -50,8 +55,8 @@ evidence of a defect.
 | L4.6 full genuine acceptance tests | Done | disposable-GPG lifecycle tests; 1034 local tests; hosted CI |
 | M3.7 rotation/transition enforcement | Done | dual-signature transition; authorized key stored in trust state |
 | M3.6 signed CI fixture generator | Done | `tools/signed_release_fixture.py`: disposable key, genuine signed manifest, SHA256SUMS, temp-only anchor substitution, secret scan |
-| M3.6 attestations + publication gates | Open | hosted attestation verification BLOCKED |
-| M3.8 user docs + owner runbook | Open | |
+| M3.6 attestations + publication gates | Implemented | exact identity verifier; guarded attestations in release workflow; verification-only publication gate. Hosted attestation verification remains owner-run. |
+| M3.8 user docs + owner runbook | Done | `docs/TRUST.md`; runbook in `docs/M3_TRUST_ARCHITECTURE.md` |
 | M3.9 independent final review | Open | interim review: no bypass in core; mediums fixed |
 
 Recovery rule: if the workspace is lost, resume from the latest pushed commit
