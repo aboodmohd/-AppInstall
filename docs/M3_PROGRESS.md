@@ -1,9 +1,16 @@
 # M3 Implementation Progress
 
 Persistent status for the M3 trust work on `release/v1.10.4`. Intermediate
-commits are development progress, not milestone acceptance. Hosted CI is
-currently **BLOCKED** by a GitHub Actions startup-failure/queue issue; local
-evidence is listed per item.
+commits are development progress, not milestone acceptance.
+
+Hosted CI is operational again. On `49ac984` (42 registered checks) 7 failed:
+`One-command installer on native ARM64`, `Desktop upgrade (arch)`,
+`Desktop upgrade (debian)`, `APT package smoke (Ubuntu 24.04)`,
+`APT package smoke (Ubuntu 26.04)`, `APT package smoke (Debian 13)` and
+`Arch container integration (candidate download + pacman)`. The likely cause
+is that these jobs install or update without the newly required signed
+release assets. They must be fixed with genuine disposable-key signed
+fixtures, never by weakening signature verification.
 
 | Item | Status | Evidence |
 |---|---|---|
