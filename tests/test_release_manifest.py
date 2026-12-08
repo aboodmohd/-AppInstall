@@ -321,33 +321,72 @@ class TrustStateTests(unittest.TestCase):
         rm.advance_trust_state(first, digest, self.state)
         self.assertEqual(rm.read_trust_state(self.state)['manifest_sha256'], digest)
 
-    def test_bootstrap_requires_legacy_evidence(self):
-        with self.assertRaisesRegex(rm.TrustStateError, 'evidence'):
-            rm.bootstrap_trust_state([self.root / 'missing'], self.state)
+    def legacy(self, version='1.10.3', context='portable-migration'):
+        launcher = Path.home() / '.local/bin/abood-appinstall'
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        if not launcher.exists():
+            launcher.write_text('#!/bin/sh\n')
+            launcher.chmod(0o755)
+        registry = self.root / 'launchers.json'
+        registry.write_text('{}')
+        deployment = self.root / 'deployment.json'
+        deployment.write_text('{}')
+        return {'installed_version': version, 'transaction_context': context,
+                'launcher': str(launcher), 'registry': str(registry),
+                'deployment': str(deployment)}
+
+    def test_bootstrap_requires_structured_legacy_evidence(self):
+        for evidence in ([self.root / 'missing'], {}, {'installed_version': '1.10.3'}):
+            with self.subTest(evidence=evidence), self.assertRaises(rm.TrustStateError):
+                rm.bootstrap_trust_state(evidence, self.state)
+
+    def test_bootstrap_refuses_signed_era_version(self):
+        with self.assertRaisesRegex(rm.TrustStateError, 'unsigned'):
+            rm.bootstrap_trust_state(self.legacy(version='1.10.4'), self.state)
+
+    def test_bootstrap_refuses_unknown_context_and_missing_portable_deployment(self):
+        with self.assertRaises(rm.TrustStateError):
+            rm.bootstrap_trust_state(self.legacy(context='repair'), self.state)
+        evidence = self.legacy()
+        Path(evidence['deployment']).unlink()
+        with self.assertRaises(rm.TrustStateError):
+            rm.bootstrap_trust_state(evidence, self.state)
+
+    def test_bootstrap_refuses_symlinked_evidence(self):
+        evidence = self.legacy()
+        link = self.root / 'link.json'
+        link.symlink_to(evidence['registry'])
+        evidence['registry'] = str(link)
+        with self.assertRaises(rm.TrustStateError):
+            rm.bootstrap_trust_state(evidence, self.state)
+
+    def test_bootstrap_records_verified_legacy_identity(self):
+        self.assertTrue(rm.bootstrap_trust_state(self.legacy(), self.state))
+        value = rm.read_trust_state(self.state)
+        self.assertEqual(value['legacy_version'], '1.10.3')
+        self.assertEqual(value['migration_context'], 'portable-migration')
 
     def test_bootstrap_is_explicit_unauthenticated_and_never_overwrites(self):
-        legacy = self.root / 'legacy-launchers.json'
-        legacy.write_text('{}')
-        self.assertTrue(rm.bootstrap_trust_state([legacy], self.state))
+        evidence = self.legacy()
+        self.assertTrue(rm.bootstrap_trust_state(evidence, self.state))
         value = rm.read_trust_state(self.state)
         self.assertEqual(value['sequence'], 0)
         self.assertEqual(value['bootstrap'], rm.BOOTSTRAP_MARKER)
         self.assertFalse(value['authenticated'])
-        self.assertFalse(rm.bootstrap_trust_state([legacy], self.state))
+        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state))
         # A later authenticated floor is never replaced by a bootstrap.
         signed = manifest(sequence=5)
         rm.advance_trust_state(signed, rm.check_sequence(signed, rm.read_trust_state(self.state)),
                                self.state)
-        self.assertFalse(rm.bootstrap_trust_state([legacy], self.state))
+        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state))
         self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
 
     def test_concurrent_bootstrap_creates_one_state(self):
-        legacy = self.root / 'legacy.json'
-        legacy.write_text('{}')
+        evidence = self.legacy()
         results = []
         def attempt():
             try:
-                results.append(rm.bootstrap_trust_state([legacy], self.state))
+                results.append(rm.bootstrap_trust_state(evidence, self.state))
             except rm.TrustStateError:
                 results.append(False)
         threads = [threading.Thread(target=attempt) for _ in range(4)]

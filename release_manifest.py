@@ -32,6 +32,8 @@ MAX_SIGNATURE = 16 * 1024
 MAX_KEY = 32 * 1024
 MAX_SEQUENCE = 10 ** 9
 BOOTSTRAP_MARKER = 'legacy-unsigned-migration'
+UNSIGNED_MAX_VERSION = '1.10.3'
+MIGRATION_CONTEXTS = ('portable-migration', 'native-migration')
 MAX_ARTIFACT = 4 * 1024 ** 3
 FAMILIES = ('arch', 'debian', 'fedora', 'portable')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -307,7 +309,7 @@ def read_trust_state(path=None):
 def _validate_trust_state(value):
     """Enforce exactly two states: bootstrap pending or authenticated."""
     allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
-               'bootstrap', 'authenticated'}
+               'bootstrap', 'authenticated', 'legacy_version', 'migration_context'}
     if (not isinstance(value, dict) or value.get('schema') != 1
             or not _is_int(value.get('sequence')) or value['sequence'] < 0
             or not isinstance(value.get('manifest_sha256'), str)
@@ -316,15 +318,21 @@ def _validate_trust_state(value):
         raise TrustStateError('Trust state is invalid; it was preserved. Recovery is required.')
     sequence, digest, release = value['sequence'], value['manifest_sha256'], value['release']
     if sequence == 0:
+        legacy = value.get('legacy_version', '')
+        context = value.get('migration_context', '')
         if not (digest == '' and release == ''
                 and value.get('bootstrap') == BOOTSTRAP_MARKER
-                and value.get('authenticated') is False):
+                and value.get('authenticated') is False
+                and isinstance(legacy, str) and VERSION.fullmatch(legacy)
+                and _version_tuple(legacy) <= _version_tuple(UNSIGNED_MAX_VERSION)
+                and context in MIGRATION_CONTEXTS):
             raise TrustStateError(
                 'Zero-sequence trust state must be the explicit unauthenticated legacy bootstrap; '
                 'it was preserved. Recovery is required.')
     else:
         if (not SHA256.fullmatch(digest) or not VERSION.fullmatch(release)
-                or 'bootstrap' in value or value.get('authenticated') is False):
+                or 'bootstrap' in value or value.get('authenticated') is False
+                or 'legacy_version' in value or 'migration_context' in value):
             raise TrustStateError(
                 'Authenticated trust state is inconsistent; it was preserved. Recovery is required.')
 
@@ -378,6 +386,53 @@ def advance_trust_state(manifest, digest, path=None):
 
 
 
+def _version_tuple(value):
+    return tuple(map(int, value.split('.')))
+
+
+def validate_legacy_evidence(evidence):
+    """Prove this is a pre-replacement unsigned-era installation.
+
+    Existence alone is not enough: the recorded installed version, transaction
+    context, path containment and file ownership must all agree.
+    """
+    if not isinstance(evidence, dict):
+        raise TrustStateError('Legacy migration evidence is incomplete; refusing to initialize trust state.')
+    version = evidence.get('installed_version', '')
+    context = evidence.get('transaction_context', '')
+    if (not isinstance(version, str) or not VERSION.fullmatch(version)
+            or _version_tuple(version) > _version_tuple(UNSIGNED_MAX_VERSION)):
+        raise TrustStateError(
+            'Legacy bootstrap is only valid for an unsigned-era installation (<= '
+            + UNSIGNED_MAX_VERSION + ').')
+    if context not in MIGRATION_CONTEXTS:
+        raise TrustStateError('Legacy migration context is missing or unknown.')
+    required = {'launcher': True, 'registry': True,
+                'deployment': context == 'portable-migration'}
+    for name, must_exist in required.items():
+        value = evidence.get(name, '')
+        path = Path(value) if isinstance(value, str) and value else None
+        if path is None or not path.is_absolute():
+            raise TrustStateError(f'Legacy {name} evidence is missing or not an absolute path.')
+        if not must_exist and not path.exists():
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise TrustStateError(f'Legacy {name} evidence is not a regular file: {path}')
+        try:
+            info = path.stat()
+        except OSError as error:
+            raise TrustStateError(f'Legacy {name} evidence is unreadable: {error}') from error
+        owners = (0, os.geteuid()) if context == 'native-migration' else (os.geteuid(),)
+        if info.st_uid not in owners:
+            raise TrustStateError(f'Legacy {name} is not owned by the expected account: {path}')
+        if name == 'launcher':
+            if not os.access(path, os.X_OK):
+                raise TrustStateError('Legacy launcher is not executable.')
+            if path.parent not in (Path('/usr/bin'), Path.home() / '.local/bin'):
+                raise TrustStateError('Legacy launcher is not in a supported location: ' + str(path))
+    return {'installed_version': version, 'transaction_context': context}
+
+
 def bootstrap_trust_state(legacy_evidence, path=None):
     """Create the explicit zero floor for a verified legacy migration only.
 
@@ -387,11 +442,8 @@ def bootstrap_trust_state(legacy_evidence, path=None):
     Existing state is never overwritten and missing state is never recreated
     by normal registration.
     """
+    verified = validate_legacy_evidence(legacy_evidence)
     path = Path(path) if path is not None else trust_state_path()
-    evidence = [Path(item) for item in legacy_evidence]
-    if not evidence or not all(item.exists() and not item.is_symlink() for item in evidence):
-        raise TrustStateError(
-            'Legacy migration evidence is incomplete; refusing to initialize trust state.')
     if path.exists() or path.is_symlink():
         return False
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -403,7 +455,9 @@ def bootstrap_trust_state(legacy_evidence, path=None):
                 return False
             value = {'schema': 1, 'sequence': 0, 'manifest_sha256': '',
                      'release': '', 'bootstrap': BOOTSTRAP_MARKER,
-                     'authenticated': False}
+                     'authenticated': False,
+                     'legacy_version': verified['installed_version'],
+                     'migration_context': verified['transaction_context']}
             temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:

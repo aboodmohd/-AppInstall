@@ -156,7 +156,8 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         (state / 'appinstall').mkdir(parents=True)
         (state / 'appinstall/trust-state.json').write_text(json.dumps(
             {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
-             'bootstrap': 'legacy-unsigned-migration', 'authenticated': False}))
+             'bootstrap': 'legacy-unsigned-migration', 'authenticated': False,
+             'legacy_version': '1.10.3', 'migration_context': 'portable-migration'}))
         self.assert_parity(directory, state, True)
 
     def test_authenticated_state_with_bootstrap_fields_is_refused_by_both(self):
