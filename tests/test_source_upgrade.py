@@ -20,6 +20,27 @@ MIME = "application/vnd.flatpak"
 
 
 class SourceUpgradeSmokeTests(unittest.TestCase):
+    def test_source_replacement_refuses_marker_without_trust_floor(self):
+        self.register()
+        launcher = self.home / ".local/bin/abood-appinstall"
+        legacy = launcher.read_bytes().replace(b'VERSION="1.10.3"', b'VERSION="1.10.2"', 1)
+        self.assertNotEqual(legacy, launcher.read_bytes())
+        launcher.write_bytes(legacy)
+        trust = self.home / "state/appinstall"
+        trust.mkdir(parents=True, exist_ok=True)
+        marker = trust / "security-era.json"
+        marker.write_text('{"schema":1,"era":1,"policy":"signed-updates"}')
+        deployment = (self.state / "deployment.json").read_bytes()
+        result = subprocess.run(
+            [sys.executable, str(REGISTER)], env=self.env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("recovery is required", result.stderr)
+        self.assertEqual(launcher.read_bytes(), legacy)
+        self.assertEqual((self.state / "deployment.json").read_bytes(), deployment)
+        self.assertFalse((trust / "trust-state.json").exists())
+
     def test_legacy_portable_uninstaller_blocks_overlay(self):
         # v1.9.0's uninstaller dispatches into the shared AppInstall data
         # directory. Replacing that module would change what the old command removes.

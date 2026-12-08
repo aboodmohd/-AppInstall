@@ -220,6 +220,15 @@ def quoted(p):
 # The metadata journal is recovered before reading MIME defaults, otherwise
 # we could reuse values from a partially applied previous attempt.
 with registration_transaction() as (transaction, container_guard):
+    if not uninstalling:
+        import release_manifest
+        floor = release_manifest.trust_state_path()
+        try:
+            if (release_manifest.read_security_era() is not None
+                    or os.path.lexists(floor)):
+                release_manifest.read_trust_state(floor)
+        except (OSError, release_manifest.TrustStateError) as error:
+            raise SystemExit('AppInstall source update stopped: ' + str(error)) from error
     legacy_uninstaller = bindir / 'appinstall-uninstall'
     if not uninstalling and record.is_file() and legacy_uninstaller.is_file():
         legacy_command = ('#!/bin/sh\nexec python3 ' +
