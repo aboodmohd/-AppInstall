@@ -73,6 +73,7 @@ if not uninstalling:
 # The source installer imports from the checkout; the installed uninstall
 # helper imports from the deployed user directory.
 from source_transaction import SourceTransaction, SourceTransactionError
+import release_manifest
 
 deployment = state / 'deployment.json'
 manager_files = [
@@ -369,6 +370,19 @@ with registration_transaction() as (transaction, container_guard):
         raise SystemExit(
             'AppInstall source registration failed: ' + str(error)
         ) from error
+    if not uninstalling:
+        # A fresh signed install records its trust floor only after the source
+        # transaction committed; it never replaces an existing floor.
+        evidence = release_manifest.authenticated_install_path()
+        if os.path.lexists(evidence):
+            incoming = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                                 (root / 'appinstall').read_bytes())[1].decode()
+            try:
+                release_manifest.initialize_authenticated_trust(evidence, incoming)
+            except release_manifest.TrustStateError as error:
+                raise SystemExit(
+                    'AppInstall authenticated install could not record its trust floor: '
+                    + str(error)) from error
 
 if uninstalling:
     cleanup_manager_directories()

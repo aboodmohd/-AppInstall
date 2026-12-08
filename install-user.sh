@@ -1,6 +1,30 @@
 #!/usr/bin/env bash
 set -eu
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+
+# Signed fresh-install trust. The production public key is installed by the
+# owner after approval; empty means "not configured" and verification refuses.
+# There is no environment or configuration bypass.
+RELEASE_FINGERPRINT=''
+RELEASE_PUBLIC_KEY=''
+
+manifest='' signature='' archive=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --release-manifest) manifest=${2:-}; shift ;;
+    --release-signature) signature=${2:-}; shift ;;
+    --release-archive) archive=${2:-}; shift ;;
+    *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ -n "$manifest" ] || [ -n "$signature" ] || [ -n "$archive" ]; then
+  if [ -z "$manifest" ] || [ -z "$signature" ] || [ -z "$archive" ]; then
+    printf '%s\n' '--release-manifest, --release-signature and --release-archive must be used together.' >&2
+    exit 2
+  fi
+fi
+
 if ! command -v python3 >/dev/null; then
   echo 'Python 3 is required for desktop registration.' >&2
   exit 1
@@ -46,6 +70,165 @@ fi
 if ! python3 -c 'import PySide6.QtQml, PySide6.QtQuick' >/dev/null 2>&1; then
   echo 'Discover Apps requires Python PySide6 and Qt Quick from your distribution.' >&2
   echo 'Install those dependencies if you want the full v1.7.0 manager UI.' >&2
+fi
+
+if [ -n "$manifest" ]; then
+  state_root="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall"
+  launcher="$HOME/.local/bin/abood-appinstall"
+  existing="" incoming=""
+  incoming=$(sed -n 's/^VERSION="\([0-9][0-9.]*\)"$/\1/p' "$here/appinstall" | head -n1) || incoming=""
+  if [ -e "$launcher" ] || [ -L "$launcher" ]; then
+    existing=$(sed -n 's/^VERSION="\([0-9][0-9.]*\)"$/\1/p' "$launcher" 2>/dev/null | head -n1) || existing=""
+  fi
+  if [ -n "$existing" ] && [ -e "$state_root/trust-state.json" ]; then
+    printf '%s\n' "AppInstall $existing is already installed; use its signed updater to change it." >&2
+    exit 2
+  fi
+  if [ -n "$existing" ] && [ "$existing" != "$incoming" ]; then
+    printf '%s\n' "AppInstall $existing exists without a trust floor; automatic bootstrap is refused. Use its signed updater or seek support." >&2
+    exit 2
+  fi
+  if [ -n "$existing" ] && [ ! -e "$state_root/authenticated-install.json" ]; then
+    printf '%s\n' "AppInstall $existing exists without a trust floor; automatic bootstrap is refused. Use its signed updater or seek support." >&2
+    exit 2
+  fi
+  python3 - "$manifest" "$signature" "$archive" "$here" "$state_root" "$RELEASE_FINGERPRINT" "$RELEASE_PUBLIC_KEY" <<'TRUST'
+import hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+manifest_path, signature_path, archive_path = (Path(value) for value in sys.argv[1:4])
+source, state_root = Path(sys.argv[4]), Path(sys.argv[5])
+fingerprint, public_key = sys.argv[6], sys.argv[7]
+MAX_MANIFEST, MAX_ARCHIVE = 64 * 1024, 100 * 1024 * 1024
+FAMILIES = {'arch', 'debian', 'fedora', 'portable'}
+
+def fail(message):
+    print('Fresh install verification failed: ' + message, file=sys.stderr)
+    sys.exit(3)
+
+def check(value, message):
+    if not value:
+        fail(message)
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        check(key not in result, 'duplicate manifest key')
+        result[key] = value
+    return result
+
+check(fingerprint and re.fullmatch(r'[0-9A-F]{40}', fingerprint), 'no pinned release key is configured')
+check(public_key and 'BEGIN PGP PUBLIC KEY BLOCK' in public_key and 'PRIVATE KEY' not in public_key,
+      'no pinned release public key is configured')
+for path in (manifest_path, signature_path, archive_path):
+    check(path.is_file() and not path.is_symlink(), 'signed install input is missing: ' + path.name)
+check(manifest_path.stat().st_size <= MAX_MANIFEST, 'manifest exceeds the size limit')
+check(0 < archive_path.stat().st_size <= MAX_ARCHIVE, 'archive size is invalid')
+for tool in ('gpg', 'gpgv'):
+    check(shutil.which(tool), tool + ' is required to verify releases')
+with tempfile.TemporaryDirectory() as folder:
+    home = Path(folder)
+    home.chmod(0o700)
+    env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+    imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                              input=public_key.encode(), env=env, capture_output=True)
+    check(imported.returncode == 0, 'the pinned public key could not be loaded')
+    listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                             env=env, capture_output=True, text=True).stdout
+    check(fingerprint in listing, 'the pinned key fingerprint does not match')
+    result = subprocess.run(['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+                             str(signature_path), str(manifest_path)],
+                            env=env, capture_output=True, text=True)
+    status = result.stdout
+    valid = [line.split()[11] for line in status.splitlines()
+             if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
+    check(result.returncode == 0 and valid == [fingerprint]
+          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
+          and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status,
+          'signature is missing, invalid, expired, revoked or from another key')
+raw = manifest_path.read_bytes()
+try:
+    manifest = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs)
+except (ValueError, UnicodeError):
+    fail('manifest is not valid UTF-8 JSON')
+required = {'schema', 'product', 'repository', 'release', 'tag', 'channel', 'sequence',
+            'published_at', 'source_commit', 'next_key', 'artifacts'}
+check(isinstance(manifest, dict) and set(manifest) == required, 'manifest fields are invalid')
+check(type(manifest['schema']) is int and manifest['schema'] == 1, 'unsupported manifest schema')
+check(manifest['product'] == 'abood-appinstall'
+      and manifest['repository'] == 'https://github.com/aboodmohd/-AppInstall'
+      and manifest['channel'] == 'stable', 'manifest is for another product, repository or channel')
+check(isinstance(manifest['release'], str)
+      and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest['release']), 'invalid release version')
+check(manifest['tag'] == 'v' + manifest['release'], 'manifest tag does not match its release')
+check(type(manifest['sequence']) is int and manifest['sequence'] >= 1, 'invalid release sequence')
+check(isinstance(manifest['source_commit'], str)
+      and re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit']), 'invalid source commit')
+check(manifest['next_key'] is None or (isinstance(manifest['next_key'], str)
+      and len(manifest['next_key']) <= 32768 and 'PRIVATE KEY' not in manifest['next_key']),
+      'invalid next key')
+artifacts = manifest['artifacts']
+check(isinstance(artifacts, list) and len(artifacts) == 4, 'manifest must describe four artifacts')
+seen_families, seen_names = set(), set()
+for item in artifacts:
+    check(isinstance(item, dict) and set(item) == {'family', 'name', 'size', 'sha256'},
+          'artifact fields are invalid')
+    check(item['family'] in FAMILIES and item['family'] not in seen_families,
+          'artifact family is repeated or invalid')
+    check(isinstance(item['name'], str)
+          and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~-]{0,199}', item['name'])
+          and item['name'] not in seen_names, 'artifact name is unsafe or duplicated')
+    check(type(item['size']) is int and 0 < item['size'] <= 4 * 1024 ** 3,
+          'artifact size is invalid')
+    check(isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']),
+          'artifact hash is invalid')
+    seen_families.add(item['family'])
+    seen_names.add(item['name'])
+check(seen_families == FAMILIES, 'artifact families are incomplete')
+portable = next(item for item in artifacts if item['family'] == 'portable')
+check(portable['name'] == archive_path.name, 'archive name does not match the signed manifest')
+check(portable['size'] == archive_path.stat().st_size, 'archive size does not match the signed manifest')
+digest = hashlib.sha256()
+with archive_path.open('rb') as stream:
+    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        digest.update(chunk)
+check(digest.hexdigest() == portable['sha256'], 'archive SHA-256 does not match the signed manifest')
+match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$', (source / 'appinstall').read_bytes())
+check(match and match[1].decode() == manifest['release'],
+      'release identity does not match this AppInstall version')
+canonical = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
+evidence = {
+    'schema': 1, 'authenticated': True,
+    'sequence': manifest['sequence'],
+    'manifest_sha256': hashlib.sha256(canonical).hexdigest(),
+    'release': manifest['release'], 'tag': manifest['tag'],
+    'source_commit': manifest['source_commit'],
+    'archive': {'name': portable['name'], 'size': portable['size'], 'sha256': portable['sha256']},
+}
+state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+target = state_root / 'authenticated-install.json'
+if os.path.lexists(target):
+    current = json.loads(target.read_text(encoding='utf-8'))
+    check(current == evidence, 'different authenticated install evidence already exists')
+else:
+    fd, temporary = tempfile.mkstemp(prefix='.authenticated-install-', dir=state_root)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(evidence, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    directory = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+print('Authenticated install evidence recorded: v' + evidence['release'] +
+      ' sequence ' + str(evidence['sequence']))
+TRUST
 fi
 
 exec python3 "$here/integration.py"

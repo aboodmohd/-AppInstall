@@ -555,6 +555,84 @@ def _version_tuple(value):
     return tuple(map(int, value.split('.')))
 
 
+def authenticated_install_path():
+    return trust_state_path().parent / 'authenticated-install.json'
+
+
+def initialize_authenticated_trust(evidence_path=None, installed_version=None,
+                                   path=None, era_path=None):
+    """Initialize the floor from a verified fresh-install transaction.
+
+    Unlike the legacy bootstrap, this evidence is authenticated: it was written
+    only after a signed manifest, its signature and the archive size/SHA-256
+    were verified before installation. It never replaces an existing floor or
+    marker and never accepts sequence zero.
+    """
+    evidence_path = (Path(evidence_path) if evidence_path is not None
+                     else authenticated_install_path())
+    if not os.path.lexists(evidence_path):
+        return False
+    path = Path(path) if path is not None else trust_state_path()
+    if evidence_path.is_symlink() or not evidence_path.is_file():
+        raise TrustStateError('Authenticated install evidence is not a regular file.')
+    if evidence_path.stat().st_uid != os.geteuid() or evidence_path.stat().st_mode & 0o077:
+        raise TrustStateError('Authenticated install evidence has unsafe ownership or mode.')
+    try:
+        value = json.loads(evidence_path.read_text(encoding='utf-8'),
+                           object_pairs_hook=_reject_duplicates)
+    except (OSError, ValueError) as error:
+        raise TrustStateError('Authenticated install evidence is corrupt: ' + str(error)) from error
+    keys = {'schema', 'authenticated', 'sequence', 'manifest_sha256', 'release',
+            'tag', 'source_commit', 'archive'}
+    if (not isinstance(value, dict) or set(value) != keys
+            or value.get('schema') != 1 or value.get('authenticated') is not True
+            or not _is_int(value.get('sequence')) or value['sequence'] < 1
+            or not isinstance(value.get('manifest_sha256'), str)
+            or not SHA256.fullmatch(value['manifest_sha256'])
+            or not isinstance(value.get('release'), str)
+            or not VERSION.fullmatch(value['release'])
+            or value.get('tag') != 'v' + value['release']
+            or not isinstance(value.get('source_commit'), str)
+            or not COMMIT.fullmatch(value['source_commit'])
+            or not isinstance(value.get('archive'), dict)
+            or set(value['archive']) != {'name', 'size', 'sha256'}
+            or not isinstance(value['archive']['name'], str)
+            or not SAFE_NAME.fullmatch(value['archive']['name'])
+            or not _is_int(value['archive']['size']) or value['archive']['size'] < 1
+            or not isinstance(value['archive']['sha256'], str)
+            or not SHA256.fullmatch(value['archive']['sha256'])):
+        raise TrustStateError('Authenticated install evidence is invalid; it was preserved.')
+    if installed_version is not None and value['release'] != installed_version:
+        raise TrustStateError(
+            'Authenticated install evidence does not describe the installed release.')
+    era = Path(era_path) if era_path is not None else security_era_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (path.parent / '.trust-state.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            if os.path.lexists(path) or read_security_era(era) is not None:
+                return False
+            floor = {'schema': 1, 'sequence': value['sequence'],
+                     'manifest_sha256': value['manifest_sha256'],
+                     'release': value['release']}
+            temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+                json.dump(floor, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            _write_security_era(era)
+            return True
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def validate_legacy_evidence(evidence):
     """Prove this is a pre-replacement unsigned-era installation.
 
