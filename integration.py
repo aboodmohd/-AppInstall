@@ -216,18 +216,50 @@ def quoted(p):
         return str(p)
     return '"' + str(p).replace('\\', '\\\\\\\\').replace('"', '\\\\\\"').replace('`', '\\\\\\`').replace('$', '\\\\\\$').replace('%', '%%') + '"'
 
+def bootstrap_portable_replacement():
+    """Capture the old portable identity while the source transaction is locked."""
+    from portable_update import installed_version
+    import release_manifest
+
+    launcher = bindir / 'abood-appinstall'
+    if not os.path.lexists(launcher):
+        return
+    old = installed_version(launcher)
+    incoming = installed_version(root / 'appinstall')
+    if tuple(map(int, incoming.split('.'))) <= tuple(map(int, old.split('.'))):
+        return
+    registry = state / 'launchers.json'
+    evidence = {
+        'installed_version': old, 'transaction_context': 'portable-migration',
+        'launcher': str(launcher), 'registry': str(registry), 'deployment': str(deployment),
+    }
+    release_manifest.validate_legacy_evidence(evidence)
+    recorded = json.loads(deployment.read_text(encoding='utf-8'))
+    if (not isinstance(recorded, dict) or recorded.get('format') != 2
+            or not isinstance(recorded.get('files'), dict)
+            or recorded['files'].get(str(launcher)) != hashlib.sha256(launcher.read_bytes()).hexdigest()):
+        raise release_manifest.TrustStateError('Legacy deployment does not match the installed launcher.')
+    if not isinstance(json.loads(registry.read_text(encoding='utf-8')), dict):
+        raise release_manifest.TrustStateError('Legacy launcher registry is not an object.')
+    if not release_manifest.bootstrap_trust_state(evidence):
+        release_manifest.read_trust_state()
+
+
 # Recovery and publication are serialized across two source installers.
 # The metadata journal is recovered before reading MIME defaults, otherwise
 # we could reuse values from a partially applied previous attempt.
 with registration_transaction() as (transaction, container_guard):
     if not uninstalling:
         import release_manifest
+        from portable_update import PortableUpdateError
         floor = release_manifest.trust_state_path()
         try:
             if (release_manifest.read_security_era() is not None
                     or os.path.lexists(floor)):
                 release_manifest.read_trust_state(floor)
-        except (OSError, release_manifest.TrustStateError) as error:
+            else:
+                bootstrap_portable_replacement()
+        except (OSError, ValueError, release_manifest.TrustStateError, PortableUpdateError) as error:
             raise SystemExit('AppInstall source update stopped: ' + str(error)) from error
     legacy_uninstaller = bindir / 'appinstall-uninstall'
     if not uninstalling and record.is_file() and legacy_uninstaller.is_file():

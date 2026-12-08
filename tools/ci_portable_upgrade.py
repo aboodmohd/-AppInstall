@@ -50,11 +50,14 @@ settings.write({
 })
 keep = state / "user-keep-data.txt"
 keep.write_text("user data must survive updates\n", encoding="utf-8")
+legacy_registry = state / "launchers.json"
+if not legacy_registry.exists():
+    legacy_registry.write_text("{}", encoding="utf-8")
 mime = config / "mimeapps.list"
 association = state / "associations.json"
 if not mime.is_file() or not association.is_file():
     raise AssertionError("Initial installation failed to record MIME associations")
-snapshot = {f: f.read_bytes() for f in (settings.settings_path(), keep, mime, association)}
+snapshot = {f: f.read_bytes() for f in (settings.settings_path(), keep, mime, association, legacy_registry)}
 
 
 def assert_preserved(expected_version):

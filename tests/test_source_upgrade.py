@@ -4,6 +4,7 @@ These tests use a disposable HOME/XDG tree. No system package or live user
 installation is touched.
 """
 import errno
+import hashlib
 import json
 import os
 import shlex
@@ -20,6 +21,40 @@ MIME = "application/vnd.flatpak"
 
 
 class SourceUpgradeSmokeTests(unittest.TestCase):
+    def prepare_legacy_portable_upgrade(self):
+        self.register()
+        launcher = self.home / ".local/bin/abood-appinstall"
+        legacy = launcher.read_bytes().replace(b'VERSION="1.10.3"', b'VERSION="1.10.2"', 1)
+        self.assertNotEqual(legacy, launcher.read_bytes())
+        launcher.write_bytes(legacy)
+        manifest = self.state / "deployment.json"
+        recorded = json.loads(manifest.read_text())
+        recorded["files"][str(launcher)] = hashlib.sha256(legacy).hexdigest()
+        manifest.write_text(json.dumps(recorded))
+        return launcher, legacy
+
+    def test_portable_migration_requires_preexisting_legacy_registry(self):
+        launcher, legacy = self.prepare_legacy_portable_upgrade()
+        result = subprocess.run(
+            [sys.executable, str(REGISTER)], env=self.env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("registry evidence", result.stderr)
+        self.assertEqual(launcher.read_bytes(), legacy)
+        self.assertFalse((self.home / "state/appinstall/trust-state.json").exists())
+
+    def test_portable_migration_bootstraps_only_the_unauthenticated_floor(self):
+        launcher, legacy = self.prepare_legacy_portable_upgrade()
+        (self.state / "launchers.json").write_text("{}")
+        self.register()
+        self.assertNotEqual(launcher.read_bytes(), legacy)
+        trust = json.loads((self.home / "state/appinstall/trust-state.json").read_text())
+        self.assertEqual(trust["sequence"], 0)
+        self.assertFalse(trust["authenticated"])
+        self.assertEqual(trust["legacy_version"], "1.10.2")
+        self.assertEqual(trust["migration_context"], "portable-migration")
+
     def test_source_replacement_refuses_marker_without_trust_floor(self):
         self.register()
         launcher = self.home / ".local/bin/abood-appinstall"
