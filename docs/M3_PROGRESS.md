@@ -15,7 +15,7 @@ evidence is listed per item.
 | L4 strict two-state schema | Done | module + installer parity cases |
 | L4.1 legacy evidence validation | Done | version <= 1.10.3, context, containment, ownership, executability, portable deployment |
 | L4.1b symlinked-parent and path-escape refusal | Done | registry/deployment must resolve under `$XDG_DATA_HOME/appinstall`; no symlinked ancestors |
-| L4.2 security-era marker (Option 1) | Done | atomic, never overwritten, corrupt/symlink refused; marker without floor = recovery required |
+| L4.2 security-era marker (Option 1) | Done | atomic, never overwritten, corrupt/symlink refused; marker without floor = recovery required; bootstrap refuses marker-only state under the lock; installer parity |
 | L4.2 bootstrap integration in migration paths | Open | guarded import + pre-replacement evidence wiring |
 | L4.3 durable evidence before mutation | Open | |
 | L4.4 mandatory reconciliation before updates | Open | |

@@ -236,6 +236,34 @@ class SecurityEraTests(unittest.TestCase):
         self.assertIsNone(rm.read_security_era(self.era))
         self.assertEqual(rm.read_trust_state(self.state, self.era)['sequence'], 5)
 
+    def test_bootstrap_refuses_marker_without_floor(self):
+        rm.establish_security_era(self.era)
+        evidence = {'installed_version': '1.10.3', 'transaction_context': 'portable-migration',
+                    'launcher': str(self._launcher()), 'registry': str(self._file('registry')),
+                    'deployment': str(self._file('deployment'))}
+        with self.assertRaisesRegex(rm.TrustStateError, 'Recovery is required'):
+            rm.bootstrap_trust_state(evidence, self.state, self.era)
+        self.assertFalse(self.state.exists())
+
+    def test_corrupt_marker_is_not_ignored_when_a_floor_exists(self):
+        value = manifest(sequence=5)
+        rm.advance_trust_state(value, rm.check_sequence(value, rm.read_trust_state(self.state)),
+                               self.state)
+        self.era.parent.mkdir(parents=True, exist_ok=True)
+        self.era.write_text('{broken')
+        with self.assertRaisesRegex(rm.TrustStateError, 'corrupt'):
+            rm.read_trust_state(self.state, self.era)
+
+    def test_symlinked_ancestor_is_refused_before_the_marker_exists(self):
+        real = self.root / 'real'
+        real.mkdir()
+        linked = self.root / 'linked'
+        linked.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(rm.TrustStateError, 'symbolic link'):
+            rm.read_security_era(linked / 'security-era.json')
+        with self.assertRaisesRegex(rm.TrustStateError, 'symbolic link'):
+            rm.establish_security_era(linked / 'security-era.json')
+
     def test_concurrent_establishment_adopts_policy_once(self):
         results = []
         def attempt():

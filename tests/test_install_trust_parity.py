@@ -73,7 +73,8 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
             # The embedded verifier also enforces the floor; mirror the read.
             rm.check_sequence(rm.parse_manifest(
                 (directory / 'appinstall-release.json').read_bytes()),
-                rm.read_trust_state(state_home / 'appinstall/trust-state.json'))
+                rm.read_trust_state(state_home / 'appinstall/trust-state.json',
+                                    state_home / 'appinstall/security-era.json'))
             return True, ''
         except rm.ManifestError as error:
             return False, str(error)
@@ -171,6 +172,35 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
                          'release': '1.10.4', **extra}
                 (state / 'appinstall/trust-state.json').write_text(json.dumps(value))
                 self.assert_parity(directory, state, False)
+
+    def marker(self, state, text):
+        folder = state / 'appinstall'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'security-era.json').write_text(text)
+
+    def test_marker_without_floor_is_refused_by_both(self):
+        directory, _ = self.case('marker-no-floor')
+        state = self.root / 'state-marker-no-floor'
+        self.marker(state, json.dumps({'schema': 1, 'era': 1, 'policy': 'signed-updates'}))
+        self.assert_parity(directory, state, False)
+
+    def test_corrupt_marker_is_refused_by_both_even_with_a_floor(self):
+        directory, _ = self.case('marker-corrupt')
+        state = self.root / 'state-marker-corrupt'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 1, 'manifest_sha256': 'a' * 64, 'release': '1.10.4'}))
+        self.marker(state, '{broken')
+        self.assert_parity(directory, state, False)
+
+    def test_valid_marker_with_matching_floor_is_accepted_by_both(self):
+        directory, _ = self.case('marker-valid')
+        state = self.root / 'state-marker-valid'
+        (state / 'appinstall').mkdir(parents=True)
+        (state / 'appinstall/trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': 1, 'manifest_sha256': 'a' * 64, 'release': '1.10.4'}))
+        self.marker(state, json.dumps({'schema': 1, 'era': 1, 'policy': 'signed-updates'}))
+        self.assert_parity(directory, state, True)
 
     def test_invalid_state_is_refused_by_both(self):
         directory, _ = self.case('invalidstate')

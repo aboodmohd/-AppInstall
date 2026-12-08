@@ -280,6 +280,9 @@ def security_era_path():
 def read_security_era(path=None):
     """Return the validated marker, or None when it was never established."""
     path = Path(path) if path is not None else security_era_path()
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise TrustStateError('Security-era marker path crosses a symbolic link.')
     if not path.exists():
         if path.is_symlink():
             raise TrustStateError('Security-era marker is a symbolic link; refusing it.')
@@ -357,7 +360,8 @@ def _other_state_present(state_dir):
 def read_trust_state(path=None, era_path=None):
     """Return the floor, refusing to reset established protection to zero."""
     path = Path(path) if path is not None else trust_state_path()
-    if not path.is_file() and read_security_era(era_path) is not None:
+    marker = read_security_era(era_path)
+    if not path.is_file() and marker is not None:
         raise TrustStateError(
             'Trust state is missing although the signed-update security era is established. '
             'Protection is not silently reset; recovery is required.')
@@ -536,6 +540,11 @@ def bootstrap_trust_state(legacy_evidence, path=None, era_path=None):
         try:
             if path.exists() or path.is_symlink():
                 return False
+            era = Path(era_path) if era_path is not None else security_era_path()
+            if read_security_era(era) is not None:
+                raise TrustStateError(
+                    'Security-era marker exists without a trust floor; refusing to bootstrap. '
+                    'Recovery is required.')
             value = {'schema': 1, 'sequence': 0, 'manifest_sha256': '',
                      'release': '', 'bootstrap': BOOTSTRAP_MARKER,
                      'authenticated': False,
@@ -555,7 +564,6 @@ def bootstrap_trust_state(legacy_evidence, path=None, era_path=None):
                 os.close(directory)
             # Marker last: an interruption leaves authenticated state without a
             # marker (repairable), never a marker without a floor (blocks).
-            era = Path(era_path) if era_path is not None else security_era_path()
             if read_security_era(era) is None:
                 _write_security_era(era)
             return True

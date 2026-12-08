@@ -90,6 +90,8 @@ def read_state(path):
         check(not path.is_symlink(), 'trust state is a symbolic link')
         data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
         names = ('launchers.json', 'deployment.json', 'containers', 'launchers', 'launcher-backups')
+        check(marker is None,
+              'trust state is missing although the signed-update security era is established')
         check(not any((folder / n).exists() for folder in (path.parent, data) for n in names),
               'trust state is missing although AppInstall state exists; not resetting')
         return {'sequence': 0, 'manifest_sha256': '', 'release': ''}
@@ -123,6 +125,35 @@ def read_state(path):
     return value
 
 state_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall/trust-state.json'
+era_path = state_path.parent / 'security-era.json'
+
+
+def read_era():
+    if not era_path.exists():
+        check(not era_path.is_symlink(), 'security-era marker is a symbolic link')
+        return None
+    check(not era_path.is_symlink() and era_path.is_file(), 'security-era marker is not a regular file')
+    try:
+        value = json.loads(era_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        fail('security-era marker is corrupt; it was preserved')
+    check(isinstance(value, dict) and set(value) == {'schema', 'era', 'policy'}
+          and value.get('schema') == 1 and value.get('era') == 1
+          and value.get('policy') == 'signed-updates',
+          'security-era marker is invalid; it was preserved')
+    return value
+
+
+def write_era():
+    value = {'schema': 1, 'era': 1, 'policy': 'signed-updates'}
+    temporary = era_path.with_name('.' + era_path.name + '.' + os.urandom(8).hex() + '.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, era_path)
+marker = read_era()
 if mode == 'advance':
     pending = json.loads((directory / 'trust-advance.json').read_text(encoding='utf-8'))
     state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -141,6 +172,8 @@ if mode == 'advance':
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, state_path)
+            if read_era() is None:
+                write_era()
             directory = os.open(state_path.parent, os.O_RDONLY)
             try:
                 os.fsync(directory)
