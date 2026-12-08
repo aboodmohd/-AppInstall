@@ -216,6 +216,8 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         "v" + next_version, installation, release, downloader=download
     ) == "v" + next_version
     assert_preserved(next_version)
+    pending = updater.release_manifest.trust_state_path().parent / "portable-update-pending"
+    assert not pending.exists(), "Successful update left a pending trust record"
     print(f"PASS: verified real source transaction {start_version} -> {next_version}")
 
     bad = archive_for(fault_version, fixtures, inject_failure=True)
@@ -231,6 +233,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     else:
         raise AssertionError("Injected filesystem publication failure must propagate")
     assert_preserved(next_version)
+    assert not pending.exists(), "Verified rollback left a pending trust record"
     print("PASS: partial multi-file update rolled back with settings/MIME preserved")
 
 print("PASS: portable source upgrade/rollback on this disposable Linux image")

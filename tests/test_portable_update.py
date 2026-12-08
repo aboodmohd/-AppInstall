@@ -242,6 +242,12 @@ class PortableInstallTests(unittest.TestCase):
         real_run = subprocess.run
         def run(cmd, **kwargs):
             if len(cmd) > 1 and str(cmd[1]).endswith("integration.py"):
+                pending = portable.release_manifest.trust_state_path().parent / "portable-update-pending"
+                self.assertEqual((pending / manifest_file.name).read_bytes(), signed)
+                self.assertEqual((pending / signature_file.name).read_bytes(), signature)
+                self.assertEqual((pending / "SHA256SUMS").read_bytes(), sums)
+                self.assertEqual((pending / filename).read_bytes(), content)
+                self.assertFalse(portable.release_manifest.trust_state_path().exists())
                 (self.bin / "abood-appinstall").write_bytes(launcher("1.8.1"))
                 return type("Result", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
             return real_run(cmd, **kwargs)
@@ -258,6 +264,9 @@ class PortableInstallTests(unittest.TestCase):
              patch.object(portable.release_manifest, "KEY_FINGERPRINT", fingerprint):
             self.assertEqual(portable.apply_update("v1.8.1", current, release, downloader),
                              "v1.8.1")
+        state_path = portable.release_manifest.trust_state_path()
+        self.assertFalse((state_path.parent / "portable-update-pending").exists())
+        self.assertEqual(json.loads(state_path.read_text())["sequence"], 10)
 
     def test_bad_digest_or_tag_cannot_call_install(self):
         release = portable.parse_release(stable())
