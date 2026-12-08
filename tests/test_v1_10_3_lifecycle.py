@@ -494,9 +494,11 @@ class ReleaseMetadataTests(unittest.TestCase):
         appinstall = (ROOT / 'appinstall').read_text()
         pkgbuild = (ROOT / 'PKGBUILD').read_text()
         notes = (ROOT / 'RELEASE_NOTES.md').read_text()
-        self.assertIn('VERSION="1.10.3"', appinstall)
-        self.assertIn('pkgver=1.10.3', pkgbuild)
-        self.assertIn('# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup (published stable release)', notes)
+        import re
+        version = re.search(r'^VERSION="([^"]+)"', appinstall, re.M).group(1)
+        self.assertIn(f'pkgver={version}', pkgbuild)
+        self.assertIn(f'# AppInstall v{version} —', notes)
+        self.assertIn('(published stable release)', notes)
         section = notes.split('## Previous release notes', 1)[0]
         self.assertNotIn('Unpublished development candidate', section.lower())
         self.assertNotIn('release candidate)', section.lower())

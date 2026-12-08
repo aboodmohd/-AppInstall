@@ -24,7 +24,9 @@ class SourceUpgradeSmokeTests(unittest.TestCase):
     def prepare_legacy_portable_upgrade(self):
         self.register()
         launcher = self.home / ".local/bin/abood-appinstall"
-        legacy = launcher.read_bytes().replace(b'VERSION="1.10.3"', b'VERSION="1.10.2"', 1)
+        current = launcher.read_text().split('VERSION="', 1)[1].split('"', 1)[0]
+        legacy = launcher.read_bytes().replace(
+            ('VERSION="' + current + '"').encode(), b'VERSION="1.10.2"', 1)
         self.assertNotEqual(legacy, launcher.read_bytes())
         launcher.write_bytes(legacy)
         manifest = self.state / "deployment.json"
@@ -91,7 +93,9 @@ runpy.run_path(sys.argv[1], run_name='__main__')
     def test_source_replacement_refuses_marker_without_trust_floor(self):
         self.register()
         launcher = self.home / ".local/bin/abood-appinstall"
-        legacy = launcher.read_bytes().replace(b'VERSION="1.10.3"', b'VERSION="1.10.2"', 1)
+        current = launcher.read_text().split('VERSION="', 1)[1].split('"', 1)[0]
+        legacy = launcher.read_bytes().replace(
+            ('VERSION="' + current + '"').encode(), b'VERSION="1.10.2"', 1)
         self.assertNotEqual(legacy, launcher.read_bytes())
         launcher.write_bytes(legacy)
         trust = self.home / "state/appinstall"
