@@ -163,18 +163,9 @@ def registry():
         return {}
 
 
-def recover_registry_from_backups():
-    """Rebuild lost records from preserved launcher metadata and backups.
-
-    Detached launchers keep X-AppInstall-LaunchID and the original text is
-    stored in the private backup at install time, so a missing registry need
-    not abandon them. Only AppInstall-marked launchers are considered.
-    """
+def _marked_standalone_entries():
     root = Path(os.environ.get('XDG_DATA_HOME',
                                Path.home()/'.local/share'))/'applications'
-    if not root.is_dir():
-        return 0
-    recovered = 0
     for path in root.glob('*.desktop'):
         if path.is_symlink():
             continue
@@ -183,8 +174,19 @@ def recover_registry_from_backups():
         except (OSError, UnicodeError, configparser.Error):
             continue
         key = values.get('X-AppInstall-LaunchID', '')
-        if not key or key.startswith(('deb:', 'rpm:')):
-            continue
+        if key and not key.startswith(('deb:', 'rpm:')):
+            yield path, values, key
+
+
+def recover_registry_from_backups():
+    """Rebuild lost records from preserved launcher metadata and backups.
+
+    Detached launchers keep X-AppInstall-LaunchID and the original text is
+    stored in the private backup at install time, so a missing registry need
+    not abandon them. Only AppInstall-marked launchers are considered.
+    """
+    recovered = 0
+    for path, values, key in _marked_standalone_entries():
         backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
         if backup.is_file():
             original = backup.read_text()
@@ -887,6 +889,12 @@ def migrate_standalone_launchers():
     Only entries whose bytes still match our recorded hash are rewritten;
     user-customized entries are reported and left untouched.
     """
+    # A fresh package install must not create container state just to lock a
+    # no-op. Recheck any migration candidates under the normal operation lock.
+    root = data_root()
+    if (not any(os.path.lexists(root / name) for name in ('containers', 'launchers.json'))
+            and next(_marked_standalone_entries(), None) is None):
+        return dict(migrated=[], skipped=[])
     try:
         with container_operation_lock():
             return _migrate_standalone_launchers()

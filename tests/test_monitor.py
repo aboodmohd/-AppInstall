@@ -16,6 +16,14 @@ import diagnostics_core as core
 import runtime_probe as probe
 
 class MonitorTests(unittest.TestCase):
+    def test_fresh_standalone_migration_leaves_no_container_state(self):
+        apps = self.root/'data/applications'
+        apps.mkdir(parents=True)
+        (apps/'unrelated.desktop').write_text('[Desktop Entry]\nExec=/usr/bin/true\n')
+        result = m.migrate_standalone_launchers()
+        self.assertEqual(result, dict(migrated=[], skipped=[]))
+        self.assertFalse((m.data_root()/'containers').exists())
+
     def test_default_runtime_follows_isolated_data_home(self):
         with patch.dict(os.environ, {'APPINSTALL_APP_RUNTIME': ''}):
             self.assertEqual(m.application_runtime_root(), self.root/'data/appinstall-apps')
