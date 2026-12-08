@@ -327,9 +327,11 @@ class TrustStateTests(unittest.TestCase):
         if not launcher.exists():
             launcher.write_text('#!/bin/sh\n')
             launcher.chmod(0o755)
-        registry = self.root / 'launchers.json'
+        data = Path(os.environ['XDG_DATA_HOME']) / 'appinstall'
+        data.mkdir(parents=True, exist_ok=True)
+        registry = data / 'launchers.json'
         registry.write_text('{}')
-        deployment = self.root / 'deployment.json'
+        deployment = data / 'deployment.json'
         deployment.write_text('{}')
         return {'installed_version': version, 'transaction_context': context,
                 'launcher': str(launcher), 'registry': str(registry),
@@ -349,6 +351,23 @@ class TrustStateTests(unittest.TestCase):
             rm.bootstrap_trust_state(self.legacy(context='repair'), self.state)
         evidence = self.legacy()
         Path(evidence['deployment']).unlink()
+        with self.assertRaises(rm.TrustStateError):
+            rm.bootstrap_trust_state(evidence, self.state)
+
+    def test_bootstrap_refuses_evidence_outside_installation_roots(self):
+        evidence = self.legacy()
+        outside = self.root / 'elsewhere.json'
+        outside.write_text('{}')
+        evidence['registry'] = str(outside)
+        with self.assertRaisesRegex(rm.TrustStateError, 'expected AppInstall root'):
+            rm.bootstrap_trust_state(evidence, self.state)
+
+    def test_bootstrap_refuses_symlinked_parent_directory(self):
+        evidence = self.legacy()
+        real = Path(evidence['registry']).parent
+        linked = self.root / 'linked-data'
+        linked.symlink_to(real, target_is_directory=True)
+        evidence['registry'] = str(linked / 'launchers.json')
         with self.assertRaises(rm.TrustStateError):
             rm.bootstrap_trust_state(evidence, self.state)
 

@@ -14,6 +14,7 @@ evidence is listed per item.
 | L4 floor-lag outcome + retry | Done | distinct `TrustStateRecoveryRequired`; floor never lowered |
 | L4 strict two-state schema | Done | module + installer parity cases |
 | L4.1 legacy evidence validation | Done | version <= 1.10.3, context, containment, ownership, executability, portable deployment |
+| L4.1b symlinked-parent and path-escape refusal | Done | registry/deployment must resolve under `$XDG_DATA_HOME/appinstall`; no symlinked ancestors |
 | L4.2 bootstrap integration in migration paths | Open | |
 | L4.3 durable evidence before mutation | Open | |
 | L4.4 mandatory reconciliation before updates | Open | |

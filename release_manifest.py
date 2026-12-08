@@ -418,6 +418,15 @@ def validate_legacy_evidence(evidence):
             continue
         if path.is_symlink() or not path.is_file():
             raise TrustStateError(f'Legacy {name} evidence is not a regular file: {path}')
+        for parent in path.parents:
+            if parent.is_symlink():
+                raise TrustStateError(f'Legacy {name} path crosses a symbolic link: {parent}')
+        if name in ('registry', 'deployment'):
+            data_root = Path(os.environ.get(
+                'XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+            if not path.resolve().is_relative_to(data_root.resolve()):
+                raise TrustStateError(
+                    f'Legacy {name} is outside the expected AppInstall root: {path}')
         try:
             info = path.stat()
         except OSError as error:
