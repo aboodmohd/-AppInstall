@@ -42,17 +42,17 @@ jobs:
             debian)
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                bash python3 git tar gzip coreutils xdg-utils util-linux passwd
+                bash python3 git tar gzip coreutils xdg-utils util-linux passwd gnupg gpgv
               ;;
             fedora)
-              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils
+              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils gnupg2
               ;;
             arch)
               pacman -Syu --noconfirm
-              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow
+              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg
               ;;
             alpine)
-              apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow
+              apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow gnupg gpgv
               ;;
           esac
 
@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           version="$(cat /tmp/appinstall-expected-version)"
           useradd -m -s /bin/bash appinstall-test
-          cp tools/ci_portable_upgrade.py /tmp/appinstall-portable-check/ci_portable_upgrade.py
+          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/appinstall-portable-check/
           chown -R appinstall-test:appinstall-test /tmp/appinstall-portable-check
           runuser -u appinstall-test -- env \
             HOME=/home/appinstall-test \

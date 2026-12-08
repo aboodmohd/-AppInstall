@@ -11,9 +11,12 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
+
+from signed_release_fixture import NAMES, generate_key, manifest_for, sha256sums
 
 if len(sys.argv) != 2:
     raise SystemExit("Usage: ci_portable_upgrade.py <extracted-portable-source-directory>")
@@ -114,36 +117,28 @@ def archive_for(version, directory, inject_failure=False):
     return output
 
 
-def offline_release(archive, version, wrong_checksum=False):
-    """Use the actual published-release field parser; intercept transport only.
-
-    The signature policy itself is covered by genuine GPG tests in
-    tests/test_release_manifest.py and tests/test_portable_update.py; this
-    harness verifies the update/rollback flow, so it stubs the verifier.
-    """
+def offline_release(archive, version, sequence, key_home, wrong_checksum=False):
+    """Replay local transport while running genuine verification and trust writes."""
     tag = "v" + version
     filename = archive.name
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    artifacts = {"portable": archive}
+    for family, name in NAMES.items():
+        if family != "portable":
+            path = archive.parent / name.format(v=version)
+            path.write_text(f"Unused {family} test asset\n", encoding="utf-8")
+            artifacts[family] = path
+    metadata = manifest_for(version, artifacts, sequence)
+    manifest = sha256sums(metadata).encode()
     if wrong_checksum:
-        digest = "0" * 64
-    manifest = (digest + "  " + filename + "\n").encode()
-    signed = json.dumps({
-        "schema": 1, "product": "abood-appinstall",
-        "repository": "https://github.com/aboodmohd/-AppInstall",
-        "release": version, "tag": tag, "channel": "stable", "sequence": 100,
-        "published_at": "2026-12-07T00:00:00Z", "source_commit": "0" * 40,
-        "next_key": None,
-        "artifacts": [
-            {"family": "arch", "name": f"abood-appinstall-{version}-1-any.pkg.tar.zst", "size": 1, "sha256": "1" * 64},
-            {"family": "debian", "name": f"abood-appinstall_{version}-1_all.deb", "size": 1, "sha256": "2" * 64},
-            {"family": "fedora", "name": f"abood-appinstall-{version}-1.noarch.rpm", "size": 1, "sha256": "3" * 64},
-            {"family": "portable", "name": filename, "size": archive.stat().st_size, "sha256": digest},
-        ],
-    }, sort_keys=True).encode()
-    signature = b"TEST-ONLY SIGNATURE"
-    updater.release_manifest.verify_manifest = lambda *a, **k: json.loads(signed)
-    updater.release_manifest.check_sequence = lambda value: "test-digest"
-    updater.release_manifest.advance_trust_state = lambda *a, **k: None
+        manifest = manifest.replace(digest.encode(), b"0" * 64)
+    signed = json.dumps(metadata, sort_keys=True).encode()
+    signature = subprocess.run(
+        ["gpg", "--batch", "--armor", "--local-user", updater.release_manifest.KEY_FINGERPRINT,
+         "--detach-sign"],
+        input=signed, capture_output=True, check=True, timeout=30,
+        env=dict(os.environ, GNUPGHOME=str(key_home)),
+    ).stdout
     release = updater.parse_release({
         "tag_name": tag,
         "draft": False,
@@ -200,8 +195,12 @@ assert_preserved(start_version)
 
 with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     fixtures = Path(tmp)
+    key_home = fixtures / "gnupg"
+    fingerprint, public = generate_key(key_home)
+    updater.release_manifest.KEY_FINGERPRINT = fingerprint
+    updater.release_manifest.PUBLIC_KEY = public
     good = archive_for(next_version, fixtures)
-    release, download = offline_release(good, next_version, wrong_checksum=True)
+    release, download = offline_release(good, next_version, 100, key_home, wrong_checksum=True)
     try:
         updater.apply_update("v" + next_version, installation, release, downloader=download)
     except updater.PortableUpdateError:
@@ -211,17 +210,18 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     assert_preserved(start_version)
     print("PASS: wrong checksum refused with no source/user data changes")
 
-    release, download = offline_release(good, next_version)
+    release, download = offline_release(good, next_version, 100, key_home)
     assert updater.apply_update(
         "v" + next_version, installation, release, downloader=download
     ) == "v" + next_version
     assert_preserved(next_version)
+    assert updater.release_manifest.read_trust_state()["sequence"] == 100
     pending = updater.release_manifest.trust_state_path().parent / "portable-update-pending"
     assert not pending.exists(), "Successful update left a pending trust record"
     print(f"PASS: verified real source transaction {start_version} -> {next_version}")
 
     bad = archive_for(fault_version, fixtures, inject_failure=True)
-    release, download = offline_release(bad, fault_version)
+    release, download = offline_release(bad, fault_version, 101, key_home)
     installation = updater.require_user_install()
     assert installation[0] == next_version
     try:
@@ -233,6 +233,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     else:
         raise AssertionError("Injected filesystem publication failure must propagate")
     assert_preserved(next_version)
+    assert updater.release_manifest.read_trust_state()["sequence"] == 100
     assert not pending.exists(), "Verified rollback left a pending trust record"
     print("PASS: partial multi-file update rolled back with settings/MIME preserved")
 
