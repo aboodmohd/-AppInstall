@@ -237,9 +237,16 @@ def key_fingerprint(key_text):
         check(imported.returncode == 0, 'rotation key could not be imported')
         listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
                                  env=env, capture_output=True, text=True).stdout
-    found = [line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr')]
+    found, current_is_primary = [], False
+    for line in listing.splitlines():
+        if line.startswith('pub:'):
+            current_is_primary = True
+        elif line.startswith('sub:'):
+            current_is_primary = False
+        elif line.startswith('fpr:') and current_is_primary:
+            found.append(line.split(':')[9])
     check(len(found) == 1 and re.fullmatch(r'[0-9A-F]{40}', found[0]),
-          'rotation key must contain exactly one fingerprint')
+          'rotation key must contain exactly one primary fingerprint')
     return found[0]
 
 
@@ -263,8 +270,8 @@ def gpg_verify(manifest_file, signature_file, key_text, expected, label):
                                  str(signature_file), str(manifest_file)],
                                 env=env, capture_output=True, text=True)
         status = result.stdout
-        valid = [line.split()[2] for line in status.splitlines()
-                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        valid = [line.split()[11] for line in status.splitlines()
+                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
         if not (result.returncode == 0 and valid == [expected]
                 and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
                 and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status):
@@ -390,8 +397,14 @@ try:
     gpg_verify(manifest_path, signature_path, key_file.read_text(encoding='utf-8'),
                fingerprint, 'pinned release key')
 except ValueError as primary_error:
-    authorized_key = os.environ.get('APPINSTALL_AUTHORIZED_PUBLIC_KEY', '')
-    authorized_fingerprint = os.environ.get('APPINSTALL_AUTHORIZED_FINGERPRINT', '')
+    authorized_key, authorized_fingerprint = '', ''
+    if state_path.is_file() and not state_path.is_symlink():
+        try:
+            trusted = json.loads(state_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+            authorized_key = trusted.get('authorized_public_key', '')
+            authorized_fingerprint = trusted.get('authorized_fingerprint', '')
+        except (OSError, ValueError):
+            pass
     if not authorized_key or not authorized_fingerprint:
         fail(str(primary_error))
     gpg_verify(manifest_path, signature_path, authorized_key,
@@ -457,6 +470,8 @@ patterns = {
 match = re.fullmatch(patterns.get(family, r'(never)'), pkg)
 check(match and match.group(1) == manifest['release'] and int(match.group(2)) >= 1,
       'package identity does not match the signed manifest')
+check(sums_path.is_file() and not sums_path.is_symlink()
+      and sums_path.stat().st_size <= MAX_MANIFEST, 'SHA256SUMS is missing or too large')
 sums = []
 for line in sums_path.read_text(encoding='utf-8').splitlines():
     item = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
@@ -494,26 +509,7 @@ elif current.get('authorized_fingerprint'):
 print('Signed release verified: v' + manifest['release'] + ' sequence ' + str(manifest['sequence']))
 TRUST
 }
-load_trust_keys() {
-  local state="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/trust-state.json"
-  [[ -f "$state" && ! -L "$state" ]] || return 0
-  local values
-  values="$(python3 - "$state" <<'PY'
-import json, shlex, sys
-from pathlib import Path
-try:
-    value = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-except (OSError, ValueError):
-    raise SystemExit(0)
-if value.get('authorized_fingerprint') and value.get('authorized_public_key'):
-    print('APPINSTALL_AUTHORIZED_FINGERPRINT=' + shlex.quote(str(value['authorized_fingerprint'])))
-    print('APPINSTALL_AUTHORIZED_PUBLIC_KEY=' + shlex.quote(str(value['authorized_public_key'])))
-PY
-)" || return 0
-  [[ -z "$values" ]] || eval "export $values"
-}
-
-verify_signed_release() { load_trust_keys; _trust_python verify "$@"; }
+verify_signed_release() { _trust_python verify "$@"; }
 advance_signed_release() { _trust_python advance "$@"; }
 bootstrap_native_release() { _trust_python bootstrap-native "$1" "" "" "" "$2"; }
 stage_native_evidence() { _trust_python stage-native "$1" "$2" "" "" ""; }

@@ -305,6 +305,7 @@ def _publish_verified_update(installation, version, folder, evidence, authentica
         if os.path.lexists(pending):
             raise TrustStateRecoveryRequired(
                 "An earlier portable update has pending signed evidence; recovery is required.")
+        _bootstrap_legacy_floor_if_needed(installation)
         again, actual_launcher, actual_state = require_user_install()
         if (again != current or actual_launcher.resolve() != launcher.resolve()
                 or actual_state.resolve() != state.resolve()):
@@ -371,7 +372,7 @@ def apply_update(tag, installation, release, downloader=_fetch):
         if next_signature_bytes is not None:
             next_signature_file.write_bytes(next_signature_bytes)
             evidence_files.append(next_signature_file)
-        floor = _read_floor()
+        floor = _read_floor(allow_legacy_missing=True)
         try:
             authenticated = release_manifest.verify_manifest(
                 manifest_file, signature_file, sums_path=sums_file, tag=release_tag,
@@ -380,7 +381,7 @@ def apply_update(tag, installation, release, downloader=_fetch):
                 authorized_public_key=floor.get('authorized_public_key'),
                 authorized_fingerprint=floor.get('authorized_fingerprint'))
             verified_archive = release_manifest.artifact(authenticated, "portable")
-            trust_digest = release_manifest.check_sequence(authenticated)
+            trust_digest = release_manifest.check_sequence(authenticated, floor)
             next_fingerprint = (release_manifest.public_key_fingerprint(authenticated['next_key'])
                                 if authenticated.get('next_key') else None)
         except release_manifest.ManifestError as error:
@@ -399,15 +400,42 @@ def apply_update(tag, installation, release, downloader=_fetch):
     return release_tag
 
 
-def _read_floor():
+def _read_floor(allow_legacy_missing=False):
     try:
         return release_manifest.read_trust_state()
     except (OSError, release_manifest.TrustStateError) as error:
+        if allow_legacy_missing and not os.path.lexists(release_manifest.trust_state_path()):
+            try:
+                if release_manifest.read_security_era() is None:
+                    return {'schema': 1, 'sequence': 0, 'release': ''}
+            except (OSError, release_manifest.TrustStateError):
+                pass
         raise TrustStateRecoveryRequired(str(error)) from error
 
 
+def _bootstrap_legacy_floor_if_needed(installation):
+    path = release_manifest.trust_state_path()
+    if os.path.lexists(path):
+        return False
+    if release_manifest.read_security_era() is not None:
+        raise TrustStateRecoveryRequired('Security-era marker exists without a trust floor; recovery is required.')
+    _, launcher, state = installation
+    evidence = {
+        'installed_version': installed_version(launcher),
+        'transaction_context': 'portable-migration',
+        'launcher': str(launcher),
+        'registry': str(state / 'launchers.json'),
+        'deployment': str(state / 'deployment.json'),
+    }
+    try:
+        release_manifest.bootstrap_trust_state(evidence)
+        return True
+    except (OSError, release_manifest.TrustStateError) as error:
+        raise PortableUpdateError('Legacy portable migration evidence is not valid: ' + str(error)) from error
+
+
 def _check_recovery_status(installation):
-    floor = _read_floor()
+    floor = _read_floor(allow_legacy_missing=True)
     pending = release_manifest.trust_state_path().parent / "portable-update-pending"
     if os.path.lexists(pending) or (floor["release"] and floor["release"] != installation[0]):
         raise TrustStateRecoveryRequired("Portable installation and trust state need reconciliation.")
@@ -426,10 +454,15 @@ def _check_installed_payload(folder, launcher, state):
 
 
 def _verify_pending_update(pending, installation):
-    current, launcher, state = installation
+    _, launcher, state = installation
     if pending.is_symlink() or not pending.is_dir():
         raise TrustStateRecoveryRequired("Pending signed recovery evidence is not a directory.")
-    name = "appinstall-" + current + "-portable.tar.gz"
+    manifest_file = pending / "appinstall-release.json"
+    if manifest_file.is_symlink() or not manifest_file.is_file() or manifest_file.stat().st_size > MAX_JSON:
+        raise TrustStateRecoveryRequired("Pending signed manifest is missing or invalid.")
+    pending_manifest = release_manifest.parse_manifest(manifest_file.read_bytes())
+    pending_version = pending_manifest["release"]
+    name = "appinstall-" + pending_version + "-portable.tar.gz"
     sums = pending / "SHA256SUMS"
     archive = pending / name
     if sums.is_symlink() or not sums.is_file() or sums.stat().st_size > MAX_JSON:
@@ -437,8 +470,8 @@ def _verify_pending_update(pending, installation):
     next_signature = pending / "appinstall-release.json.next.asc"
     floor = _read_floor()
     authenticated = release_manifest.verify_manifest(
-        pending / "appinstall-release.json", pending / "appinstall-release.json.asc",
-        sums_path=sums, tag="v" + current, expected_names={"portable": name},
+        manifest_file, pending / "appinstall-release.json.asc",
+        sums_path=sums, tag="v" + pending_version, expected_names={"portable": name},
         next_signature_path=next_signature if next_signature.is_file() else None,
         authorized_public_key=floor.get('authorized_public_key'),
         authorized_fingerprint=floor.get('authorized_fingerprint'))
@@ -447,16 +480,19 @@ def _verify_pending_update(pending, installation):
             or archive.stat().st_size != verified["size"] or verified["size"] > MAX_ARCHIVE
             or file_digest(archive) != verified["sha256"]):
         raise TrustStateRecoveryRequired("Pending recovery archive does not match the signed manifest.")
-    with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-") as temp:
-        folder = unpack_archive(archive, Path(temp), current)
-        _check_installed_payload(folder, launcher, state)
+    # Only the installed release must match the payload. Evidence for a newer
+    # release whose source transaction rolled back is retired by the caller.
+    if authenticated["release"] == installation[0]:
+        with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-") as temp:
+            folder = unpack_archive(archive, Path(temp), pending_version)
+            _check_installed_payload(folder, launcher, state)
     return authenticated
 
 
 def reconcile_trust(installation):
     """Reconcile a committed installation from retained, authenticated evidence."""
     current, launcher, state = installation
-    floor = _read_floor()
+    floor = _read_floor(allow_legacy_missing=True)
     pending = release_manifest.trust_state_path().parent / "portable-update-pending"
     if not os.path.lexists(pending) and not (floor["release"] and floor["release"] != current):
         return False
@@ -477,6 +513,14 @@ def reconcile_trust(installation):
                         or os.path.lexists(state / ".source-update-quarantine")):
                     raise TrustStateRecoveryRequired("Recover the interrupted source transaction before trust recovery.")
                 authenticated = _verify_pending_update(pending, installation)
+                if authenticated["release"] != current:
+                    if floor.get("release") != current or floor.get("sequence", 0) <= 0:
+                        raise TrustStateRecoveryRequired(
+                            "Pending signed evidence does not describe the installed release.")
+                    # The signed source transaction rolled back cleanly: no
+                    # installation happened, so retire the pending record.
+                    _retire_signed_update(pending)
+                    return False
                 digest = release_manifest.check_sequence(authenticated)
                 next_fingerprint = (release_manifest.public_key_fingerprint(authenticated['next_key'])
                                     if authenticated.get('next_key') else None)

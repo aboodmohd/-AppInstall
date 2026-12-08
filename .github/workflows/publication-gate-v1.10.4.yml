@@ -18,6 +18,14 @@ on:
         description: "Successful release-candidate run for that commit"
         type: string
         required: true
+      manifest_path:
+        description: "Owner-reviewed signed manifest path in this checkout"
+        type: string
+        required: true
+      signature_path:
+        description: "Owner-reviewed detached signature path in this checkout"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -37,6 +45,8 @@ jobs:
       APPROVAL: ${{ inputs.approval }}
       TARGET_SHA: ${{ inputs.source_digest }}
       BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      MANIFEST_PATH: ${{ inputs.manifest_path }}
+      SIGNATURE_PATH: ${{ inputs.signature_path }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -89,15 +99,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s release/appinstall-release.json
-          test -s release/appinstall-release.json.asc
+          manifest="$(realpath -- "$MANIFEST_PATH")"
+          signature="$(realpath -- "$SIGNATURE_PATH")"
+          case "$manifest" in "$GITHUB_WORKSPACE"/*) : ;; *) exit 1 ;; esac
+          case "$signature" in "$GITHUB_WORKSPACE"/*) : ;; *) exit 1 ;; esac
+          test -f "$manifest" && test ! -L "$manifest"
+          test -f "$signature" && test ! -L "$signature"
           test -s release/SHA256SUMS
-          python3 - <<'PY'
+          MANIFEST="$manifest" SIGNATURE="$signature" python3 - <<'PY'
+          import os
           import release_manifest
           from pathlib import Path
-          release = Path('release')
-          release_manifest.verify_manifest(
-              release / 'appinstall-release.json', release / 'appinstall-release.json.asc',
-              sums_path=release / 'SHA256SUMS', tag='v1.10.4')
+          manifest = Path(os.environ['MANIFEST'])
+          signature = Path(os.environ['SIGNATURE'])
+          verified = release_manifest.verify_manifest(
+              manifest, signature, sums_path=Path('release/SHA256SUMS'), tag='v1.10.4')
+          if verified['source_commit'] != os.environ['TARGET_SHA']:
+              raise SystemExit('Publication manifest is not bound to the approved source commit.')
           print('Publication gate: signed release manifest verified.')
           PY

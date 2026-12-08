@@ -133,6 +133,25 @@ class SignatureTests(unittest.TestCase):
         with self.assertRaises(rm.ManifestError):
             self.fixture.verify()
 
+    def test_signing_subkey_of_pinned_primary_is_accepted(self):
+        home = self.fixture.root / 'primary-subkey'
+        home.mkdir()
+        gpg(home, '--passphrase', '', '--quick-generate-key',
+            'Primary Signer <primary@example.invalid>', 'ed25519', 'cert', '0')
+        primary = next(line.split(':')[9] for line in
+                       gpg(home, '--with-colons', '--list-secret-keys').stdout.splitlines()
+                       if line.startswith('fpr'))
+        gpg(home, '--passphrase', '', '--quick-add-key', primary, 'ed25519', 'sign', '0')
+        listing = gpg(home, '--with-colons', '--list-secret-keys').stdout.splitlines()
+        subkey = next(line.split(':')[4] for line in reversed(listing) if line.startswith('ssb'))
+        public = gpg(home, '--armor', '--export', primary).stdout
+        sign(home, subkey, self.fixture.manifest, self.fixture.signature)
+        result = rm.verify_manifest(self.fixture.manifest, self.fixture.signature,
+                                    sums_path=self.fixture.sums, public_key=public,
+                                    fingerprint=primary)
+        self.assertEqual(result['schema'], 1)
+        self.assertEqual(rm.public_key_fingerprint(public), primary)
+
     def test_missing_signature_is_refused(self):
         self.fixture.signature.unlink()
         with self.assertRaisesRegex(rm.ManifestError, 'regular file'):
@@ -190,6 +209,12 @@ class SecurityEraTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='appinstall-era-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        environment = patch.dict(os.environ, {
+            'XDG_DATA_HOME': str(self.root / 'data'),
+            'XDG_STATE_HOME': str(self.root / 'state'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
         self.state = self.root / 'appinstall/trust-state.json'
         self.era = self.root / 'appinstall/security-era.json'
 
@@ -456,6 +481,12 @@ class TrustStateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='appinstall-state-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        environment = patch.dict(os.environ, {
+            'XDG_DATA_HOME': str(self.root / 'data'),
+            'XDG_STATE_HOME': str(self.root / 'state'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
         self.state = self.root / 'state/appinstall/trust-state.json'
 
     def test_fresh_install_starts_at_zero(self):

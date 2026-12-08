@@ -251,8 +251,8 @@ def verify_signature(manifest_path, signature_path, *, public_key=None,
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=timeout)
         status = result.stdout
-        valid = [line.split()[2] for line in status.splitlines()
-                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        valid = [line.split()[11] for line in status.splitlines()
+                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
         expired = '[GNUPG:] EXPKEYSIG' in status or '[GNUPG:] KEYEXPIRED' in status
         revoked = '[GNUPG:] REVKEYSIG' in status or '[GNUPG:] KEYREVOKED' in status
         if result.returncode or expired or revoked or valid != [fingerprint]:
@@ -279,11 +279,17 @@ def public_key_fingerprint(public_key, timeout=30):
         listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, timeout=timeout)
-        fingerprints = [line.split(':')[9] for line in listing.stdout.splitlines()
-                        if line.startswith('fpr')]
-    if len(fingerprints) != 1 or not FINGERPRINT.fullmatch(fingerprints[0]):
-        raise ManifestError('The rotation key must contain exactly one fingerprint.')
-    return fingerprints[0]
+        primary, current_is_primary = [], False
+        for line in listing.stdout.splitlines():
+            if line.startswith('pub:'):
+                current_is_primary = True
+            elif line.startswith('sub:'):
+                current_is_primary = False
+            elif line.startswith('fpr:') and current_is_primary:
+                primary.append(line.split(':')[9])
+    if len(primary) != 1 or not FINGERPRINT.fullmatch(primary[0]):
+        raise ManifestError('The rotation key must contain exactly one primary fingerprint.')
+    return primary[0]
 
 
 def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
@@ -302,7 +308,10 @@ def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
     manifest = parse_manifest(Path(manifest_path).read_bytes(), tag=tag,
                               expected_names=expected_names)
     if sums_path is not None:
-        check_sha256sums(manifest, Path(sums_path).read_text(encoding='utf-8'))
+        sums_file = Path(sums_path)
+        if sums_file.stat().st_size > MAX_MANIFEST:
+            raise ManifestError('SHA256SUMS exceeds the size limit.')
+        check_sha256sums(manifest, sums_file.read_text(encoding='utf-8'))
     if manifest['next_key'] is not None:
         if next_signature_path is None:
             raise ManifestError('Key rotation requires a second signature.')
@@ -394,6 +403,11 @@ def _other_state_present(state_dir):
     for name in ('launchers.json', 'deployment.json', 'containers', 'launchers',
                  'launcher-backups'):
         if (state_dir / name).exists():
+            return True
+    data_dir = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+    for name in ('launchers.json', 'deployment.json', 'containers', 'launchers',
+                 'launcher-backups'):
+        if (data_dir / name).exists():
             return True
     return False
 

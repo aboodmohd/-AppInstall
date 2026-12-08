@@ -221,6 +221,30 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     assert not pending.exists(), "Successful update left a pending trust record"
     print(f"PASS: verified real source transaction {start_version} -> {next_version}")
 
+    preinstall = archive_for(fault_version, fixtures)
+    release, download = offline_release(preinstall, fault_version, 101, key_home)
+    installation = updater.require_user_install()
+    real_run = subprocess.run
+
+    def interrupt_installation(cmd, **kwargs):
+        if len(cmd) > 1 and str(cmd[1]).endswith("integration.py"):
+            raise OSError("interrupted before installation")
+        return real_run(cmd, **kwargs)
+
+    with patch.object(updater.subprocess, "run", side_effect=interrupt_installation):
+        try:
+            updater.apply_update("v" + fault_version, installation, release, downloader=download)
+        except updater.PortableUpdateError:
+            pass
+        else:
+            raise AssertionError("Pre-install interruption must refuse the update")
+    assert_preserved(next_version)
+    assert pending.is_dir(), "Pre-install interruption should retain signed evidence"
+    assert updater.reconcile_trust(installation) is False
+    assert not pending.exists(), "Clean pre-install rollback must clear pending evidence"
+    assert_preserved(next_version)
+    print("PASS: pre-install interruption recovers without wedging later updates")
+
     bad = archive_for(fault_version, fixtures, inject_failure=True)
     release, download = offline_release(bad, fault_version, 101, key_home)
     installation = updater.require_user_install()

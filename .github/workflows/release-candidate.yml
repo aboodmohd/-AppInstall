@@ -22,7 +22,7 @@ jobs:
     container:
       image: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Build Arch/CachyOS package as unprivileged user
         shell: bash
         run: |
@@ -42,7 +42,7 @@ jobs:
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
         with:
           subject-path: dist/abood-appinstall-*.pkg.tar.zst
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-candidate-arch
           path: dist/abood-appinstall-*.pkg.tar.zst
@@ -60,7 +60,7 @@ jobs:
     container:
       image: debian:13
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Build .deb from canonical package recipe
         shell: bash
         run: |
@@ -74,7 +74,7 @@ jobs:
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
         with:
           subject-path: dist/abood-appinstall_*_all.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-candidate-deb
           path: dist/abood-appinstall_*_all.deb
@@ -92,7 +92,7 @@ jobs:
     container:
       image: fedora:44
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Build RPM as unprivileged user
         shell: bash
         run: |
@@ -107,7 +107,7 @@ jobs:
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
         with:
           subject-path: dist/abood-appinstall-*.noarch.rpm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-candidate-rpm
           path: dist/abood-appinstall-*.noarch.rpm
@@ -123,7 +123,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Build source archive without vendored binaries
         shell: bash
         run: |
@@ -135,7 +135,7 @@ jobs:
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
         with:
           subject-path: dist/appinstall-*-portable.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-candidate-portable
           path: dist/appinstall-*-portable.tar.gz
@@ -147,8 +147,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: release-candidate-*
           merge-multiple: true
@@ -187,7 +187,7 @@ jobs:
           test "$(wc -l < SHA256SUMS)" -eq 4
           echo "version=$pkgver" >> "$GITHUB_OUTPUT"
           echo "The four candidate archives and one manifest are ready for review."
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: appinstall-v${{ steps.candidate.outputs.version }}-release-candidate
           path: release/

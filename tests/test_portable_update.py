@@ -110,7 +110,10 @@ class PortableInstallTests(unittest.TestCase):
         self.state.mkdir(parents=True)
         self.bin.mkdir(parents=True)
         (self.state / "integration.py").write_text("# user installed\n")
+        (self.state / "launchers.json").write_text("{}")
+        (self.state / "deployment.json").write_text("{}")
         (self.bin / "abood-appinstall").write_bytes(launcher("1.8.0"))
+        (self.bin / "abood-appinstall").chmod(0o755)
         self.homePatch = patch.object(portable.Path, "home", return_value=self.home)
         self.homePatch.start()
         self.addCleanup(self.homePatch.stop)
@@ -247,7 +250,10 @@ class PortableInstallTests(unittest.TestCase):
                 self.assertEqual((pending / signature_file.name).read_bytes(), signature)
                 self.assertEqual((pending / "SHA256SUMS").read_bytes(), sums)
                 self.assertEqual((pending / filename).read_bytes(), content)
-                self.assertFalse(portable.release_manifest.trust_state_path().exists())
+                bootstrapped = json.loads(
+                    portable.release_manifest.trust_state_path().read_text())
+                self.assertEqual((bootstrapped["sequence"], bootstrapped["authenticated"]),
+                                 (0, False))
                 (self.bin / "abood-appinstall").write_bytes(launcher("1.8.1"))
                 return type("Result", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
             return real_run(cmd, **kwargs)

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -68,6 +69,10 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         return result.returncode == 0, result.stderr.strip()
 
     def shared(self, directory, state_home, next_signature=None, authorized=None):
+        environment = patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(state_home), 'XDG_DATA_HOME': str(state_home / 'data')})
+        environment.start()
+        self.addCleanup(environment.stop)
         try:
             rm.verify_manifest(
                 directory / 'appinstall-release.json',
@@ -142,6 +147,14 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         state = self.root / 'state-missing'
         (state / 'appinstall').mkdir(parents=True)
         (state / 'appinstall/launchers.json').write_text('{}')
+        self.assert_parity(directory, state, False)
+
+    def test_missing_floor_with_data_state_is_refused_by_both(self):
+        directory, _ = self.case('data-state-no-floor')
+        state = self.root / 'state-data-state-no-floor'
+        data = state / 'data/appinstall'
+        data.mkdir(parents=True)
+        (data / 'launchers.json').write_text('{}')
         self.assert_parity(directory, state, False)
 
     def test_missing_state_with_launcher_backups_is_refused_by_both(self):
@@ -241,8 +254,15 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         sign(new_home, new_fpr, later_file, later / 'appinstall-release.json.asc')
         (later / 'SHA256SUMS').write_text(rm.sha256sums_text(signed))
         state_later = self.root / 'state-rotation-later'
-        state_later.mkdir(parents=True, exist_ok=True)
-        embedded_ok, embedded_error = self.embedded(later, state_later, authorized=authorized)
+        (state_later / 'appinstall').mkdir(parents=True, exist_ok=True)
+        (state_later / 'appinstall/trust-state.json').write_text(json.dumps({
+            'schema': 1, 'sequence': 8, 'manifest_sha256': 'a' * 64, 'release': '1.10.4',
+            'authorized_fingerprint': new_fpr, 'authorized_public_key': new_public,
+        }))
+        embedded_ok, embedded_error = self.embedded(
+            later, state_later,
+            authorized={'APPINSTALL_AUTHORIZED_PUBLIC_KEY': 'malicious',
+                        'APPINSTALL_AUTHORIZED_FINGERPRINT': 'A' * 40})
         shared_ok, shared_error = self.shared(later, state_later, authorized=authorized)
         self.assertTrue(embedded_ok, embedded_error)
         self.assertTrue(shared_ok, shared_error)
