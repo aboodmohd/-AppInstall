@@ -463,6 +463,14 @@ def _check_installed_payload(folder, launcher, state):
             try:
                 relative = installed.resolve().relative_to(root)
             except (OSError, ValueError):
+                # Icons are copied verbatim from the signed archive. Desktop
+                # entries are rewritten at install time, so they cannot be
+                # compared byte-for-byte here.
+                icon = re.search(r"/icons/hicolor/([0-9]+)x[0-9]+/apps/[^/]+\.png$", str(installed))
+                if icon:
+                    expected = folder / ("appinstall-" + icon.group(1) + ".png")
+                    if expected.is_file():
+                        pairs.append((expected, installed))
                 continue
             expected = folder / relative
             if expected.is_file():
