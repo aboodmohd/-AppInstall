@@ -100,8 +100,14 @@ set -euo pipefail
 [[ "$1" == --disable-internal-agent ]]
 shift
 [[ "$1" == /usr/bin/pacman || "$1" == /usr/bin/apt-get ]]
-[[ "$APPINSTALL_AUTHORIZATION" == allow ]] || exit 126
-exec sudo -n -- "$@"
+case "$APPINSTALL_AUTHORIZATION" in
+    allow) exec sudo -n -- "$@" ;;
+    interrupt)
+        sudo -n -- "$@"
+        kill -KILL "$PPID"
+        ;;
+    *) exit 126 ;;
+esac
 SHIM
 chmod 755 /usr/bin/pkexec
 printf '%s\n' 'appinstall-ci ALL=(root) NOPASSWD: /usr/bin/pacman, /usr/bin/apt-get' > /etc/sudoers.d/appinstall-ci
@@ -144,8 +150,29 @@ fi
 test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
 mv signed/correct-sums signed/SHA256SUMS
 
-output="$(run_update allow --desktop-update v1.2.3)" || { printf "%s\n" "$output"; exit 1; }
+status=0
+run_update interrupt --desktop-update v1.2.3 > interrupted.log 2>&1 || status=$?
+test "$status" -ne 0
+test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
+trust=/home/appinstall-ci/.local/state/appinstall
+test -s "$trust/native-update-pending/appinstall-release.json.asc"
+python3 - "$trust" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+floor = json.loads((Path(sys.argv[1]) / "trust-state.json").read_text())
+assert floor["sequence"] == 0 and floor["authenticated"] is False
+PY
+mv release.json offline-release.json
+status=0
+run_update deny --desktop-check > recovery-check.log 2>&1 || status=$?
+test "$status" -eq 6
+grep -F 'APPINSTALL_UPDATE_ERROR=recovery-required:' recovery-check.log
+output="$(run_update deny --desktop-update v1.2.3)" || { printf "%s\n" "$output"; exit 1; }
 printf "%s\n" "$output" | grep -Fx 'APPINSTALL_UPDATED=v1.2.3'
+test ! -e "$trust/native-update-pending"
+mv offline-release.json release.json
 test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
 grep -Fx '# AppInstall 1.2.3' /usr/share/abood-appinstall/RELEASE_NOTES.md
 python3 - <<'PY'

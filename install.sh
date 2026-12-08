@@ -129,6 +129,7 @@ def read_state(path, legacy=None):
 
 state_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall/trust-state.json'
 era_path = state_path.parent / 'security-era.json'
+pending_native = state_path.parent / 'native-update-pending'
 
 
 def read_era():
@@ -215,6 +216,55 @@ def write_private_record(path, payload):
 
 
 marker = read_era()
+if mode == 'native-status':
+    check(not os.path.lexists(pending_native), 'Native update has pending signed recovery evidence')
+    if marker is not None or os.path.lexists(state_path):
+        current = read_state(state_path)
+        installed = native_old.split('-')[0]
+        check(not installed or not current['release'] or current['release'] == installed,
+              'Installed native version and trust floor differ without recovery evidence')
+    sys.exit(0)
+
+if mode == 'stage-native':
+    check(not os.path.lexists(pending_native), 'Native recovery evidence already exists')
+    staging = Path(tempfile.mkdtemp(prefix='.native-update-', dir=pending_native.parent))
+    try:
+        for name in ('appinstall-release.json', 'appinstall-release.json.asc', 'SHA256SUMS', pkg):
+            check(name and Path(name).name == name, 'Unsafe native recovery file name')
+            target = staging / name
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as saved, (directory / name).open('rb') as source:
+                shutil.copyfileobj(source, saved)
+                saved.flush()
+                os.fsync(saved.fileno())
+        fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        staging.rename(pending_native)
+        fd = os.open(pending_native.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    sys.exit(0)
+
+if mode == 'retire-native':
+    check(pending_native.is_dir() and not pending_native.is_symlink(),
+          'Native recovery evidence is not a directory')
+    with tempfile.TemporaryDirectory(prefix='.native-retired-', dir=pending_native.parent) as retired:
+        pending_native.rename(Path(retired) / 'evidence')
+        fd = os.open(pending_native.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    sys.exit(0)
+
 if mode == 'bootstrap-native':
     snapshot = directory / 'legacy-native.json'
     if not snapshot.exists():
@@ -350,6 +400,10 @@ for item in artifacts:
 check(seen_families == FAMILIES, 'artifact families are incomplete')
 selected = [item for item in artifacts if item['family'] == family]
 check(len(selected) == 1 and selected[0]['name'] == pkg, 'selected package is not the signed artifact')
+if os.path.lexists(directory / pkg):
+    asset = directory / pkg
+    check(asset.is_file() and not asset.is_symlink() and asset.stat().st_size == selected[0]['size'],
+          'Native recovery package size does not match signed evidence')
 patterns = {
     'arch': r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-any\.pkg\.tar\.zst',
     'debian': r'abood-appinstall_([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)_all\.deb',
@@ -386,6 +440,8 @@ TRUST
 verify_signed_release() { _trust_python verify "$@"; }
 advance_signed_release() { _trust_python advance "$@"; }
 bootstrap_native_release() { _trust_python bootstrap-native "$1" "" "" "" "$2"; }
+stage_native_evidence() { _trust_python stage-native "$1" "$2" "" "" ""; }
+retire_native_evidence() { _trust_python retire-native "$1" "" "" "" ""; }
 APP_LOCAL_BIN="$HOME/.local/bin/abood-appinstall"
 
 # Every MIME type advertised in io.github.aboodmohd.AppInstall.desktop (handlers + aliases).
@@ -423,6 +479,7 @@ NO_OPTIONAL="${NO_OPTIONAL:-0}"
 ALLOW_ARCH_LIKE="${ALLOW_ARCH_LIKE:-0}"
 REMOVE_SOURCE_INSTALL="${REMOVE_SOURCE_INSTALL:-0}"
 UNINSTALL="${UNINSTALL:-0}"
+RECOVER_TRUST="${RECOVER_TRUST:-0}"
 
 # Test hooks (only used by tests/test_install_sh.py and CI; undocumented on
 # purpose so they don't become false compatibility claims in real usage).
@@ -1150,13 +1207,82 @@ pkg_installed_state_hint() { # installed_version target_version -> words for dry
   esac
 }
 
+native_artifact_name() { # family version-release
+  case "$1" in
+    debian) printf 'abood-appinstall_%s_all.deb\n' "$2" ;;
+    fedora) printf 'abood-appinstall-%s.noarch.rpm\n' "$2" ;;
+    arch) printf 'abood-appinstall-%s-any.pkg.tar.zst\n' "$2" ;;
+  esac
+}
+
+verify_native_payload() { # compare the installed launcher to the signed package
+  local pkg="$1" family="$2" path=/usr/lib/abood-appinstall/appinstall expected actual
+  [[ -f "$path" && ! -L "$path" && "$(readlink -f "$APP_BIN")" == "$path" ]] || return 1
+  case "$family" in
+    debian) expected="$(dpkg-deb --fsys-tarfile "$pkg" | tar -xOf - ".$path" | sha256sum)" || return 1 ;;
+    arch) expected="$(bsdtar -xOf "$pkg" "${path#/}" | sha256sum)" || return 1 ;;
+    fedora)
+      [[ "$(rpm -qp --qf '%{FILEDIGESTALGO}' "$pkg")" == 8 ]] || return 1
+      expected="$(rpm -qp --qf '[%{FILENAMES}|%{FILEDIGESTS}\n]' "$pkg" |
+        awk -F'|' -v path="$path" '$1 == path {print $2}')" || return 1
+      ;;
+  esac
+  actual="$(sha256sum "$path")" || return 1
+  [[ "${expected%% *}" =~ ^[0-9a-f]{64}$ && "${actual%% *}" == "${expected%% *}" ]]
+}
+
+native_recovery_required() {
+  printf 'APPINSTALL_UPDATE_ERROR=recovery-required: %s\n' "$*" >&2
+  die 6 "$*"
+}
+
+recover_native_update() { # pending-directory family installed-version-release
+  local pending="$1" family="$2" installed="$3" pkg tag name
+  [[ -d "$pending" && ! -L "$pending" && "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]] || return 1
+  pkg="$(native_artifact_name "$family" "$installed")"
+  tag="v${installed%-*}"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
+  for name in appinstall-release.json appinstall-release.json.asc SHA256SUMS "$pkg"; do
+    if [[ ! -f "$pending/$name" || -L "$pending/$name" ]] || ! cp -- "$pending/$name" "$TMP_DIR/$name"; then
+      bad "Native recovery evidence is missing: $name"
+      return 1
+    fi
+  done
+  verify_signed_release "$TMP_DIR" "$pkg" "$tag" "$family" || {
+    bad "Native recovery signature verification failed"
+    return 1
+  }
+  verify_checksums "$TMP_DIR" "$pkg" || {
+    bad "Native recovery package checksum failed"
+    return 1
+  }
+  verify_native_payload "$TMP_DIR/$pkg" "$family" || {
+    bad "Installed native payload does not match signed evidence"
+    return 1
+  }
+  [[ "$(installed_version "$family")" == "$installed" ]] || {
+    bad "Installed native version changed during recovery"
+    return 1
+  }
+  advance_signed_release "$TMP_DIR" || {
+    bad "Native trust floor could not be advanced"
+    return 1
+  }
+  _trust_python retire-native "$TMP_DIR" || {
+    bad "Native recovery evidence could not be cleared"
+    return 1
+  }
+  cleanup
+  TMP_DIR=""
+}
+
 install_package_file() { # verified pkg path
   local pkg="$1"
   if [[ "${2:-arch}" == fedora ]]; then
     local flags=()
     [[ $ASSUME_YES -eq 1 ]] && flags+=(-y)
     info "Installing package with Fedora DNF: $(basename "$pkg")"
-    run_root dnf "${flags[@]}" install "$pkg" || die 5 "DNF installation failed. Review its output."
+    run_root dnf "${flags[@]}" install "$pkg" || { bad "DNF installation failed. Review its output."; return 5; }
     [[ -e "$APP_BIN" ]] || die 5 "DNF finished but $APP_BIN is missing."
     return 0
   fi
@@ -1164,18 +1290,18 @@ install_package_file() { # verified pkg path
     local flags=(--no-install-recommends)
     [[ $ASSUME_YES -eq 1 ]] && flags+=(-y)
     info "Installing package with APT: $(basename "$pkg")"
-    run_root apt-get "${flags[@]}" install "$pkg" || die 5 "APT installation failed. Review the package manager output."
+    run_root apt-get "${flags[@]}" install "$pkg" || { bad "APT installation failed. Review its output."; return 5; }
     [[ -e "$APP_BIN" ]] || die 5 "APT finished but $APP_BIN is missing."
     return 0
   fi
   info "Installing package: pacman -U $(basename "$pkg")"
   if [[ $TTY_OK -eq 1 && -z "$DESKTOP_UPDATE" ]]; then
-    run_root pacman -U --needed -- "$pkg" || die 5 "pacman reported an error and the package was not installed. Review pacman's message; nothing else was changed by this script."
+    run_root pacman -U --needed -- "$pkg" || { bad "pacman reported an error. Review its output."; return 5; }
   else
     if [[ $ASSUME_YES -ne 1 ]]; then
       die 2 "Package install needs explicit consent in a noninteractive context. Re-run with --yes (or from a terminal)."
     fi
-    run_root pacman -U --needed --noconfirm -- "$pkg" || die 5 "pacman reported an error and the package was not installed."
+    run_root pacman -U --needed --noconfirm -- "$pkg" || { bad "pacman reported an error. Review its output."; return 5; }
   fi
   [[ -e "$APP_BIN" ]] || die 5 "pacman finished but $APP_BIN is missing — treat the install as failed and re-run."
   if [[ -f /usr/lib/abood-appinstall/install_mode.py ]]; then
@@ -1259,6 +1385,7 @@ Flags:
   --remove-source-install  consent to removing a conflicting user-local AppInstall (records preserved)
   --allow-arch-like        enable other arch-like distros outside the tested list (use at your own risk)
   --uninstall              remove AppInstall; offers restoring previous associations
+  --recover-trust          reconcile a locally interrupted signed update
   --dry-run                show the plan; change nothing
   --help                   show this help
   --version                print installer version
@@ -1288,6 +1415,7 @@ parse_flags() {
       --remove-source-install) REMOVE_SOURCE_INSTALL=1 ;;
       --allow-arch-like) ALLOW_ARCH_LIKE=1 ;;
       --uninstall) UNINSTALL=1 ;;
+      --recover-trust) RECOVER_TRUST=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --help|-h) usage; exit 0 ;;
       --version) printf 'appinstall-installer %s\n' "$INSTALLER_VERSION"; exit 0 ;;
@@ -1436,6 +1564,35 @@ main() {
   fi
   [[ -n "$installed_rel" ]] && installed=1
 
+  local pending_native="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/native-update-pending"
+  if [[ -e "$pending_native" || -L "$pending_native" ]]; then
+    if [[ $DESKTOP_CHECK -eq 1 ]]; then
+      native_recovery_required "A signed native update is pending recovery."
+    fi
+    if [[ $RECOVER_TRUST -eq 1 || -n "$DESKTOP_UPDATE" ]]; then
+      if ! recover_native_update "$pending_native" "$family" "$installed_rel"; then
+        native_recovery_required "Local signed evidence could not verify the installed native package."
+      fi
+      if [[ -n "$DESKTOP_UPDATE" ]]; then
+        printf 'APPINSTALL_UPDATED=%s\n' "$DESKTOP_UPDATE"
+      else
+        info "Trust state reconciled from local signed evidence."
+      fi
+      return 0
+    fi
+    native_recovery_required "A signed native update is pending recovery."
+  fi
+  if [[ $RECOVER_TRUST -eq 1 ]]; then
+    if ! _trust_python native-status "" "" "" "" "$installed_rel"; then
+      native_recovery_required "No local signed native recovery evidence is available."
+    fi
+    info "No native trust recovery is pending."
+    return 0
+  fi
+  if ! _trust_python native-status "" "" "" "" "$installed_rel"; then
+    native_recovery_required "Installed native version and trust floor differ without recovery evidence."
+  fi
+
   info "Resolving the latest stable release from GitHub (drafts and prereleases are never used)…"
   local release tag pkg_url sums_url pkg_name
   release="$(resolve_release "$family")" ||
@@ -1562,9 +1719,19 @@ main() {
     fi
     [[ "$(installed_version "$family")" == "$installed_rel" ]] ||
       die 5 "The installed package changed during verification; check again."
-    bootstrap_native_release "$TMP_DIR" "$legacy_native" ||
+    stage_native_evidence "$TMP_DIR" "$pkg_name" ||
+      die 6 "Local signed native evidence could not be preserved; nothing was installed."
+    if ! bootstrap_native_release "$TMP_DIR" "$legacy_native"; then
+      retire_native_evidence "$TMP_DIR" || true
       die 6 "Legacy native trust recovery is required; nothing was installed."
-    install_package_file "${TMP_DIR}/${pkg_name}" "$family"
+    fi
+    if ! install_package_file "${TMP_DIR}/${pkg_name}" "$family"; then
+      if [[ "$(installed_version "$family")" == "$installed_rel" &&
+            ! -e "${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/.source-update" ]]; then
+        retire_native_evidence "$TMP_DIR" || true
+      fi
+      die 5 "Native package installation failed; review the package manager output."
+    fi
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] ||
       die 5 "The installed package identity and version could not be verified."
   fi
@@ -1572,6 +1739,8 @@ main() {
     printf '%s\n' 'APPINSTALL_UPDATE_ERROR=recovery-required: The package is installed, but the trust-state floor could not be recorded.' >&2
     die 6 "The package is installed, but the trust-state floor could not be recorded. Re-run the installer to reconcile; the previous floor still blocks older releases."
   fi
+  retire_native_evidence "$TMP_DIR" ||
+    native_recovery_required "The trust floor advanced, but local signed evidence could not be cleared."
 
   if [[ -n "$DESKTOP_UPDATE" ]]; then
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] || die 5 "The installed package version could not be verified."
