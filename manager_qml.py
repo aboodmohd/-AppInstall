@@ -2415,7 +2415,8 @@ class Bridge(QtCore.QObject):
                 self.updateStatusChanged.emit(self._update_status)
             else:
                 category, title, action = classify_self_update_error(output)
-                self._update_status = 'Update check failed: ' + category
+                self._update_status = (title if category == 'recovery-required'
+                                       else 'Update check failed: ' + category)
                 self.updateStatusChanged.emit(self._update_status)
                 if self._update_manual:
                     self._show_update_details(
@@ -2423,6 +2424,18 @@ class Bridge(QtCore.QObject):
         elif operation == 'install':
             tag = self._update_tag
             if not ok or ('APPINSTALL_UPDATED=' + tag) not in output.splitlines():
+                category, title, action = classify_self_update_error(output)
+                if category == 'recovery-required':
+                    self._update_tag = ''
+                    self.updateTagChanged.emit('')
+                    try:
+                        settings.update('update_check_result', None)
+                    except OSError:
+                        pass
+                    self._update_status = title
+                    self.updateStatusChanged.emit(title)
+                    self._show_update_details(title, action + '\n\nDiagnostic output:\n' + output[-8000:])
+                    return
                 # The update is still available; keep the banner actionable.
                 self._update_status = 'Update did not complete'
                 self.updateStatusChanged.emit(self._update_status)

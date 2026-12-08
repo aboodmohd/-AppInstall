@@ -1454,6 +1454,7 @@ main() {
       die 5 "The installed package identity and version could not be verified."
   fi
   if ! advance_signed_release "$TMP_DIR"; then
+    printf '%s\n' 'APPINSTALL_UPDATE_ERROR=recovery-required: The package is installed, but the trust-state floor could not be recorded.' >&2
     die 6 "The package is installed, but the trust-state floor could not be recorded. Re-run the installer to reconcile; the previous floor still blocks older releases."
   fi
 

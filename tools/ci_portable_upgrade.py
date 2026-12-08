@@ -271,7 +271,9 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         assert updater.main(["--desktop-update", "v" + fault_version]) != 0
     module.write_bytes(original)
 
-    assert updater.reconcile_trust(installed)
+    with patch.object(updater, "current_release",
+                      side_effect=AssertionError("Explicit trust recovery must not use the network")):
+        assert updater.main(["--recover-trust"]) == 0
     assert updater.release_manifest.read_trust_state()["sequence"] == 102
     assert not pending.exists()
     assert_preserved(fault_version)

@@ -305,6 +305,20 @@ class PortableInstallTests(unittest.TestCase):
             installer.assert_not_called()
         self.assertEqual(portable.installed_version(self.bin / "abood-appinstall"), "1.8.0")
 
+    def test_desktop_check_reports_pending_recovery_without_network_or_writes(self):
+        pending = portable.release_manifest.trust_state_path().parent / "portable-update-pending"
+        pending.mkdir(parents=True)
+        with patch.object(portable, "require_user_install", return_value=(
+                 "1.8.0", self.bin / "abood-appinstall", self.state)), \
+             patch.object(portable, "current_release") as fetch, \
+             patch.object(portable, "reconcile_trust") as reconcile, \
+             patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(portable.main(["--desktop-check"]), 6)
+        self.assertIn("APPINSTALL_UPDATE_ERROR=recovery-required:", stderr.getvalue())
+        fetch.assert_not_called()
+        reconcile.assert_not_called()
+        self.assertTrue(pending.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

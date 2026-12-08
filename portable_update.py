@@ -388,6 +388,13 @@ def _read_floor():
         raise TrustStateRecoveryRequired(str(error)) from error
 
 
+def _check_recovery_status(installation):
+    floor = _read_floor()
+    pending = release_manifest.trust_state_path().parent / "portable-update-pending"
+    if os.path.lexists(pending) or (floor["release"] and floor["release"] != installation[0]):
+        raise TrustStateRecoveryRequired("Portable installation and trust state need reconciliation.")
+
+
 def _check_installed_payload(folder, launcher, state):
     pairs = [(folder / "appinstall", launcher)]
     pairs.extend((path, state / path.name) for path in folder.glob("*.py"))
@@ -462,9 +469,18 @@ def main(argv=None):
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--desktop-check", "--check", action="store_true")
     actions.add_argument("--desktop-update", "--update", metavar="VERSION_TAG")
+    actions.add_argument("--recover-trust", action="store_true")
     options = parser.parse_args(argv)
     try:
         installation = require_user_install()
+        if options.recover_trust:
+            if reconcile_trust(installation):
+                print("Trust state reconciled for installed v" + installation[0] + ".")
+            else:
+                print("No portable trust recovery is pending.")
+            return 0
+        if options.desktop_check:
+            _check_recovery_status(installation)
         recovered = not options.desktop_check and reconcile_trust(installation)
         if recovered and options.desktop_update == "v" + installation[0]:
             print("APPINSTALL_UPDATED=v" + installation[0])
@@ -481,6 +497,10 @@ def main(argv=None):
         tag = apply_update(options.desktop_update, installation, release)
         print("APPINSTALL_UPDATED=" + tag)
         return 0
+    except TrustStateRecoveryRequired as error:
+        print("APPINSTALL_UPDATE_ERROR=recovery-required: " + " ".join(str(error).splitlines()),
+              file=sys.stderr)
+        return 6
     except (PortableUpdateError, subprocess.TimeoutExpired) as error:
         print("AppInstall portable update refused: " + str(error), file=sys.stderr)
         return 2
