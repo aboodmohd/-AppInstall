@@ -148,7 +148,15 @@ Download these four files from the latest stable release page
 desktop user:
 
 ```bash
-sha256sum -c SHA256SUMS
+# Independently verify the manifest signature BEFORE running any downloaded
+# installer code. Import the public key obtained from the repository or docs
+# (never from the release download) into a throwaway keyring, and confirm the
+# fingerprint out of band.
+export GNUPGHOME="$(mktemp -d)"
+gpg --import /path/to/AppInstall-release-key.asc
+gpg --verify appinstall-release.json.asc appinstall-release.json
+# Verify only the portable artifact you downloaded.
+grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
 tar -xzf appinstall-1.10.4-portable.tar.gz
 cd appinstall-1.10.4
 bash ./install-user.sh \

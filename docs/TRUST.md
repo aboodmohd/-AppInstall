@@ -12,6 +12,10 @@ Every signed release publishes four artifacts plus:
 - `SHA256SUMS` — compatibility checksum manifest
 - optional `appinstall-release.json.next.asc` — second signature for a key transition
 
+No production fingerprint is pinned in this source tree yet. Until the owner
+publishes the verified fingerprint and public key, every installer and updater
+refuses to accept a release.
+
 The installer and updater verify the signature before parsing the manifest,
 then verify artifact sizes, hashes, package identity and release sequence. A
 missing key refuses closed. No environment variable disables verification.
@@ -22,7 +26,19 @@ authorized rotation, the new public key and fingerprint. It is never lowered.
 
 ## Portable installation: authenticated versus manual
 
-The official portable release workflow is **independently authenticated**:
+The official portable release workflow is **independently authenticated**.
+Before executing any downloaded installer code, verify the manifest signature
+with a public key you obtained through an independent channel:
+
+```bash
+export GNUPGHOME="$(mktemp -d)"
+gpg --import /path/to/AppInstall-release-key.asc
+gpg --verify appinstall-release.json.asc appinstall-release.json
+# Confirm the fingerprint shown matches the one published in this document.
+grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+```
+
+Then install:
 
 ```bash
 tar -xzf appinstall-1.10.4-portable.tar.gz
