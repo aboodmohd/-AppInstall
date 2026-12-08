@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from unittest.mock import patch
 
 from signed_release_fixture import NAMES, generate_key, manifest_for, sha256sums
 
@@ -236,5 +237,44 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     assert updater.release_manifest.read_trust_state()["sequence"] == 100
     assert not pending.exists(), "Verified rollback left a pending trust record"
     print("PASS: partial multi-file update rolled back with settings/MIME preserved")
+
+    after_rollback = fixtures / "after-rollback"
+    after_rollback.mkdir()
+    recovery_archive = archive_for(fault_version, after_rollback)
+    release, download = offline_release(recovery_archive, fault_version, 102, key_home)
+    with patch.object(updater.release_manifest, "advance_trust_state",
+                      side_effect=OSError("injected trust floor write failure")):
+        try:
+            updater.apply_update("v" + fault_version, installation, release, downloader=download)
+        except updater.TrustStateRecoveryRequired:
+            pass
+        else:
+            raise AssertionError("Floor write failure must require recovery")
+    assert_preserved(fault_version)
+    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert pending.is_dir()
+
+    module = state / "manager_qml.py"
+    original = module.read_bytes()
+    module.write_bytes(original + b"\n# post-install corruption\n")
+    installed = updater.require_user_install()
+    try:
+        updater.reconcile_trust(installed)
+    except updater.TrustStateRecoveryRequired:
+        pass
+    else:
+        raise AssertionError("Recovery must not trust a modified installed module")
+    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert pending.is_dir()
+    with patch.object(updater, "current_release",
+                      side_effect=AssertionError("Update looked up a release before reconciliation")):
+        assert updater.main(["--desktop-update", "v" + fault_version]) != 0
+    module.write_bytes(original)
+
+    assert updater.reconcile_trust(installed)
+    assert updater.release_manifest.read_trust_state()["sequence"] == 102
+    assert not pending.exists()
+    assert_preserved(fault_version)
+    print("PASS: recovered the committed installation from local signed evidence")
 
 print("PASS: portable source upgrade/rollback on this disposable Linux image")

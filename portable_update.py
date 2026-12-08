@@ -6,6 +6,7 @@ stable source archive and signed manifest from the official GitHub release.
 SourceTransaction in integration.py owns recoverable publication.
 """
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -21,7 +22,7 @@ import urllib.parse
 import urllib.request
 
 import release_manifest
-from source_transaction import sync_dir
+from source_transaction import file_digest, sync_dir
 
 REPO = "aboodmohd/-AppInstall"
 API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
@@ -287,14 +288,19 @@ def _retire_signed_update(pending):
         sync_dir(pending.parent)
 
 
-def _publish_verified_update(installation, version, folder, evidence, authenticated, digest):
-    current, launcher, state = installation
+@contextmanager
+def _portable_update_lock():
     root = release_manifest.trust_state_path().parent
-    pending = root / "portable-update-pending"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(root / ".portable-update.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield root / "portable-update-pending"
+
+
+def _publish_verified_update(installation, version, folder, evidence, authenticated, digest):
+    current, launcher, state = installation
+    with _portable_update_lock() as pending:
         if os.path.lexists(pending):
             raise TrustStateRecoveryRequired(
                 "An earlier portable update has pending signed evidence; recovery is required.")
@@ -334,6 +340,7 @@ def apply_update(tag, installation, release, downloader=_fetch):
     current = installation[0]
     if _version(version) <= _version(current):
         raise PortableUpdateError("Refusing to reinstall or downgrade an existing version.")
+    reconcile_trust(installation)
     with tempfile.TemporaryDirectory(prefix="appinstall-portable-update-") as temp:
         directory = Path(temp)
         checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
@@ -374,51 +381,80 @@ def apply_update(tag, installation, release, downloader=_fetch):
     return release_tag
 
 
-def trust_needs_reconciliation(installation):
-    """True only when a recorded floor is behind the installed release."""
-    state = release_manifest.read_trust_state()
-    return bool(state["sequence"]) and state.get("release") != installation[0]
+def _read_floor():
+    try:
+        return release_manifest.read_trust_state()
+    except (OSError, release_manifest.TrustStateError) as error:
+        raise TrustStateRecoveryRequired(str(error)) from error
 
 
-def reconcile_trust(installation, release, downloader=_fetch):
-    """Re-verify the installed release and advance a stale floor.
+def _check_installed_payload(folder, launcher, state):
+    pairs = [(folder / "appinstall", launcher)]
+    pairs.extend((path, state / path.name) for path in folder.glob("*.py"))
+    pairs.extend((path, state / path.relative_to(folder))
+                 for path in (folder / "manager_ui").rglob("*") if path.is_file())
+    for expected, installed in pairs:
+        if (not installed.is_file() or installed.resolve() != installed.absolute()
+                or file_digest(installed) != file_digest(expected)):
+            raise TrustStateRecoveryRequired(
+                "Installed file does not match signed recovery evidence: " + str(installed))
 
-    Returns True when the floor was advanced, False when it was already
-    current. Authentication failures raise instead of touching the floor.
-    """
-    version, tag, archive, manifest, signed_manifest, signature = release
+
+def _verify_pending_update(pending, installation):
     current, launcher, state = installation
-    if _version(version) != _version(current):
-        raise PortableUpdateError("Trust reconciliation needs the installed release metadata.")
+    if pending.is_symlink() or not pending.is_dir():
+        raise TrustStateRecoveryRequired("Pending signed recovery evidence is not a directory.")
+    name = "appinstall-" + current + "-portable.tar.gz"
+    sums = pending / "SHA256SUMS"
+    archive = pending / name
+    if sums.is_symlink() or not sums.is_file() or sums.stat().st_size > MAX_JSON:
+        raise TrustStateRecoveryRequired("Pending signed checksums are missing or invalid.")
+    authenticated = release_manifest.verify_manifest(
+        pending / "appinstall-release.json", pending / "appinstall-release.json.asc",
+        sums_path=sums, tag="v" + current, expected_names={"portable": name})
+    verified = release_manifest.artifact(authenticated, "portable")
+    if (archive.is_symlink() or not archive.is_file()
+            or archive.stat().st_size != verified["size"] or verified["size"] > MAX_ARCHIVE
+            or file_digest(archive) != verified["sha256"]):
+        raise TrustStateRecoveryRequired("Pending recovery archive does not match the signed manifest.")
     with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-") as temp:
-        directory = Path(temp)
-        checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
-        if checksum_size != manifest["size"]:
-            raise PortableUpdateError("Checksum manifest length changed during download.")
-        signed, _, signed_size = downloader(signed_manifest["url"], limit=MAX_JSON)
-        if signed_size != signed_manifest["size"]:
-            raise PortableUpdateError("Signed release manifest length changed during download.")
-        signature_bytes, _, signature_size = downloader(signature["url"], limit=MAX_SIGNATURE)
-        if signature_size != signature["size"]:
-            raise PortableUpdateError("Release signature length changed during download.")
-        manifest_file = directory / "appinstall-release.json"
-        signature_file = directory / "appinstall-release.json.asc"
-        sums_file = directory / "SHA256SUMS"
-        manifest_file.write_bytes(signed)
-        signature_file.write_bytes(signature_bytes)
-        sums_file.write_bytes(checksum)
-        try:
-            authenticated = release_manifest.verify_manifest(
-                manifest_file, signature_file, sums_path=sums_file, tag=tag,
-                expected_names={"portable": archive["name"]})
-            trust_digest = release_manifest.check_sequence(authenticated)
-        except release_manifest.ManifestError as error:
-            raise PortableUpdateError("Release authentication failed: " + str(error)) from error
-        existing = release_manifest.read_trust_state()
-        if existing["sequence"] >= authenticated["sequence"]:
-            return False
-        release_manifest.advance_trust_state(authenticated, trust_digest)
-        return True
+        folder = unpack_archive(archive, Path(temp), current)
+        _check_installed_payload(folder, launcher, state)
+    return authenticated
+
+
+def reconcile_trust(installation):
+    """Reconcile a committed installation from retained, authenticated evidence."""
+    current, launcher, state = installation
+    floor = _read_floor()
+    pending = release_manifest.trust_state_path().parent / "portable-update-pending"
+    if not os.path.lexists(pending) and not (floor["release"] and floor["release"] != current):
+        return False
+    try:
+        with _portable_update_lock() as pending:
+            source_fd = os.open(state / ".source-update.lock",
+                                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(source_fd, "w") as source_lock:
+                fcntl.flock(source_lock, fcntl.LOCK_EX)
+                floor = _read_floor()
+                if installed_version(launcher) != current:
+                    raise TrustStateRecoveryRequired("Installed version changed during recovery.")
+                if not os.path.lexists(pending):
+                    if not floor["release"] or floor["release"] == current:
+                        return False
+                    raise TrustStateRecoveryRequired("Installed version and trust floor differ without recovery evidence.")
+                if (os.path.lexists(state / ".source-update")
+                        or os.path.lexists(state / ".source-update-quarantine")):
+                    raise TrustStateRecoveryRequired("Recover the interrupted source transaction before trust recovery.")
+                authenticated = _verify_pending_update(pending, installation)
+                digest = release_manifest.check_sequence(authenticated)
+                release_manifest.advance_trust_state(authenticated, digest)
+                _retire_signed_update(pending)
+                return True
+    except TrustStateRecoveryRequired:
+        raise
+    except (OSError, ValueError, release_manifest.ManifestError, PortableUpdateError) as error:
+        raise TrustStateRecoveryRequired("Portable signed evidence could not be reconciled: " + str(error)) from error
 
 
 def main(argv=None):
@@ -429,6 +465,10 @@ def main(argv=None):
     options = parser.parse_args(argv)
     try:
         installation = require_user_install()
+        recovered = not options.desktop_check and reconcile_trust(installation)
+        if recovered and options.desktop_update == "v" + installation[0]:
+            print("APPINSTALL_UPDATED=v" + installation[0])
+            return 0
         release = current_release()
         current = _version(installation[0])
         latest = _version(release[0])
@@ -437,9 +477,6 @@ def main(argv=None):
                 print("APPINSTALL_UPDATE=" + release[1])
             return 0
         if latest <= current:
-            if trust_needs_reconciliation(installation):
-                if reconcile_trust(installation, release):
-                    print("Trust state reconciled for installed v" + installation[0] + ".")
             raise PortableUpdateError("No newer published stable release is available.")
         tag = apply_update(options.desktop_update, installation, release)
         print("APPINSTALL_UPDATED=" + tag)
