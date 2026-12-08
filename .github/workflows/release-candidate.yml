@@ -156,6 +156,7 @@ jobs:
       - name: Verify exact build attestations
         if: github.event_name != 'pull_request'
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_DIGEST: ${{ github.sha }}
         run: |
           set -euo pipefail
