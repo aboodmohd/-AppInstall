@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -78,6 +79,7 @@ class ReleaseAssetTests(unittest.TestCase):
             self.verify()
 
 
+@unittest.skipUnless(shutil.which('git'), 'git is required for tag verification')
 class OwnerTagTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='appinstall-tag-')
