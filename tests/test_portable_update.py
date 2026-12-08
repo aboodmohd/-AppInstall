@@ -121,7 +121,10 @@ class PortableInstallTests(unittest.TestCase):
                                                "XDG_STATE_HOME": str(self.home / ".local/state")})
         self.xdgPatch.start()
         self.addCleanup(self.xdgPatch.stop)
-        self.rootPatch = patch.object(portable.os, "geteuid", return_value=1000)
+        # Patching the os module is global: use the real (non-root) uid so
+        # ownership checks in release_manifest agree with the created files.
+        self.rootPatch = patch.object(portable.os, "geteuid",
+                                      return_value=os.geteuid() or 1000)
         self.rootPatch.start()
         self.addCleanup(self.rootPatch.stop)
         self.nativePatch = patch.object(portable, "native_package_present", return_value=False)

@@ -57,7 +57,7 @@ evidence of a defect.
 | M3.6 signed CI fixture generator | Done | `tools/signed_release_fixture.py`: disposable key, genuine signed manifest, SHA256SUMS, temp-only anchor substitution, secret scan |
 | M3.6 attestations + publication gates | Implemented | exact identity verifier; guarded attestations in release workflow; verification-only publication gate. Hosted attestation verification remains owner-run. |
 | M3.8 user docs + owner runbook | Done | `docs/TRUST.md`; runbook in `docs/M3_TRUST_ARCHITECTURE.md` |
-| M3.9 independent final review | Open | interim review: no bypass in core; mediums fixed |
+| M3.9 independent final review | Reviewed | one high (primary fingerprint), four mediums and two lows found and addressed in `9cb924c`; no verification bypass found |
 
 Recovery rule: if the workspace is lost, resume from the latest pushed commit
 and this table.
