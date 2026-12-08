@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -520,6 +521,55 @@ def validate_legacy_evidence(evidence):
     return {'installed_version': version, 'transaction_context': context}
 
 
+def _legacy_file_evidence(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise TrustStateError('Legacy evidence is not a regular file: ' + path)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(64 * 1024), b''):
+            digest.update(chunk)
+    return {'path': path, 'sha256': digest.hexdigest()}
+
+
+def _persist_legacy_evidence(path, evidence, verified):
+    files = {name: _legacy_file_evidence(evidence[name])
+             for name in ('launcher', 'registry', 'deployment')}
+    if (files['launcher'] is None or files['registry'] is None
+            or (verified['transaction_context'] == 'portable-migration'
+                and files['deployment'] is None)):
+        raise TrustStateError('Legacy migration evidence disappeared before it could be recorded.')
+    payload = json.dumps({'schema': 1, 'authenticated': False, **verified, 'files': files},
+                         sort_keys=True).encode('utf-8')
+    record = path.parent / 'legacy-migration-evidence.json'
+    if os.path.lexists(record):
+        fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                    or stream.read(len(payload) + 1) != payload):
+                raise TrustStateError('Recorded legacy evidence changed; recovery is required.')
+    else:
+        fd, temporary = tempfile.mkstemp(prefix='.legacy-evidence-', dir=record.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temporary, record)
+        finally:
+            os.unlink(temporary)
+    directory = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def bootstrap_trust_state(legacy_evidence, path=None, era_path=None):
     """Create the explicit zero floor for a verified legacy migration only.
 
@@ -545,6 +595,8 @@ def bootstrap_trust_state(legacy_evidence, path=None, era_path=None):
                 raise TrustStateError(
                     'Security-era marker exists without a trust floor; refusing to bootstrap. '
                     'Recovery is required.')
+            verified = validate_legacy_evidence(legacy_evidence)
+            _persist_legacy_evidence(path, legacy_evidence, verified)
             value = {'schema': 1, 'sequence': 0, 'manifest_sha256': '',
                      'release': '', 'bootstrap': BOOTSTRAP_MARKER,
                      'authenticated': False,
