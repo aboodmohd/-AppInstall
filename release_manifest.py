@@ -260,15 +260,55 @@ def verify_signature(manifest_path, signature_path, *, public_key=None,
     return True
 
 
+def public_key_fingerprint(public_key, timeout=30):
+    """Return the single fingerprint contained in an armored public key."""
+    if (not isinstance(public_key, str) or not public_key
+            or len(public_key) > MAX_KEY or 'PRIVATE KEY' in public_key
+            or 'BEGIN PGP PUBLIC KEY BLOCK' not in public_key):
+        raise ManifestError('The rotation key is not a valid public key block.')
+    with tempfile.TemporaryDirectory(prefix='appinstall-rotation-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=public_key.encode(), env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=timeout)
+        if imported.returncode:
+            raise ManifestError('The rotation key could not be imported.')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=timeout)
+        fingerprints = [line.split(':')[9] for line in listing.stdout.splitlines()
+                        if line.startswith('fpr')]
+    if len(fingerprints) != 1 or not FINGERPRINT.fullmatch(fingerprints[0]):
+        raise ManifestError('The rotation key must contain exactly one fingerprint.')
+    return fingerprints[0]
+
+
 def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
-                    expected_names=None, public_key=None, fingerprint=None):
+                    expected_names=None, public_key=None, fingerprint=None,
+                    next_signature_path=None, authorized_public_key=None,
+                    authorized_fingerprint=None):
     """Verify then parse then cross-check SHA256SUMS. Never executes a release."""
-    verify_signature(manifest_path, signature_path, public_key=public_key,
-                     fingerprint=fingerprint)
+    try:
+        verify_signature(manifest_path, signature_path, public_key=public_key,
+                         fingerprint=fingerprint)
+    except ManifestError:
+        if not authorized_public_key or not authorized_fingerprint:
+            raise
+        verify_signature(manifest_path, signature_path, public_key=authorized_public_key,
+                         fingerprint=authorized_fingerprint)
     manifest = parse_manifest(Path(manifest_path).read_bytes(), tag=tag,
                               expected_names=expected_names)
     if sums_path is not None:
         check_sha256sums(manifest, Path(sums_path).read_text(encoding='utf-8'))
+    if manifest['next_key'] is not None:
+        if next_signature_path is None:
+            raise ManifestError('Key rotation requires a second signature.')
+        verify_signature(manifest_path, next_signature_path,
+                         public_key=manifest['next_key'],
+                         fingerprint=public_key_fingerprint(manifest['next_key']))
     return manifest
 
 
@@ -388,7 +428,8 @@ def read_trust_state(path=None, era_path=None):
 def _validate_trust_state(value):
     """Enforce exactly two states: bootstrap pending or authenticated."""
     allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
-               'bootstrap', 'authenticated', 'legacy_version', 'migration_context'}
+               'bootstrap', 'authenticated', 'legacy_version', 'migration_context',
+               'authorized_fingerprint', 'authorized_public_key'}
     if (not isinstance(value, dict) or value.get('schema') != 1
             or not _is_int(value.get('sequence')) or value['sequence'] < 0
             or not isinstance(value.get('manifest_sha256'), str)
@@ -414,6 +455,17 @@ def _validate_trust_state(value):
                 or 'legacy_version' in value or 'migration_context' in value):
             raise TrustStateError(
                 'Authenticated trust state is inconsistent; it was preserved. Recovery is required.')
+        authorized_fingerprint = value.get('authorized_fingerprint')
+        authorized_public_key = value.get('authorized_public_key')
+        if authorized_fingerprint is not None or authorized_public_key is not None:
+            if (not isinstance(authorized_fingerprint, str)
+                    or not FINGERPRINT.fullmatch(authorized_fingerprint)
+                    or not isinstance(authorized_public_key, str)
+                    or len(authorized_public_key) > MAX_KEY
+                    or 'PRIVATE KEY' in authorized_public_key
+                    or 'BEGIN PGP PUBLIC KEY BLOCK' not in authorized_public_key):
+                raise TrustStateError(
+                    'Authorized rotation key in trust state is invalid; recovery is required.')
 
 
 def check_sequence(manifest, state=None):
@@ -429,7 +481,7 @@ def check_sequence(manifest, state=None):
     return digest
 
 
-def advance_trust_state(manifest, digest, path=None):
+def advance_trust_state(manifest, digest, path=None, next_fingerprint=None):
     """Raise the floor after a successful install; it is never lowered."""
     path = Path(path) if path is not None else trust_state_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -447,6 +499,14 @@ def advance_trust_state(manifest, digest, path=None):
                 return state
             value = {'schema': 1, 'sequence': manifest['sequence'],
                      'manifest_sha256': digest, 'release': manifest['release']}
+            if manifest.get('next_key') is not None:
+                if next_fingerprint != public_key_fingerprint(manifest['next_key']):
+                    raise TrustStateError('Key rotation signature was not verified.')
+                value['authorized_fingerprint'] = next_fingerprint
+                value['authorized_public_key'] = manifest['next_key']
+            elif state.get('authorized_fingerprint'):
+                value['authorized_fingerprint'] = state['authorized_fingerprint']
+                value['authorized_public_key'] = state['authorized_public_key']
             temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:

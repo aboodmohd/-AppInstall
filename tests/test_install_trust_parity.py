@@ -55,21 +55,28 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
             signature.unlink()
         return directory, value
 
-    def embedded(self, directory, state_home):
+    def embedded(self, directory, state_home, next_signature='', authorized=None):
         snippet = (f'source "{self.script}"; '
                    f'verify_signed_release "{directory}" "abood-appinstall-1.10.4-1-any.pkg.tar.zst" '
-                   f'"v1.10.4" arch')
+                   f'"v1.10.4" arch "" "{next_signature}"')
+        environment = dict(os.environ, XDG_STATE_HOME=str(state_home),
+                           XDG_DATA_HOME=str(state_home / 'data'))
+        if authorized:
+            environment.update(authorized)
         result = subprocess.run(['bash', '-c', snippet], capture_output=True, text=True,
-                                timeout=120, env=dict(os.environ, XDG_STATE_HOME=str(state_home)))
+                                timeout=120, env=environment)
         return result.returncode == 0, result.stderr.strip()
 
-    def shared(self, directory, state_home):
+    def shared(self, directory, state_home, next_signature=None, authorized=None):
         try:
             rm.verify_manifest(
                 directory / 'appinstall-release.json',
                 directory / 'appinstall-release.json.asc',
                 sums_path=directory / 'SHA256SUMS', tag='v1.10.4',
-                public_key=self.public, fingerprint=self.fingerprint)
+                public_key=self.public, fingerprint=self.fingerprint,
+                next_signature_path=next_signature,
+                authorized_public_key=(authorized or {}).get('APPINSTALL_AUTHORIZED_PUBLIC_KEY'),
+                authorized_fingerprint=(authorized or {}).get('APPINSTALL_AUTHORIZED_FINGERPRINT'))
             # The embedded verifier also enforces the floor; mirror the read.
             rm.check_sequence(rm.parse_manifest(
                 (directory / 'appinstall-release.json').read_bytes()),
@@ -212,10 +219,38 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
             {'schema': 1, 'sequence': 1, 'manifest_sha256': 'not-a-hash', 'release': 5}))
         self.assert_parity(directory, state, False)
 
+    def test_key_rotation_decisions_match_between_verifiers(self):
+        from tests.test_release_manifest import generate_key
+        new_home = self.root / 'parity-rotated-key'
+        new_fpr, new_public = generate_key(new_home, 'Parity Rotation <rotate@example.invalid>')
+        transition = self.case('rotation', sequence=8, mutate=lambda d, v: v.update(next_key=new_public))
+        directory, value = transition
+        next_signature = directory / 'appinstall-release.json.next.asc'
+        sign(new_home, new_fpr, directory / 'appinstall-release.json', next_signature)
+        state_home = self.root / 'state-rotation'
+        state_home.mkdir(parents=True, exist_ok=True)
+        embedded_ok, embedded_error = self.embedded(directory, state_home, str(next_signature))
+        self.assertTrue(embedded_ok, embedded_error)
+        authorized = {'APPINSTALL_AUTHORIZED_PUBLIC_KEY': new_public,
+                      'APPINSTALL_AUTHORIZED_FINGERPRINT': new_fpr}
+        later = self.root / 'rotation-later'
+        later.mkdir()
+        signed = manifest(sequence=9, release='1.10.4')
+        later_file = later / 'appinstall-release.json'
+        later_file.write_text(json.dumps(signed, sort_keys=True))
+        sign(new_home, new_fpr, later_file, later / 'appinstall-release.json.asc')
+        (later / 'SHA256SUMS').write_text(rm.sha256sums_text(signed))
+        state_later = self.root / 'state-rotation-later'
+        state_later.mkdir(parents=True, exist_ok=True)
+        embedded_ok, embedded_error = self.embedded(later, state_later, authorized=authorized)
+        shared_ok, shared_error = self.shared(later, state_later, authorized=authorized)
+        self.assertTrue(embedded_ok, embedded_error)
+        self.assertTrue(shared_ok, shared_error)
+
     def test_advance_records_and_never_lowers_the_floor(self):
         directory, value = self.case('advance', sequence=8)
         state = self.root / 'state-advance'
-        env = dict(os.environ, XDG_STATE_HOME=str(state))
+        env = dict(os.environ, XDG_STATE_HOME=str(state), XDG_DATA_HOME=str(state / 'data'))
         verify = (f'source "{self.script}"; verify_signed_release "{directory}" '
                   f'"abood-appinstall-1.10.4-1-any.pkg.tar.zst" "v1.10.4" arch')
         verified = subprocess.run(['bash', '-c', verify], env=env, capture_output=True, text=True)

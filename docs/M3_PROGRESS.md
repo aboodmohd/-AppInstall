@@ -13,24 +13,24 @@ evidence of a defect.
 
 ## Approved L4 implementation sequence
 
-- [ ] **L4.2:** At the native and portable migration entry points, identify and
-  validate the legacy installation under the transaction lock, before replacing
-  any installation files. Reuse the existing zero-floor bootstrap; fail closed
-  on incomplete evidence or a marker without a floor. Test refusal before any
-  replacement as well as a genuine legacy migration.
-- [ ] **L4.3:** Persist recovery evidence before mutation with private permissions,
-  atomic publication and directory sync. Keep legacy evidence unauthenticated;
-  keep signed manifest, signature and checksums distinct and re-verifiable.
-  Advance the authenticated floor only after verifying the installed result.
-  Exercise interruption before mutation and after installation but before
-  trust-floor advancement.
-- [ ] **L4.4:** Require reconciliation before any later update when installation and
-  floor disagree. Authenticate recovery evidence for the installed release;
-  refuse corrupted, replayed or mismatched evidence without lowering the floor.
-- [ ] **L4.5:** Report recovery-required separately from not-installed and ordinary
-  errors at the CLI and desktop UI boundaries.
-- [ ] **L4.6:** Run isolated, genuine signed end-to-end migration and interruption
-  tests alongside all 18 lifecycle regression assertions, then verify hosted CI.
+- [x] **L4.2:** Legacy evidence is captured and validated under the source or
+  native transaction lock before replacement. Missing registry evidence and
+  marker-without-floor cases refuse before mutation.
+- [x] **L4.3:** Legacy evidence is persisted privately before mutation. Portable
+  and native updates retain the signed manifest, signature, checksums and
+  artifact before installation, then advance the authenticated floor only after
+  verifying the installed launcher/package.
+- [x] **L4.4:** Reconciliation runs before another update or release lookup.
+  Retained evidence is re-verified locally; modified installed payloads refuse
+  and leave the floor unchanged.
+- [x] **L4.5:** CLI reports `APPINSTALL_UPDATE_ERROR=recovery-required` with exit
+  code 6; the desktop manager shows a recovery action instead of a retry.
+- [x] **L4.6:** Genuine disposable-GPG portable and native migration, interruption,
+  reconciliation and rollback tests pass, together with all 1034 local tests
+  and hosted CI.
+- [x] **M3.7:** Transition manifests require a second signature from `next_key`.
+  The verified rotation fingerprint and public key are stored in trust state,
+  and later releases may be authenticated by that authorized key.
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -43,12 +43,12 @@ evidence of a defect.
 | L4.1 legacy evidence validation | Done | version <= 1.10.3, context, containment, ownership, executability, portable deployment |
 | L4.1b symlinked-parent and path-escape refusal | Done | registry/deployment must resolve under `$XDG_DATA_HOME/appinstall`; no symlinked ancestors |
 | L4.2 security-era marker (Option 1) | Done | atomic, never overwritten, corrupt/symlink refused; marker without floor = recovery required; bootstrap refuses marker-only state under the lock; installer parity |
-| L4.2 bootstrap integration in migration paths | Open | guarded import + pre-replacement evidence wiring |
-| L4.3 durable evidence before mutation | Open | |
-| L4.4 mandatory reconciliation before updates | Open | |
-| L4.5 CLI/GUI recovery distinction | Open | |
-| L4.6 full genuine acceptance tests | Open | |
-| M3.7 rotation/transition enforcement | Open | `next_key` shape only; documented as not enforced |
+| L4.2 bootstrap integration in migration paths | Done | native and portable validation under transaction locks before replacement |
+| L4.3 durable evidence before mutation | Done | private legacy record plus retained signed evidence; floor after verified install |
+| L4.4 mandatory reconciliation before updates | Done | local signed evidence verification; mismatch leaves floor unchanged |
+| L4.5 CLI/GUI recovery distinction | Done | exit 6 and desktop recovery action |
+| L4.6 full genuine acceptance tests | Done | disposable-GPG lifecycle tests; 1034 local tests; hosted CI |
+| M3.7 rotation/transition enforcement | Done | dual-signature transition; authorized key stored in trust state |
 | M3.6 signed CI fixture generator | Done | `tools/signed_release_fixture.py`: disposable key, genuine signed manifest, SHA256SUMS, temp-only anchor substitution, secret scan |
 | M3.6 attestations + publication gates | Open | hosted attestation verification BLOCKED |
 | M3.8 user docs + owner runbook | Open | |

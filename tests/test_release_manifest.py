@@ -299,6 +299,71 @@ class SecurityEraTests(unittest.TestCase):
         return path
 
 
+class KeyRotationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='appinstall-rotation-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.root))
+        environment = patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(self.root / 'state'),
+            'XDG_DATA_HOME': str(self.root / 'data'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.old_home = self.root / 'old'
+        self.old_fpr, self.old_public = generate_key(self.old_home, 'Old <old@example.invalid>')
+        self.new_home = self.root / 'new'
+        self.new_fpr, self.new_public = generate_key(self.new_home, 'New <new@example.invalid>')
+        self.manifest_path = self.root / 'appinstall-release.json'
+        self.signature = self.root / 'appinstall-release.json.asc'
+        self.next_signature = self.root / 'appinstall-release.json.next.asc'
+        self.sums = self.root / 'SHA256SUMS'
+        self.value = manifest(sequence=6, next_key=self.new_public)
+        self.manifest_path.write_text(json.dumps(self.value, sort_keys=True))
+        self.sums.write_text(rm.sha256sums_text(self.value))
+        sign(self.old_home, self.old_fpr, self.manifest_path, self.signature)
+
+    def verify(self, **kwargs):
+        return rm.verify_manifest(self.manifest_path, self.signature,
+                                  sums_path=self.sums, public_key=self.old_public,
+                                  fingerprint=self.old_fpr, **kwargs)
+
+    def test_transition_manifest_requires_a_signature_from_the_next_key(self):
+        with self.assertRaisesRegex(rm.ManifestError, 'rotation'):
+            self.verify()
+        other_home = self.root / 'other'
+        other_fpr, _ = generate_key(other_home, 'Other <other@example.invalid>')
+        sign(other_home, other_fpr, self.manifest_path, self.next_signature)
+        with self.assertRaisesRegex(rm.ManifestError, 'unpinned key'):
+            self.verify(next_signature_path=self.next_signature)
+        sign(self.new_home, self.new_fpr, self.manifest_path, self.next_signature)
+        self.assertEqual(self.verify(next_signature_path=self.next_signature)['sequence'], 6)
+
+    def test_authorized_key_is_recorded_and_can_sign_later_releases(self):
+        sign(self.new_home, self.new_fpr, self.manifest_path, self.next_signature)
+        verified = self.verify(next_signature_path=self.next_signature)
+        digest = rm.check_sequence(verified)
+        state = rm.advance_trust_state(verified, digest,
+                                       next_fingerprint=self.new_fpr)
+        self.assertEqual(state['authorized_fingerprint'], self.new_fpr)
+        self.assertIn('BEGIN PGP PUBLIC KEY BLOCK', state['authorized_public_key'])
+        later = manifest(sequence=7, release='1.10.5')
+        later_path = self.root / 'later.json'
+        later_sig = self.root / 'later.json.asc'
+        later_path.write_text(json.dumps(later, sort_keys=True))
+        sign(self.new_home, self.new_fpr, later_path, later_sig)
+        result = rm.verify_manifest(later_path, later_sig,
+                                    public_key=state['authorized_public_key'],
+                                    fingerprint=state['authorized_fingerprint'])
+        self.assertEqual(result['release'], '1.10.5')
+
+    def test_rotation_without_verified_fingerprint_does_not_advance_state(self):
+        sign(self.new_home, self.new_fpr, self.manifest_path, self.next_signature)
+        verified = self.verify(next_signature_path=self.next_signature)
+        with self.assertRaisesRegex(rm.TrustStateError, 'not verified'):
+            rm.advance_trust_state(verified, rm.check_sequence(verified))
+        self.assertFalse(rm.trust_state_path().exists())
+
+
 class ManifestValidationTests(unittest.TestCase):
     def parse(self, value):
         return rm.parse_manifest(json.dumps(value, sort_keys=True).encode())

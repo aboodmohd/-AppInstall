@@ -103,7 +103,15 @@ def read_state(path, legacy=None):
     except (OSError, ValueError):
         fail('trust state is corrupt; it was preserved')
     allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
-               'bootstrap', 'authenticated', 'legacy_version', 'migration_context'}
+               'bootstrap', 'authenticated', 'legacy_version', 'migration_context',
+               'authorized_fingerprint', 'authorized_public_key'}
+    if value.get('authorized_fingerprint') is not None:
+        check(isinstance(value['authorized_fingerprint'], str)
+              and re.fullmatch(r'[0-9A-F]{40}', value['authorized_fingerprint'])
+              and isinstance(value.get('authorized_public_key'), str)
+              and len(value['authorized_public_key']) <= 32768
+              and 'PRIVATE KEY' not in value['authorized_public_key'],
+              'authorized rotation key in trust state is invalid')
     check(isinstance(value, dict) and value.get('schema') == 1
           and type(value.get('sequence')) is int and value['sequence'] >= 0
           and isinstance(value.get('manifest_sha256'), str)
@@ -213,6 +221,54 @@ def write_private_record(path, payload):
         os.fsync(parent)
     finally:
         os.close(parent)
+
+
+def key_fingerprint(key_text):
+    check(isinstance(key_text, str) and key_text and len(key_text) <= 32768
+          and 'PRIVATE KEY' not in key_text
+          and 'BEGIN PGP PUBLIC KEY BLOCK' in key_text,
+          'rotation key is not a valid public key block')
+    with tempfile.TemporaryDirectory(prefix='.appinstall-rotation-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=key_text.encode(), env=env, capture_output=True)
+        check(imported.returncode == 0, 'rotation key could not be imported')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, capture_output=True, text=True).stdout
+    found = [line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr')]
+    check(len(found) == 1 and re.fullmatch(r'[0-9A-F]{40}', found[0]),
+          'rotation key must contain exactly one fingerprint')
+    return found[0]
+
+
+def gpg_verify(manifest_file, signature_file, key_text, expected, label):
+    for tool in ('gpg', 'gpgv'):
+        if not shutil.which(tool):
+            raise ValueError(tool + ' is required to verify releases')
+    with tempfile.TemporaryDirectory(prefix='.appinstall-trust-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=key_text.encode(), env=env, capture_output=True)
+        if imported.returncode:
+            raise ValueError(label + ' public key could not be loaded')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, capture_output=True, text=True).stdout
+        if expected not in listing:
+            raise ValueError(label + ' fingerprint does not match')
+        result = subprocess.run(['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+                                 str(signature_file), str(manifest_file)],
+                                env=env, capture_output=True, text=True)
+        status = result.stdout
+        valid = [line.split()[2] for line in status.splitlines()
+                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        if not (result.returncode == 0 and valid == [expected]
+                and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
+                and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status):
+            raise ValueError(label + ' signature is missing, invalid, expired, revoked or from another key')
 
 
 marker = read_era()
@@ -330,28 +386,16 @@ signature_path = directory / 'appinstall-release.json.asc'
 sums_path = directory / 'SHA256SUMS'
 for path in (key_file, manifest_path, signature_path, sums_path):
     check(path.is_file() and not path.is_symlink(), 'signed manifest, signature, key or SHA256SUMS is missing')
-for tool in ('gpg', 'gpgv'):
-    check(shutil.which(tool), tool + ' is required to verify releases')
-with tempfile.TemporaryDirectory() as folder:
-    home = Path(folder)
-    home.chmod(0o700)
-    env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
-    imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
-                              input=key_file.read_bytes(), env=env, capture_output=True)
-    check(imported.returncode == 0, 'the pinned public key could not be loaded')
-    listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'], env=env,
-                             capture_output=True, text=True).stdout
-    check(fingerprint in listing, 'the pinned key fingerprint does not match')
-    result = subprocess.run(['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
-                             str(signature_path), str(manifest_path)],
-                            env=env, capture_output=True, text=True)
-    status = result.stdout
-    valid = [line.split()[2] for line in status.splitlines()
-             if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
-    check(result.returncode == 0 and valid == [fingerprint]
-          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
-          and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status,
-          'signature is missing, invalid, expired, revoked or from another key')
+try:
+    gpg_verify(manifest_path, signature_path, key_file.read_text(encoding='utf-8'),
+               fingerprint, 'pinned release key')
+except ValueError as primary_error:
+    authorized_key = os.environ.get('APPINSTALL_AUTHORIZED_PUBLIC_KEY', '')
+    authorized_fingerprint = os.environ.get('APPINSTALL_AUTHORIZED_FINGERPRINT', '')
+    if not authorized_key or not authorized_fingerprint:
+        fail(str(primary_error))
+    gpg_verify(manifest_path, signature_path, authorized_key,
+               authorized_fingerprint, 'authorized rotation key')
 raw = manifest_path.read_bytes()
 check(len(raw) <= MAX_MANIFEST, 'manifest exceeds the size limit')
 try:
@@ -420,6 +464,12 @@ for line in sums_path.read_text(encoding='utf-8').splitlines():
     sums.append((item.group(1).lower(), item.group(2)))
 check(sorted(sums) == sorted((a['sha256'], a['name']) for a in artifacts),
       'SHA256SUMS does not match the signed manifest')
+if manifest['next_key'] is not None:
+    next_signature = Path(sys.argv[7]) if len(sys.argv) > 8 else Path('')
+    check(next_signature.is_file() and not next_signature.is_symlink(),
+          'key rotation requires a second signature')
+    gpg_verify(manifest_path, next_signature, manifest['next_key'],
+               key_fingerprint(manifest['next_key']), 'rotation key')
 legacy = None
 if native_old and not os.path.lexists(state_path) and marker is None:
     legacy = native_legacy_evidence(native_old)
@@ -431,13 +481,39 @@ check(manifest['sequence'] >= current['sequence'],
 check(not (manifest['sequence'] == current['sequence'] and current['manifest_sha256']
            and digest != current['manifest_sha256']),
       'a different release claims an already trusted sequence')
+pending = {'schema': 1, 'sequence': manifest['sequence'], 'manifest_sha256': digest,
+           'release': manifest['release']}
+if manifest['next_key'] is not None:
+    pending['authorized_fingerprint'] = key_fingerprint(manifest['next_key'])
+    pending['authorized_public_key'] = manifest['next_key']
+elif current.get('authorized_fingerprint'):
+    pending['authorized_fingerprint'] = current['authorized_fingerprint']
+    pending['authorized_public_key'] = current['authorized_public_key']
 (directory / 'trust-advance.json').write_text(json.dumps(
-    {'schema': 1, 'sequence': manifest['sequence'], 'manifest_sha256': digest,
-     'release': manifest['release']}, sort_keys=True), encoding='utf-8')
+    pending, sort_keys=True), encoding='utf-8')
 print('Signed release verified: v' + manifest['release'] + ' sequence ' + str(manifest['sequence']))
 TRUST
 }
-verify_signed_release() { _trust_python verify "$@"; }
+load_trust_keys() {
+  local state="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/trust-state.json"
+  [[ -f "$state" && ! -L "$state" ]] || return 0
+  local values
+  values="$(python3 - "$state" <<'PY'
+import json, shlex, sys
+from pathlib import Path
+try:
+    value = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+except (OSError, ValueError):
+    raise SystemExit(0)
+if value.get('authorized_fingerprint') and value.get('authorized_public_key'):
+    print('APPINSTALL_AUTHORIZED_FINGERPRINT=' + shlex.quote(str(value['authorized_fingerprint'])))
+    print('APPINSTALL_AUTHORIZED_PUBLIC_KEY=' + shlex.quote(str(value['authorized_public_key'])))
+PY
+)" || return 0
+  [[ -z "$values" ]] || eval "export $values"
+}
+
+verify_signed_release() { load_trust_keys; _trust_python verify "$@"; }
 advance_signed_release() { _trust_python advance "$@"; }
 bootstrap_native_release() { _trust_python bootstrap-native "$1" "" "" "" "$2"; }
 stage_native_evidence() { _trust_python stage-native "$1" "$2" "" "" ""; }
@@ -728,7 +804,7 @@ api_get() { # path -> stdout
   printf '%s\n' "$out"
 }
 
-# resolve_release -> "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url"
+# resolve_release -> "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url|next_signature_url"
 resolve_release() {
   local json
   local family="${1:-arch}"
@@ -756,14 +832,15 @@ try:
     for asset in data["assets"]:
         name, url = asset["name"], asset["browser_download_url"]
         if (name in ("SHA256SUMS", "appinstall-release.json",
-                    "appinstall-release.json.asc")
+                    "appinstall-release.json.asc", "appinstall-release.json.next.asc")
                 or re.fullmatch(package_pattern, name)):
             expected = "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/" + name
             local_fixture = bool(sys.argv[1]) and urlparse(url).scheme == "file" and url.endswith("/" + name)
             if url != expected and not local_fixture:
                 raise ValueError("unexpected asset URL")
             key = {"SHA256SUMS": "sums", "appinstall-release.json": "manifest",
-                   "appinstall-release.json.asc": "signature"}.get(name, "pkg")
+                   "appinstall-release.json.asc": "signature",
+                   "appinstall-release.json.next.asc": "next_signature"}.get(name, "pkg")
             if key in found:
                 raise ValueError("ambiguous release assets")
             found[key] = (name, url)
@@ -773,7 +850,8 @@ try:
         raise ValueError("Debian package version does not match release")
     if sys.argv[2] == "fedora" and not pkg[0].startswith("abood-appinstall-" + tag[1:] + "-"):
         raise ValueError("Fedora RPM version does not match release")
-    print("|".join((tag, pkg[1], sums[1], pkg[0], manifest_asset[1], signature[1])))
+    next_signature = found.get("next_signature", ("", ""))[1]
+    print("|".join((tag, pkg[1], sums[1], pkg[0], manifest_asset[1], signature[1], next_signature)))
 except (ValueError, KeyError, TypeError):
     sys.exit(4)
 ' "$TEST_RELEASES_JSON" "$family" <<<"$json" || return 4
@@ -1597,7 +1675,7 @@ main() {
   local release tag pkg_url sums_url pkg_name
   release="$(resolve_release "$family")" ||
     die 4 "No $PACKAGE_ID asset for $family in the latest stable release, or the release could not be fetched. Legacy appinstall assets are not accepted."
-  IFS='|' read -r tag pkg_url sums_url pkg_name manifest_url signature_url <<<"$release"
+  IFS='|' read -r tag pkg_url sums_url pkg_name manifest_url signature_url next_signature_url <<<"$release"
   local pkg_ver
   pkg_ver="$(package_version_from_asset "$pkg_name")"
   info "Latest stable: ${tag} — asset: ${pkg_name}"
@@ -1675,7 +1753,13 @@ main() {
   if ((installed == 1 && already_current == 0)); then
     legacy_native="$installed_rel"
   fi
-  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family" "$legacy_native"; then
+  local next_signature_file=""
+  if [[ -n "$next_signature_url" ]]; then
+    download_to "$next_signature_url" "${TMP_DIR}/appinstall-release.json.next.asc" ||
+      die 4 "Rotation signature download failed; nothing was installed."
+    next_signature_file="${TMP_DIR}/appinstall-release.json.next.asc"
+  fi
+  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family" "$legacy_native" "$next_signature_file"; then
     bad "Release signature verification FAILED."
     bad "Nothing was installed. Do not disable verification; check your network or proxy,"
     bad "or report this at $PROJECT_URL/issues."

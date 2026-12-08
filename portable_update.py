@@ -107,7 +107,7 @@ def parse_release(data):
     version = tag[1:]
     archive_name = "appinstall-" + version + "-portable.tar.gz"
     names = (archive_name, "SHA256SUMS", "appinstall-release.json",
-             "appinstall-release.json.asc")
+             "appinstall-release.json.asc", "appinstall-release.json.next.asc")
     assets = data.get("assets")
     if not isinstance(assets, list):
         raise PortableUpdateError("Release assets are missing.")
@@ -126,11 +126,11 @@ def parse_release(data):
         if url != expected or type(size) is not int or not (0 < size <= limit):
             raise PortableUpdateError("Release asset URL or size is not trusted: " + name)
         selected[name] = {"name": name, "url": url, "size": size}
-    if any(name not in selected for name in names):
+    if any(name not in selected for name in names[:-1]):
         raise PortableUpdateError("This release does not include the verified portable source asset.")
     return (version, tag, selected[archive_name], selected["SHA256SUMS"],
             selected["appinstall-release.json"],
-            selected["appinstall-release.json.asc"])
+            selected["appinstall-release.json.asc"], selected.get(names[-1]))
 
 
 def current_release():
@@ -298,7 +298,8 @@ def _portable_update_lock():
         yield root / "portable-update-pending"
 
 
-def _publish_verified_update(installation, version, folder, evidence, authenticated, digest):
+def _publish_verified_update(installation, version, folder, evidence, authenticated, digest,
+                             next_fingerprint=None):
     current, launcher, state = installation
     with _portable_update_lock() as pending:
         if os.path.lexists(pending):
@@ -324,7 +325,8 @@ def _publish_verified_update(installation, version, folder, evidence, authentica
         if installed_version(launcher) != version or launcher.read_bytes() != (folder / "appinstall").read_bytes():
             raise TrustStateRecoveryRequired("Installed launcher does not match the verified archive.")
         try:
-            release_manifest.advance_trust_state(authenticated, digest)
+            release_manifest.advance_trust_state(authenticated, digest,
+                                                 next_fingerprint=next_fingerprint)
             _retire_signed_update(pending)
         except (OSError, release_manifest.TrustStateError) as error:
             raise TrustStateRecoveryRequired(
@@ -334,7 +336,7 @@ def _publish_verified_update(installation, version, folder, evidence, authentica
 
 def apply_update(tag, installation, release, downloader=_fetch):
     """Install verified user-source files via the existing recoverable transaction."""
-    version, release_tag, archive, manifest, signed_manifest, signature = release
+    version, release_tag, archive, manifest, signed_manifest, signature, next_signature = release
     if tag != release_tag:
         raise PortableUpdateError("Published release changed; check for updates again.")
     current = installation[0]
@@ -352,18 +354,35 @@ def apply_update(tag, installation, release, downloader=_fetch):
         signature_bytes, _, signature_size = downloader(signature["url"], limit=MAX_SIGNATURE)
         if signature_size != signature["size"]:
             raise PortableUpdateError("Release signature length changed during download.")
+        next_signature_bytes = None
+        if next_signature is not None:
+            next_signature_bytes, _, next_signature_size = downloader(
+                next_signature["url"], limit=MAX_SIGNATURE)
+            if next_signature_size != next_signature["size"]:
+                raise PortableUpdateError("Rotation signature length changed during download.")
         manifest_file = directory / "appinstall-release.json"
         signature_file = directory / "appinstall-release.json.asc"
+        next_signature_file = directory / "appinstall-release.json.next.asc"
         sums_file = directory / "SHA256SUMS"
         manifest_file.write_bytes(signed)
         signature_file.write_bytes(signature_bytes)
         sums_file.write_bytes(checksum)
+        evidence_files = [manifest_file, signature_file, sums_file]
+        if next_signature_bytes is not None:
+            next_signature_file.write_bytes(next_signature_bytes)
+            evidence_files.append(next_signature_file)
+        floor = _read_floor()
         try:
             authenticated = release_manifest.verify_manifest(
                 manifest_file, signature_file, sums_path=sums_file, tag=release_tag,
-                expected_names={"portable": archive["name"]})
+                expected_names={"portable": archive["name"]},
+                next_signature_path=next_signature_file if next_signature_bytes is not None else None,
+                authorized_public_key=floor.get('authorized_public_key'),
+                authorized_fingerprint=floor.get('authorized_fingerprint'))
             verified_archive = release_manifest.artifact(authenticated, "portable")
             trust_digest = release_manifest.check_sequence(authenticated)
+            next_fingerprint = (release_manifest.public_key_fingerprint(authenticated['next_key'])
+                                if authenticated.get('next_key') else None)
         except release_manifest.ManifestError as error:
             raise PortableUpdateError("Release authentication failed: " + str(error)) from error
         archive_file = directory / archive["name"]
@@ -373,9 +392,8 @@ def apply_update(tag, installation, release, downloader=_fetch):
             raise PortableUpdateError("Archive hash or size does not match SHA256SUMS.")
         folder = unpack_archive(archive_file, directory, version)
         try:
-            _publish_verified_update(installation, version, folder,
-                                     (manifest_file, signature_file, sums_file, archive_file),
-                                     authenticated, trust_digest)
+            _publish_verified_update(installation, version, folder, evidence_files + [archive_file],
+                                     authenticated, trust_digest, next_fingerprint)
         except OSError as error:
             raise PortableUpdateError("Could not preserve portable update evidence: " + str(error)) from error
     return release_tag
@@ -416,9 +434,14 @@ def _verify_pending_update(pending, installation):
     archive = pending / name
     if sums.is_symlink() or not sums.is_file() or sums.stat().st_size > MAX_JSON:
         raise TrustStateRecoveryRequired("Pending signed checksums are missing or invalid.")
+    next_signature = pending / "appinstall-release.json.next.asc"
+    floor = _read_floor()
     authenticated = release_manifest.verify_manifest(
         pending / "appinstall-release.json", pending / "appinstall-release.json.asc",
-        sums_path=sums, tag="v" + current, expected_names={"portable": name})
+        sums_path=sums, tag="v" + current, expected_names={"portable": name},
+        next_signature_path=next_signature if next_signature.is_file() else None,
+        authorized_public_key=floor.get('authorized_public_key'),
+        authorized_fingerprint=floor.get('authorized_fingerprint'))
     verified = release_manifest.artifact(authenticated, "portable")
     if (archive.is_symlink() or not archive.is_file()
             or archive.stat().st_size != verified["size"] or verified["size"] > MAX_ARCHIVE
@@ -455,7 +478,10 @@ def reconcile_trust(installation):
                     raise TrustStateRecoveryRequired("Recover the interrupted source transaction before trust recovery.")
                 authenticated = _verify_pending_update(pending, installation)
                 digest = release_manifest.check_sequence(authenticated)
-                release_manifest.advance_trust_state(authenticated, digest)
+                next_fingerprint = (release_manifest.public_key_fingerprint(authenticated['next_key'])
+                                    if authenticated.get('next_key') else None)
+                release_manifest.advance_trust_state(authenticated, digest,
+                                                     next_fingerprint=next_fingerprint)
                 _retire_signed_update(pending)
                 return True
     except TrustStateRecoveryRequired:

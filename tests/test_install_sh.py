@@ -231,7 +231,7 @@ class ReleaseResolutionTests(unittest.TestCase):
     def test_resolves_tag_and_asset_urls(self):
         rc, line, err = self.resolve(self.RELEASE_JSON)
         self.assertEqual(rc, 0)
-        tag, pkg_url, sums_url, pkg_name, manifest_url, signature_url = line.split("|")
+        tag, pkg_url, sums_url, pkg_name, manifest_url, signature_url, _ = line.split("|")
         self.assertEqual(tag, "v1.0.0")
         self.assertEqual(pkg_name, "abood-appinstall-1.0.0-1-any.pkg.tar.zst")
         self.assertTrue(pkg_url.endswith("abood-appinstall-1.0.0-1-any.pkg.tar.zst"))
