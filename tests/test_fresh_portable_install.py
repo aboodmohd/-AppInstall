@@ -77,12 +77,14 @@ class FreshPortableInstallTests(unittest.TestCase):
              signer[1] if signer else self.fingerprint, manifest, signature)
         return manifest, signature
 
-    def install(self, manifest, signature, archive=None, source=None):
+    def install(self, manifest, signature, archive=None, source=None, next_signature=None):
+        extra = (['--release-next-signature', str(next_signature)]
+                 if next_signature else [])
         return subprocess.run(
             ['bash', str((source or self.source) / 'install-user.sh'),
              '--release-manifest', str(manifest),
              '--release-signature', str(signature),
-             '--release-archive', str(archive or self.archive)],
+             '--release-archive', str(archive or self.archive), *extra],
             cwd=str(source or self.source), env=self.env,
             capture_output=True, text=True, timeout=180)
 
@@ -136,6 +138,32 @@ print(rm.read_trust_state()["sequence"])
         result = self.install(manifest, signature, modified)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse((self.home / '.local/bin/abood-appinstall').exists())
+        self.assertFalse(self.trust_state().exists())
+
+    def test_transition_fresh_install_records_the_authorized_key(self):
+        rotation = self.case / 'rotation'
+        rotation.mkdir()
+        new_fpr, new_public = generate_key(rotation, 'Rotation <rotation@example.invalid>')
+        manifest, signature = self.release(
+            sequence=50, mutate=lambda value: value.update(next_key=new_public))
+        next_signature = self.case / 'next.asc'
+        sign(rotation, new_fpr, manifest, next_signature)
+        result = self.install(manifest, signature, next_signature=next_signature)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        floor = json.loads(self.trust_state().read_text())
+        self.assertEqual(floor['authorized_fingerprint'], new_fpr)
+        self.assertIn('BEGIN PGP PUBLIC KEY BLOCK', floor['authorized_public_key'])
+
+    def test_transition_without_valid_next_signature_installs_nothing(self):
+        rotation = self.case / 'rotation'
+        rotation.mkdir()
+        new_fpr, new_public = generate_key(rotation, 'Rotation <rotation@example.invalid>')
+        manifest, signature = self.release(
+            sequence=50, mutate=lambda value: value.update(next_key=new_public))
+        next_signature = self.case / 'next.asc'
+        sign(self.gnupg, self.fingerprint, manifest, next_signature)
+        result = self.install(manifest, signature, next_signature=next_signature)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(self.trust_state().exists())
 
     def test_installed_tree_must_match_the_signed_archive(self):

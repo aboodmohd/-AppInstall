@@ -545,6 +545,15 @@ def advance_trust_state(manifest, digest, path=None, next_fingerprint=None):
                 os.fsync(directory)
             finally:
                 os.close(directory)
+            # Consumed evidence must not be replayed to restore an older floor.
+            evidence = path.parent / 'authenticated-install.json'
+            try:
+                if evidence.is_file() and not evidence.is_symlink():
+                    recorded = json.loads(evidence.read_text(encoding='utf-8'))
+                    if recorded.get('sequence', 0) <= value['sequence']:
+                        evidence.unlink()
+            except (OSError, ValueError, AttributeError):
+                pass
             return value
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

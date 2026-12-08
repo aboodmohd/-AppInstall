@@ -93,7 +93,10 @@ if [ -n "$manifest" ]; then
     printf '%s\n' "AppInstall $existing exists without a trust floor; automatic bootstrap is refused. Use its signed updater or seek support." >&2
     exit 2
   fi
-  python3 - "$manifest" "$signature" "$archive" "$here" "$state_root" "$RELEASE_FINGERPRINT" "$RELEASE_PUBLIC_KEY" "$next_signature" <<'TRUST'
+  safe_path=()
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' &&
+    safe_path=(-P)
+  python3 "${safe_path[@]}" - "$manifest" "$signature" "$archive" "$here" "$state_root" "$RELEASE_FINGERPRINT" "$RELEASE_PUBLIC_KEY" "$next_signature" <<'TRUST'
 import hashlib, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path, PurePosixPath
 
@@ -209,6 +212,7 @@ check(match and match[1].decode() == manifest['release'],
 # The installed tree must be exactly the signed archive, not merely
 # accompanied by one.
 total = 0
+members = set()
 with tarfile.open(archive_path, mode='r:gz') as bundle:
     for item in bundle:
         relative = PurePosixPath(item.name)
@@ -229,6 +233,13 @@ with tarfile.open(archive_path, mode='r:gz') as bundle:
               and hashlib.sha256(member.read()).hexdigest()
               == hashlib.sha256(target.read_bytes()).hexdigest(),
               'installed tree differs from the signed archive: ' + str(target))
+        members.add(PurePosixPath(*relative.parts[1:]).as_posix())
+for path in source.rglob('*'):
+    if path.is_dir() or '__pycache__' in path.parts:
+        continue
+    check(not path.is_symlink()
+          and path.relative_to(source).as_posix() in members,
+          'installed tree contains an unsigned file: ' + str(path))
 authorized_fingerprint = authorized_public_key = None
 if manifest['next_key'] is not None:
     check(next_signature_path, 'key rotation requires a second signature')
@@ -245,21 +256,21 @@ if manifest['next_key'] is not None:
         check(imported.returncode == 0, 'rotation key could not be loaded')
         listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
                                  env=env, capture_output=True, text=True).stdout
-    primary, current_is_primary = [], False
-    for line in listing.splitlines():
-        if line.startswith('pub:'):
-            current_is_primary = True
-        elif line.startswith('sub:'):
-            current_is_primary = False
-        elif line.startswith('fpr:') and current_is_primary:
-            primary.append(line.split(':')[9])
-    check(len(primary) == 1 and re.fullmatch(r'[0-9A-F]{40}', primary[0]),
-          'rotation key must contain exactly one primary fingerprint')
+        primary, current_is_primary = [], False
+        for line in listing.splitlines():
+            if line.startswith('pub:'):
+                current_is_primary = True
+            elif line.startswith('sub:'):
+                current_is_primary = False
+            elif line.startswith('fpr:') and current_is_primary:
+                primary.append(line.split(':')[9])
+        check(len(primary) == 1 and re.fullmatch(r'[0-9A-F]{40}', primary[0]),
+              'rotation key must contain exactly one primary fingerprint')
+        next_result = subprocess.run(
+            ['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+             str(next_signature), str(manifest_path)],
+            env=env, capture_output=True, text=True)
     authorized_fingerprint, authorized_public_key = primary[0], manifest['next_key']
-    next_result = subprocess.run(
-        ['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
-         str(next_signature), str(manifest_path)],
-        env=env, capture_output=True, text=True)
     next_status = next_result.stdout
     next_valid = [line.split()[11] for line in next_status.splitlines()
                   if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
