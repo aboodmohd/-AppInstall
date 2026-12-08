@@ -70,12 +70,24 @@ never use the production key.
 
 ## 6. Sign a release (owner only, explicit authorization each time)
 
+Create and verify the signed tag first, then sign the manifest:
+
 ```bash
 git checkout <approved merge commit>
-git tag -v v<version>                     # tag must already be signed by you
+git tag -s v<version> -m "AppInstall v<version>"
+git tag -v v<version>                     # must report your primary fingerprint
 gpg --detach-sign --armor -u <SIGNING_SUBKEY> appinstall-release.json
 gpg --verify appinstall-release.json.asc appinstall-release.json
 ```
+
+For a rotation release, sign the same manifest bytes a second time with the
+replacement key and publish it as `appinstall-release.json.next.asc`.
+The publication gate (`publication-gate-v1.10.4.yml`) verifies the tag owner,
+the exact build run, every artifact against the manifest and the attestations;
+it never creates a tag or release.
+
+The agent may receive only the armored public key and its 40-hex fingerprint.
+Never provide private keys, passphrases, revocation certificates or key backups.
 
 Verify with the pinned public key on a second machine before uploading the
 manifest, signature, `SHA256SUMS` and the four artifacts.

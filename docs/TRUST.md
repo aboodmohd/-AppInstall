@@ -20,6 +20,34 @@ Trust state lives at `${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/trust-sta
 with mode `0600`. It records the highest trusted sequence and, after an
 authorized rotation, the new public key and fingerprint. It is never lowered.
 
+## Portable installation: authenticated versus manual
+
+The official portable release workflow is **independently authenticated**:
+
+```bash
+tar -xzf appinstall-1.10.4-portable.tar.gz
+cd appinstall-1.10.4
+bash ./install-user.sh \
+  --release-manifest ../appinstall-release.json \
+  --release-signature ../appinstall-release.json.asc \
+  --release-archive ../appinstall-1.10.4-portable.tar.gz
+```
+
+`install-user.sh` carries the same pinned key policy as the native installer.
+It verifies the detached signature over the exact manifest bytes with an
+isolated `gpgv` keyring before parsing, checks the archive name, size and
+SHA-256 and the release identity, compares the extracted tree with the signed
+archive and records the verified sequence only after the source transaction
+commits. A transition manifest additionally requires a valid
+`appinstall-release.json.next.asc`; the authorized replacement key is stored
+with the floor. The first signed update then proceeds normally.
+
+A **manual source installation** (`bash ./install-user.sh` from a checkout or
+extracted archive without `--release-*`) is not independently authenticated.
+It records no floor, is treated as an existing installation without trust
+state, and refuses automatic bootstrap on update. Reinstall from a signed
+release instead of weakening that refusal.
+
 ## Pending recovery
 
 If an installation completes but trust-state recording is interrupted, local

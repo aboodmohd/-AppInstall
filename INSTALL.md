@@ -27,7 +27,7 @@ Use `--dry-run` to inspect the package selection and `--uninstall` to remove
 AppInstall. Use `--set-defaults` to opt into changing per-user file handlers
 or `--no-defaults` to keep them. Previous defaults are backed up.
 
-## Portable source route for other Linux distributions (v1.9.2)
+## Portable source route for other Linux distributions (v1.10.4)
 
 **Use this route if the native one-command installer rejects your host.**
 It is suitable for Linux desktop systems capable of running Python 3, Bash,
@@ -35,28 +35,56 @@ freedesktop xdg-utils and PySide6/Qt Quick. It does not need root for
 AppInstall itself and does not attempt to run foreign package managers.
 Not all distributions or desktop sessions are tested.
 
-The **published** v1.9.2 release includes the portable archive and a matching
-SHA256SUMS manifest. Download both from the
-[v1.9.2 release page](https://github.com/aboodmohd/-AppInstall/releases/tag/v1.9.2),
-verify the archive's hash, then install as your regular desktop user:
+### Independently authenticated release installation (recommended)
+
+The published release includes the portable archive and a signed manifest.
+Download `appinstall-1.10.4-portable.tar.gz`, `appinstall-release.json`,
+`appinstall-release.json.asc` and `SHA256SUMS` from the
+[v1.10.4 release page](https://github.com/aboodmohd/-AppInstall/releases/tag/v1.10.4),
+then install as your regular desktop user:
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf appinstall-1.9.2-portable.tar.gz
-cd appinstall-1.9.2
-bash ./install-user.sh
+sha256sum -c SHA256SUMS
+tar -xzf appinstall-1.10.4-portable.tar.gz
+cd appinstall-1.10.4
+bash ./install-user.sh \
+  --release-manifest ../appinstall-release.json \
+  --release-signature ../appinstall-release.json.asc \
+  --release-archive ../appinstall-1.10.4-portable.tar.gz
 ~/.local/bin/abood-appinstall --version
 ~/.local/bin/abood-appinstall --manage
 ```
 
-On a distribution where `git` is available, an equivalent source workflow
-can be used with the **published v1.9.2 tag**:
+The installer verifies the detached signature over the exact manifest bytes
+with the pinned release key, validates the manifest and release identity,
+compares the extracted tree and the archive size/SHA-256, and records the
+verified release sequence only after the source transaction commits. Your
+first signed update then works through the normal updater:
 
 ```bash
-git clone --depth 1 --branch v1.9.2 https://github.com/aboodmohd/-AppInstall.git
+python3 "$HOME/.local/share/appinstall/portable_update.py" --desktop-check
+```
+
+If a release is newer, update from the manager or with
+`--desktop-update <tag>`. If an update is interrupted after installation,
+the CLI reports `recovery-required` and
+`python3 "$HOME/.local/share/appinstall/portable_update.py" --recover-trust`
+reconciles from retained local signed evidence.
+
+### Manual source installation (not independently authenticated)
+
+A checkout or extracted archive installed without the three `--release-*`
+options is a manual source install:
+
+```bash
+git clone --depth 1 https://github.com/aboodmohd/-AppInstall.git
 cd -- -AppInstall
 bash ./install-user.sh
 ```
+
+It is **not** independently authenticated: it establishes no trust floor and
+cannot self-update. Reinstall from a signed release to enable updates.
+Running it from an extracted pacman package is not supported.
 
 Managed application launchers are standalone scripts under
 `~/.local/share/appinstall/launchers/`. They need Python 3 (the system
@@ -73,82 +101,7 @@ It warns and requests interactive permission if a native AppInstall is
 installed by pacman, dpkg or RPM. If the PySide6/Qt Quick dependency is
 absent, Discover Apps cannot open; KDialog/Zenity CLI fallback may still
 work for some operations. Install graphical dependencies through your
-distribution's repository, not a guessed native AppInstall package.
-
-The native CI targets remain **Arch/CachyOS, Debian 13,
-Ubuntu 24.04/26.04, Linux Mint 22 and Fedora 44**, on x86_64, plus native
-aarch64 (ARM64) coverage for Debian 13, Ubuntu 24.04/26.04 and Fedora 44.
-Arch Linux ARM is not covered by an official native CI image; its `any`
-package is architecture-neutral but unverified there. Other distributions
-require independent compatibility checks; this portable option is not a
-guarantee that every application will work. See `docs/ARM64_NATIVE_SUPPORT.md`
-and `RELEASE_NOTES.md`.
-
-## Native Fedora 44 RPM (introduced in v1.6.0)
-
-Fedora 44 (x86_64 or aarch64) uses DNF and the native
-`abood-appinstall-1.9.2-1.noarch.rpm` package. The one-command installer
-fetches it only from a published stable release alongside `SHA256SUMS`,
-validates the package checksum and RPM name/version/architecture and
-obtains user consent before installing via DNF.
-
-Advanced users can build from source **on Fedora 44 as a non-root user**
-after installing `rpm-build` and dependencies:
-
-```bash
-bash tools/build_rpm.sh dist
-```
-
-Verify the generated RPM and install the locally built package explicitly with
-`sudo dnf install ./dist/abood-appinstall-1.9.2-1.noarch.rpm`. The rpm
-builder is not a substitute for a release checksum. Use the
-release's verified downloadable RPM for normal installation; CI tests are
-not live desktop acceptance.
-
-## System requirements
-
-- Python 3.9 or newer
-- bash, coreutils, xdg-utils
-- PySide6 or PyQt6 (graphical interface)
-- kdialog (KDE) or zenity (GNOME/Xfce) (fallback dialogs)
-- flatpak (Flatpak installation)
-- podman + distrobox (DEB/RPM containers via rootless Distrobox)
-- squashfs-tools (passive AppImage preview — recommended but optional)
-- libarchive (package inspection)
-- binutils (optional static ELF dependency checks)
-
-## Install from package (Arch/CachyOS)
-
-Download from [the v1.9.2 release](https://github.com/aboodmohd/-AppInstall/releases/tag/v1.9.2):
-
-```sh
-curl -fLO https://github.com/aboodmohd/-AppInstall/releases/download/v1.9.2/abood-appinstall-1.9.2-1-any.pkg.tar.zst
-curl -fLO https://github.com/aboodmohd/-AppInstall/releases/download/v1.9.2/SHA256SUMS
-sha256sum --ignore-missing -c SHA256SUMS
-sudo pacman -U ./abood-appinstall-1.9.2-1-any.pkg.tar.zst
-```
-
-For the published release, check that the output includes
-`abood-appinstall-1.9.2-1-any.pkg.tar.zst: OK` before installing.
-
-The one-command installer performs download + verification +
-installation automatically.
-
-The new package installs `/usr/bin/abood-appinstall` and registers `/usr/share/applications/io.github.aboodmohd.AppInstall.desktop` as an *available* file handler. It does **not** change your existing default file associations. For a file that opens in another application, right-click it in Dolphin and select **Open With → AppInstall**, then choose AppInstall as the default only if you want to. Some file managers may prefer executable AppImage handling over a MIME default.
-
-To open the Installed Applications Manager:
-
-```sh
-abood-appinstall --manage
-```
-
-## Install from source
-
-```sh
-git clone https://github.com/aboodmohd/-AppInstall.git appinstall
-cd appinstall
-./install-user.sh
-```
+host's package manager.
 
 ## What install-user.sh does
 
