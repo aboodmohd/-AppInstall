@@ -123,8 +123,9 @@ class PortableInstallTests(unittest.TestCase):
         self.addCleanup(self.xdgPatch.stop)
         # Patching the os module is global: use the real (non-root) uid so
         # ownership checks in release_manifest agree with the created files.
+        self.real_uid = os.geteuid()
         self.rootPatch = patch.object(portable.os, "geteuid",
-                                      return_value=os.geteuid() or 1000)
+                                      return_value=self.real_uid or 1000)
         self.rootPatch.start()
         self.addCleanup(self.rootPatch.stop)
         self.nativePatch = patch.object(portable, "native_package_present", return_value=False)
@@ -175,7 +176,13 @@ class PortableInstallTests(unittest.TestCase):
             with self.assertRaises(portable.PortableUpdateError):
                 portable.unpack_archive(symlink, Path(tmp), "1.8.1")
 
+    def require_nonroot(self):
+        # Legacy portable evidence must be owned by the unprivileged user.
+        if self.real_uid == 0:
+            self.skipTest("portable migration requires a non-root owner")
+
     def test_valid_update_runs_existing_transaction_with_verified_input(self):
+        self.require_nonroot()
         content = archive_bytes("1.8.1")
         digest = hashlib.sha256(content).hexdigest()
         filename = "appinstall-1.8.1-portable.tar.gz"
@@ -216,6 +223,7 @@ class PortableInstallTests(unittest.TestCase):
         self.assertEqual(portable.installed_version(self.bin / "abood-appinstall"), "1.8.1")
 
     def test_genuine_signature_at_updater_entry_point(self):
+        self.require_nonroot()
         from tests.test_release_manifest import artifact_set, generate_key, manifest, sign
         home = Path(self.tmp.name) / "gnupg"
         fingerprint, public = generate_key(home, "Portable Test <p@example.invalid>")
