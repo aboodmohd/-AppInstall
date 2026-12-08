@@ -29,6 +29,7 @@ fixtures, never by weakening signature verification.
 | L4.5 CLI/GUI recovery distinction | Open | |
 | L4.6 full genuine acceptance tests | Open | |
 | M3.7 rotation/transition enforcement | Open | `next_key` shape only; documented as not enforced |
+| M3.6 signed CI fixture generator | Done | `tools/signed_release_fixture.py`: disposable key, genuine signed manifest, SHA256SUMS, temp-only anchor substitution, secret scan |
 | M3.6 attestations + publication gates | Open | hosted attestation verification BLOCKED |
 | M3.8 user docs + owner runbook | Open | |
 | M3.9 independent final review | Open | interim review: no bypass in core; mediums fixed |
