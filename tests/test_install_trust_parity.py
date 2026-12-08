@@ -5,6 +5,7 @@ AppInstall modules, so it carries its own copy of the policy. These tests run
 real GPG signatures through both implementations and require identical
 accept/refuse decisions for every case.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,6 +116,46 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         other_fpr, _ = generate_key(other_home, 'Other <other@example.invalid>')
         directory, _ = self.case('wrongkey', signer_home=other_home, signer=other_fpr)
         self.assert_parity(directory, self.root / 'state-wrongkey', False)
+
+    def test_native_recovery_keeps_the_rotation_signature(self):
+        directory, _ = self.case('stage-next', sequence=8,
+                                 mutate=lambda d, v: v.update(next_key='armored next key'))
+        (directory / 'appinstall-release.json.next.asc').write_text('next signature')
+        package = 'abood-appinstall-1.10.4-1-any.pkg.tar.zst'
+        (directory / package).write_text('package bytes')
+        state = self.root / 'state-stage-next'
+        (state / 'appinstall').mkdir(parents=True)
+        result = subprocess.run(
+            ['bash', '-c',
+             f'source "{self.script}"; stage_native_evidence "{directory}" "{package}"'],
+            env=dict(os.environ, XDG_STATE_HOME=str(state), XDG_DATA_HOME=str(state / 'data')),
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pending = state / 'appinstall/native-update-pending'
+        self.assertEqual((pending / 'appinstall-release.json.next.asc').read_text(),
+                         'next signature')
+
+    def test_native_recorded_window_accepts_only_the_recorded_manifest(self):
+        directory, value = self.case('recorded', sequence=8)
+        digest = hashlib.sha256(
+            json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        state = self.root / 'state-recorded'
+        (state / 'appinstall').mkdir(parents=True)
+        floor = state / 'appinstall/trust-state.json'
+        floor.write_text(json.dumps({'schema': 1, 'sequence': 8,
+                                     'manifest_sha256': digest, 'release': '1.10.4'}))
+        call = (f'source "{self.script}"; '
+                f'_trust_python recorded "{directory}" "" "" "" ""')
+        environment = dict(os.environ, XDG_STATE_HOME=str(state),
+                           XDG_DATA_HOME=str(state / 'data'))
+        result = subprocess.run(['bash', '-c', call], env=environment,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value['sequence'] = 9
+        (directory / 'appinstall-release.json').write_text(json.dumps(value, sort_keys=True))
+        result = subprocess.run(['bash', '-c', call], env=environment,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_missing_signature_is_refused_by_both(self):
         directory, _ = self.case('nosig', remove_signature=True)
