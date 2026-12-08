@@ -1631,7 +1631,7 @@ main() {
   fi
 
   # --- 9. install decision -----------------------------------------------
-  local already_current=0
+  local already_current=0 native_evidence_staged=0
   if ((installed == 1)); then
     case "$(version_relation "$installed_rel" "$pkg_ver" "$family")" in
       eq)
@@ -1721,6 +1721,7 @@ main() {
       die 5 "The installed package changed during verification; check again."
     stage_native_evidence "$TMP_DIR" "$pkg_name" ||
       die 6 "Local signed native evidence could not be preserved; nothing was installed."
+    native_evidence_staged=1
     if ! bootstrap_native_release "$TMP_DIR" "$legacy_native"; then
       retire_native_evidence "$TMP_DIR" || true
       die 6 "Legacy native trust recovery is required; nothing was installed."
@@ -1739,8 +1740,10 @@ main() {
     printf '%s\n' 'APPINSTALL_UPDATE_ERROR=recovery-required: The package is installed, but the trust-state floor could not be recorded.' >&2
     die 6 "The package is installed, but the trust-state floor could not be recorded. Re-run the installer to reconcile; the previous floor still blocks older releases."
   fi
-  retire_native_evidence "$TMP_DIR" ||
-    native_recovery_required "The trust floor advanced, but local signed evidence could not be cleared."
+  if ((native_evidence_staged == 1)); then
+    retire_native_evidence "$TMP_DIR" ||
+      native_recovery_required "The trust floor advanced, but local signed evidence could not be cleared."
+  fi
 
   if [[ -n "$DESKTOP_UPDATE" ]]; then
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] || die 5 "The installed package version could not be verified."
