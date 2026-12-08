@@ -3,14 +3,34 @@
 Persistent status for the M3 trust work on `release/v1.10.4`. Intermediate
 commits are development progress, not milestone acceptance.
 
-Hosted CI is operational again. On `49ac984` (42 registered checks) 7 failed:
-`One-command installer on native ARM64`, `Desktop upgrade (arch)`,
-`Desktop upgrade (debian)`, `APT package smoke (Ubuntu 24.04)`,
-`APT package smoke (Ubuntu 26.04)`, `APT package smoke (Debian 13)` and
-`Arch container integration (candidate download + pacman)`. The likely cause
-is that these jobs install or update without the newly required signed
-release assets. They must be fixed with genuine disposable-key signed
-fixtures, never by weakening signature verification.
+CI restoration accepted: all 42 checks passed on PR #102 at `1267dc4`.
+The nine signed-fixture failures were addressed in `611e0c6`, `8194629`,
+`3485d02` and `3940f54`/`1267dc4`, using disposable keys without weakening
+verification. The original Dolphin DEB dispatch failure remains undiagnosed:
+the unchanged workflow passed on that checkpoint, and the failure did not
+reproduce in a disposable Ubuntu X11 run. Do not change that workflow without
+evidence of a defect.
+
+## Approved L4 implementation sequence
+
+- [ ] **L4.2:** At the native and portable migration entry points, identify and
+  validate the legacy installation under the transaction lock, before replacing
+  any installation files. Reuse the existing zero-floor bootstrap; fail closed
+  on incomplete evidence or a marker without a floor. Test refusal before any
+  replacement as well as a genuine legacy migration.
+- [ ] **L4.3:** Persist recovery evidence before mutation with private permissions,
+  atomic publication and directory sync. Keep legacy evidence unauthenticated;
+  keep signed manifest, signature and checksums distinct and re-verifiable.
+  Advance the authenticated floor only after verifying the installed result.
+  Exercise interruption before mutation and after installation but before
+  trust-floor advancement.
+- [ ] **L4.4:** Require reconciliation before any later update when installation and
+  floor disagree. Authenticate recovery evidence for the installed release;
+  refuse corrupted, replayed or mismatched evidence without lowering the floor.
+- [ ] **L4.5:** Report recovery-required separately from not-installed and ordinary
+  errors at the CLI and desktop UI boundaries.
+- [ ] **L4.6:** Run isolated, genuine signed end-to-end migration and interruption
+  tests alongside all 18 lifecycle regression assertions, then verify hosted CI.
 
 | Item | Status | Evidence |
 |---|---|---|
