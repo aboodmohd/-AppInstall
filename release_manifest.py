@@ -34,6 +34,8 @@ MAX_SEQUENCE = 10 ** 9
 BOOTSTRAP_MARKER = 'legacy-unsigned-migration'
 UNSIGNED_MAX_VERSION = '1.10.3'
 MIGRATION_CONTEXTS = ('portable-migration', 'native-migration')
+SECURITY_ERA_POLICY = 'signed-updates'
+SECURITY_ERA = 1
 MAX_ARTIFACT = 4 * 1024 ** 3
 FAMILIES = ('arch', 'debian', 'fedora', 'portable')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -271,6 +273,74 @@ def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
 
 # ── anti-replay trust state ──────────────────────────────────────────────────
 
+def security_era_path():
+    return trust_state_path().parent / 'security-era.json'
+
+
+def read_security_era(path=None):
+    """Return the validated marker, or None when it was never established."""
+    path = Path(path) if path is not None else security_era_path()
+    if not path.exists():
+        if path.is_symlink():
+            raise TrustStateError('Security-era marker is a symbolic link; refusing it.')
+        return None
+    if path.is_symlink():
+        raise TrustStateError('Security-era marker is a symbolic link; refusing it.')
+    if not path.is_file():
+        raise TrustStateError('Security-era marker is not a regular file; refusing it.')
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise TrustStateError('Security-era marker path crosses a symbolic link.')
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'),
+                           object_pairs_hook=_reject_duplicates)
+    except (OSError, ValueError, ManifestError) as error:
+        raise TrustStateError('Security-era marker is corrupt; it was preserved. '
+                              'Recovery is required: ' + str(error)) from error
+    if (not isinstance(value, dict)
+            or set(value) != {'schema', 'era', 'policy'}
+            or value.get('schema') != 1
+            or type(value.get('era')) is not int or value['era'] != SECURITY_ERA
+            or value.get('policy') != SECURITY_ERA_POLICY):
+        raise TrustStateError('Security-era marker is invalid; it was preserved. '
+                              'Recovery is required.')
+    return value
+
+
+def _write_security_era(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    value = {'schema': 1, 'era': SECURITY_ERA, 'policy': SECURITY_ERA_POLICY}
+    temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def establish_security_era(path=None):
+    """Adopt the signed-update policy once; never reset or overwrite it."""
+    path = Path(path) if path is not None else security_era_path()
+    if read_security_era(path):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (path.parent / '.trust-state.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            if read_security_era(path):
+                return False
+            _write_security_era(path)
+            return True
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def trust_state_path():
     return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')
                 ) / 'appinstall/trust-state.json'
@@ -284,9 +354,13 @@ def _other_state_present(state_dir):
     return False
 
 
-def read_trust_state(path=None):
+def read_trust_state(path=None, era_path=None):
     """Return the floor, refusing to reset established protection to zero."""
     path = Path(path) if path is not None else trust_state_path()
+    if not path.is_file() and read_security_era(era_path) is not None:
+        raise TrustStateError(
+            'Trust state is missing although the signed-update security era is established. '
+            'Protection is not silently reset; recovery is required.')
     if not path.is_file():
         if path.is_symlink():
             raise TrustStateError('Trust state is a symbolic link; refusing it.')
@@ -442,7 +516,7 @@ def validate_legacy_evidence(evidence):
     return {'installed_version': version, 'transaction_context': context}
 
 
-def bootstrap_trust_state(legacy_evidence, path=None):
+def bootstrap_trust_state(legacy_evidence, path=None, era_path=None):
     """Create the explicit zero floor for a verified legacy migration only.
 
     ``legacy_evidence`` must name pre-existing legacy artifacts (for example
@@ -479,6 +553,11 @@ def bootstrap_trust_state(legacy_evidence, path=None):
                 os.fsync(directory)
             finally:
                 os.close(directory)
+            # Marker last: an interruption leaves authenticated state without a
+            # marker (repairable), never a marker without a floor (blocks).
+            era = Path(era_path) if era_path is not None else security_era_path()
+            if read_security_era(era) is None:
+                _write_security_era(era)
             return True
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

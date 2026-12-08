@@ -185,6 +185,92 @@ class SignatureTests(unittest.TestCase):
                                 public_key=public, fingerprint=fingerprint)
 
 
+class SecurityEraTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-era-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / 'appinstall/trust-state.json'
+        self.era = self.root / 'appinstall/security-era.json'
+
+    def test_marker_is_created_once_and_never_overwritten(self):
+        self.assertTrue(rm.establish_security_era(self.era))
+        first = self.era.read_bytes()
+        self.assertFalse(rm.establish_security_era(self.era))
+        self.assertEqual(self.era.read_bytes(), first)
+        self.assertEqual(rm.read_security_era(self.era),
+                         {'schema': 1, 'era': 1, 'policy': 'signed-updates'})
+
+    def test_corrupt_marker_is_refused_and_preserved(self):
+        self.era.parent.mkdir(parents=True)
+        self.era.write_text('{not json')
+        with self.assertRaisesRegex(rm.TrustStateError, 'corrupt'):
+            rm.read_security_era(self.era)
+        self.assertEqual(self.era.read_text(), '{not json')
+
+    def test_invalid_marker_fields_are_refused(self):
+        self.era.parent.mkdir(parents=True)
+        self.era.write_text(json.dumps({'schema': 1, 'era': 2, 'policy': 'signed-updates'}))
+        with self.assertRaisesRegex(rm.TrustStateError, 'invalid'):
+            rm.read_security_era(self.era)
+
+    def test_symlinked_marker_is_refused(self):
+        self.era.parent.mkdir(parents=True)
+        target = self.root / 'outside.json'
+        target.write_text('{}')
+        self.era.symlink_to(target)
+        with self.assertRaisesRegex(rm.TrustStateError, 'symbolic link'):
+            rm.read_security_era(self.era)
+        with self.assertRaisesRegex(rm.TrustStateError, 'symbolic link'):
+            rm.read_trust_state(self.state, self.era)
+
+    def test_marker_with_missing_floor_is_recovery_required(self):
+        rm.establish_security_era(self.era)
+        with self.assertRaisesRegex(rm.TrustStateError, 'recovery is required'):
+            rm.read_trust_state(self.state, self.era)
+
+    def test_authenticated_state_without_marker_still_reads(self):
+        value = manifest(sequence=5)
+        rm.advance_trust_state(value, rm.check_sequence(value, rm.read_trust_state(self.state)),
+                               self.state)
+        self.assertIsNone(rm.read_security_era(self.era))
+        self.assertEqual(rm.read_trust_state(self.state, self.era)['sequence'], 5)
+
+    def test_concurrent_establishment_adopts_policy_once(self):
+        results = []
+        def attempt():
+            try:
+                results.append(rm.establish_security_era(self.era))
+            except rm.TrustStateError:
+                results.append(False)
+        threads = [threading.Thread(target=attempt) for _ in range(4)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        self.assertEqual(results.count(True), 1, results)
+
+    def test_bootstrap_writes_marker_after_the_floor(self):
+        evidence = {'installed_version': '1.10.3', 'transaction_context': 'portable-migration',
+                    'launcher': str(self._launcher()), 'registry': str(self._file('registry')),
+                    'deployment': str(self._file('deployment'))}
+        self.assertTrue(rm.bootstrap_trust_state(evidence, self.state, self.era))
+        self.assertEqual(rm.read_trust_state(self.state, self.era)['sequence'], 0)
+        self.assertIsNotNone(rm.read_security_era(self.era))
+
+    def _launcher(self):
+        path = Path.home() / '.local/bin/abood-appinstall'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n')
+        path.chmod(0o755)
+        return path
+
+    def _file(self, name):
+        data = Path(os.environ['XDG_DATA_HOME']) / 'appinstall'
+        data.mkdir(parents=True, exist_ok=True)
+        path = data / (name + '.json')
+        path.write_text('{}')
+        return path
+
+
 class ManifestValidationTests(unittest.TestCase):
     def parse(self, value):
         return rm.parse_manifest(json.dumps(value, sort_keys=True).encode())
@@ -340,19 +426,19 @@ class TrustStateTests(unittest.TestCase):
     def test_bootstrap_requires_structured_legacy_evidence(self):
         for evidence in ([self.root / 'missing'], {}, {'installed_version': '1.10.3'}):
             with self.subTest(evidence=evidence), self.assertRaises(rm.TrustStateError):
-                rm.bootstrap_trust_state(evidence, self.state)
+                rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json')
 
     def test_bootstrap_refuses_signed_era_version(self):
         with self.assertRaisesRegex(rm.TrustStateError, 'unsigned'):
-            rm.bootstrap_trust_state(self.legacy(version='1.10.4'), self.state)
+            rm.bootstrap_trust_state(self.legacy(version='1.10.4'), self.state, self.root / 'era.json')
 
     def test_bootstrap_refuses_unknown_context_and_missing_portable_deployment(self):
         with self.assertRaises(rm.TrustStateError):
-            rm.bootstrap_trust_state(self.legacy(context='repair'), self.state)
+            rm.bootstrap_trust_state(self.legacy(context='repair'), self.state, self.root / 'era.json')
         evidence = self.legacy()
         Path(evidence['deployment']).unlink()
         with self.assertRaises(rm.TrustStateError):
-            rm.bootstrap_trust_state(evidence, self.state)
+            rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json')
 
     def test_bootstrap_refuses_evidence_outside_installation_roots(self):
         evidence = self.legacy()
@@ -360,7 +446,7 @@ class TrustStateTests(unittest.TestCase):
         outside.write_text('{}')
         evidence['registry'] = str(outside)
         with self.assertRaisesRegex(rm.TrustStateError, 'expected AppInstall root'):
-            rm.bootstrap_trust_state(evidence, self.state)
+            rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json')
 
     def test_bootstrap_refuses_symlinked_parent_directory(self):
         evidence = self.legacy()
@@ -369,7 +455,7 @@ class TrustStateTests(unittest.TestCase):
         linked.symlink_to(real, target_is_directory=True)
         evidence['registry'] = str(linked / 'launchers.json')
         with self.assertRaises(rm.TrustStateError):
-            rm.bootstrap_trust_state(evidence, self.state)
+            rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json')
 
     def test_bootstrap_refuses_symlinked_evidence(self):
         evidence = self.legacy()
@@ -377,27 +463,27 @@ class TrustStateTests(unittest.TestCase):
         link.symlink_to(evidence['registry'])
         evidence['registry'] = str(link)
         with self.assertRaises(rm.TrustStateError):
-            rm.bootstrap_trust_state(evidence, self.state)
+            rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json')
 
     def test_bootstrap_records_verified_legacy_identity(self):
-        self.assertTrue(rm.bootstrap_trust_state(self.legacy(), self.state))
-        value = rm.read_trust_state(self.state)
+        self.assertTrue(rm.bootstrap_trust_state(self.legacy(), self.state, self.root / 'era.json'))
+        value = rm.read_trust_state(self.state, self.root / 'era.json')
         self.assertEqual(value['legacy_version'], '1.10.3')
         self.assertEqual(value['migration_context'], 'portable-migration')
 
     def test_bootstrap_is_explicit_unauthenticated_and_never_overwrites(self):
         evidence = self.legacy()
-        self.assertTrue(rm.bootstrap_trust_state(evidence, self.state))
+        self.assertTrue(rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json'))
         value = rm.read_trust_state(self.state)
         self.assertEqual(value['sequence'], 0)
         self.assertEqual(value['bootstrap'], rm.BOOTSTRAP_MARKER)
         self.assertFalse(value['authenticated'])
-        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state))
+        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json'))
         # A later authenticated floor is never replaced by a bootstrap.
         signed = manifest(sequence=5)
         rm.advance_trust_state(signed, rm.check_sequence(signed, rm.read_trust_state(self.state)),
                                self.state)
-        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state))
+        self.assertFalse(rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json'))
         self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
 
     def test_concurrent_bootstrap_creates_one_state(self):
@@ -405,7 +491,7 @@ class TrustStateTests(unittest.TestCase):
         results = []
         def attempt():
             try:
-                results.append(rm.bootstrap_trust_state(evidence, self.state))
+                results.append(rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json'))
             except rm.TrustStateError:
                 results.append(False)
         threads = [threading.Thread(target=attempt) for _ in range(4)]
