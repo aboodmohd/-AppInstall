@@ -45,6 +45,7 @@ jobs:
             --env EXPECTED_ID \
             --volume "$PWD/dist:/dist:ro" \
             --volume "$PWD/install.sh:/installer.sh:ro" \
+            --volume "$PWD/tools/signed_release_fixture.py:/signed_release_fixture.py:ro" \
             "$TEST_IMAGE" -euo pipefail -s <<'CONTAINER'
           source /etc/os-release
           printf 'Container OS: %s (%s)\n' "$PRETTY_NAME" "$ID"
@@ -60,35 +61,46 @@ jobs:
           cd /dist
           sha256sum -c SHA256SUMS
           package=(/dist/*.deb)
-          apt-get install -y --no-install-recommends curl python3 sudo desktop-file-utils
+          apt-get install -y --no-install-recommends curl python3 sudo desktop-file-utils gnupg gpgv
           useradd --create-home --shell /bin/bash appinstall-ci
           printf '%s\n' 'appinstall-ci ALL=(root) NOPASSWD: /usr/bin/apt-get, /usr/bin/true' > /etc/sudoers.d/appinstall-ci
           chmod 0440 /etc/sudoers.d/appinstall-ci
           printf 'ID=%s\n' "$EXPECTED_ID" > /tmp/appinstall-os-release
-          python3 - "${package[0]}" <<'PYTHON'
+          PYTHONPATH=/ python3 - "${package[0]}" <<'PYTHON'
           import json
           import subprocess
           import sys
           from pathlib import Path
+          from signed_release_fixture import NAMES, create_fixture
 
           package = Path(sys.argv[1])
-          version = subprocess.check_output(["dpkg-deb", "-f", package, "Version"], text=True).strip()
-          tag = "v" + version.rsplit("-", 1)[0]
-          arch_name = f"abood-appinstall-{version}-any.pkg.tar.zst"
+          revision = subprocess.check_output(["dpkg-deb", "-f", package, "Version"], text=True).strip()
+          version = revision.rsplit("-", 1)[0]
+          fixture = Path("/tmp/signed-release")
+          placeholders = Path("/tmp/unused-release-assets")
+          placeholders.mkdir()
+          artifacts = {"debian": package}
+          for family, name in NAMES.items():
+              if family != "debian":
+                  path = placeholders / name.format(v=version)
+                  path.write_text(f"Unused {family} test asset\n")
+                  artifacts[family] = path
+          create_fixture(fixture, version, artifacts, installer="/installer.sh")
           assets = [
               {"name": path.name, "browser_download_url": path.as_uri()}
-              for path in (package, Path("/dist/SHA256SUMS"))
+              for path in (*artifacts.values(), *(fixture / name for name in (
+                  "SHA256SUMS", "appinstall-release.json", "appinstall-release.json.asc"
+              )))
           ]
-          assets.append({"name": arch_name, "browser_download_url": f"file:///dist/{arch_name}"})
           Path("/tmp/appinstall-release.json").write_text(json.dumps({
-              "tag_name": tag, "draft": False, "prerelease": False, "assets": assets,
+              "tag_name": "v" + version, "draft": False, "prerelease": False, "assets": assets,
           }))
           PYTHON
           run_installer() {
             runuser -u appinstall-ci -- env \
               APPINSTALL_TEST_OS_RELEASE=/tmp/appinstall-os-release \
               APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-release.json \
-              bash /installer.sh --yes --no-defaults "$@"
+              bash /tmp/signed-release/install-trust-test.sh --yes --no-defaults "$@"
           }
           run_installer
           run_installer | grep 'already installed'
