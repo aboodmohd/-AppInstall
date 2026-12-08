@@ -30,10 +30,10 @@ jobs:
           FAMILY: ${{ matrix.family }}
         run: |
           if [ "$FAMILY" = arch ]; then
-            pacman -Syu --needed --noconfirm curl pyside6 sudo
+            pacman -Syu --needed --noconfirm curl pyside6 sudo gnupg
           else
             apt-get update
-            apt-get install -y --no-install-recommends curl python3 sudo
+            apt-get install -y --no-install-recommends curl python3 sudo gnupg gpgv
           fi
       - name: Verify upgrade, denied authorization, and checksum rejection
         env:

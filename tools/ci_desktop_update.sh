@@ -41,20 +41,31 @@ else
     installer=/usr/lib/abood-appinstall/appinstall-installer
 fi
 rm -- "$old"
-sha256sum "$new" > SHA256SUMS
-cp SHA256SUMS correct-sums
-python3 - "$new" <<'PY'
+PYTHONPATH="$fixture/source" python3 - "$FAMILY" "$new" "$installer" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-prefix = "https://github.com/aboodmohd/-AppInstall/releases/download/v1.2.3/"
+from tools.signed_release_fixture import NAMES, create_fixture
+
+family, package, installer = sys.argv[1:]
+version = "1.2.3"
+assets = {family: Path(package)}
+for other, name in NAMES.items():
+    if other != family:
+        path = Path(name.format(v=version))
+        path.write_text(f"Unused {other} test asset\n")
+        assets[other] = path
+create_fixture("signed", version, assets, installer=installer)
+prefix = f"https://github.com/aboodmohd/-AppInstall/releases/download/v{version}/"
 Path("release.json").write_text(json.dumps({
-    "tag_name": "v1.2.3", "draft": False, "prerelease": False,
+    "tag_name": "v" + version, "draft": False, "prerelease": False,
     "assets": [{"name": name, "browser_download_url": prefix + name}
-               for name in (sys.argv[1], "SHA256SUMS")],
+               for name in (package, "SHA256SUMS", "appinstall-release.json",
+                            "appinstall-release.json.asc")],
 }))
 PY
+cp signed/SHA256SUMS signed/correct-sums
 
 # Redirect only the updater's expected HTTPS URLs to known local files.
 cat > "$fixture/bin/curl" <<'SHIM'
@@ -71,7 +82,9 @@ case "${args[-1]}" in
     https://github.com/aboodmohd/-AppInstall/releases/download/v1.2.3/*)
         name="${args[-1]##*/}"
         case "$name" in
-            SHA256SUMS|abood-appinstall-1.2.3-1-any.pkg.tar.zst|abood-appinstall_1.2.3-1_all.deb)
+            SHA256SUMS|appinstall-release.json|appinstall-release.json.asc)
+                cp "$APPINSTALL_FIXTURE/signed/$name" "$output" ;;
+            abood-appinstall-1.2.3-1-any.pkg.tar.zst|abood-appinstall_1.2.3-1_all.deb)
                 cp "$APPINSTALL_FIXTURE/$name" "$output" ;;
             *) exit 22 ;;
         esac ;;
@@ -99,23 +112,32 @@ run_update() {
     shift
     runuser -u appinstall-ci -- env PATH="$fixture/bin:$PATH" \
         APPINSTALL_FIXTURE="$fixture/feed" APPINSTALL_AUTHORIZATION="$decision" \
-        "$installer" "$@"
+        bash "$fixture/feed/signed/install-trust-test.sh" "$@"
 }
 
 run_update deny --desktop-check | grep -Fx 'APPINSTALL_UPDATE=v1.2.3'
-if run_update deny --desktop-update v1.2.3; then exit 1; fi
+status=0
+run_update deny --desktop-update v1.2.3 > denied.log 2>&1 || status=$?
+if [[ "$status" -eq 0 ]] || ! grep -F 'Signed release manifest verified.' denied.log; then
+    cat denied.log >&2
+    exit 1
+fi
 test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
 
-printf '%064d  %s\n' 0 "$new" > SHA256SUMS
+sed -E "s/^[0-9a-f]{64}(  $new)$/$(printf '%064d' 0)\1/" signed/correct-sums > signed/SHA256SUMS
 status=0
-run_update allow --desktop-update v1.2.3 || status=$?
-test "$status" -eq 3
+run_update allow --desktop-update v1.2.3 > tampered.log 2>&1 || status=$?
+if [[ "$status" -ne 3 ]] || ! grep -F 'SHA256SUMS does not match the signed manifest' tampered.log; then
+    cat tampered.log >&2
+    exit 1
+fi
 test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
-mv correct-sums SHA256SUMS
+mv signed/correct-sums signed/SHA256SUMS
 
 output="$(run_update allow --desktop-update v1.2.3)" || { printf "%s\n" "$output"; exit 1; }
 printf "%s\n" "$output" | grep -Fx 'APPINSTALL_UPDATED=v1.2.3'
 test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
 grep -Fx '# AppInstall 1.2.3' /usr/share/abood-appinstall/RELEASE_NOTES.md
-output="$(run_update deny --desktop-check)"
+output="$(runuser -u appinstall-ci -- env PATH="$fixture/bin:$PATH" \
+    APPINSTALL_FIXTURE="$fixture/feed" "$installer" --desktop-check)"
 ! grep -q '^APPINSTALL_UPDATE=' <<<"$output"
