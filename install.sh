@@ -272,9 +272,16 @@ def gpg_verify(manifest_file, signature_file, key_text, expected, label):
         status = result.stdout
         valid = [line.split()[11] for line in status.splitlines()
                  if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
+        signers = [line.split()[2] for line in status.splitlines()
+                   if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        unusable = [line.split()[2] for line in status.splitlines()
+                    if line.startswith(('[GNUPG:] EXPKEYSIG', '[GNUPG:] REVKEYSIG'))
+                    and len(line.split()) > 2]
+        signer_unusable = any(expected.endswith(item)
+                              for item in unusable for expected in signers)
+        key_unusable = '[GNUPG:] KEYEXPIRED' in status or '[GNUPG:] KEYREVOKED' in status
         if not (result.returncode == 0 and valid == [expected]
-                and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
-                and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status):
+                and not signer_unusable and not key_unusable):
             raise ValueError(label + ' signature is missing, invalid, expired, revoked or from another key')
 
 
@@ -393,22 +400,18 @@ signature_path = directory / 'appinstall-release.json.asc'
 sums_path = directory / 'SHA256SUMS'
 for path in (key_file, manifest_path, signature_path, sums_path):
     check(path.is_file() and not path.is_symlink(), 'signed manifest, signature, key or SHA256SUMS is missing')
-try:
-    gpg_verify(manifest_path, signature_path, key_file.read_text(encoding='utf-8'),
-               fingerprint, 'pinned release key')
-except ValueError as primary_error:
-    authorized_key, authorized_fingerprint = '', ''
-    if state_path.is_file() and not state_path.is_symlink():
-        try:
-            trusted = json.loads(state_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
-            authorized_key = trusted.get('authorized_public_key', '')
-            authorized_fingerprint = trusted.get('authorized_fingerprint', '')
-        except (OSError, ValueError):
-            pass
-    if not authorized_key or not authorized_fingerprint:
-        fail(str(primary_error))
+authorized_key, authorized_fingerprint = '', ''
+if os.path.lexists(state_path):
+    trusted = read_state(state_path)
+    authorized_key = trusted.get('authorized_public_key', '')
+    authorized_fingerprint = trusted.get('authorized_fingerprint', '')
+if authorized_key and authorized_fingerprint:
+    # An authorized replacement retires the original pinned key.
     gpg_verify(manifest_path, signature_path, authorized_key,
                authorized_fingerprint, 'authorized rotation key')
+else:
+    gpg_verify(manifest_path, signature_path, key_file.read_text(encoding='utf-8'),
+               fingerprint, 'pinned release key')
 raw = manifest_path.read_bytes()
 check(len(raw) <= MAX_MANIFEST, 'manifest exceeds the size limit')
 try:

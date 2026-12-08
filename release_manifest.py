@@ -253,9 +253,17 @@ def verify_signature(manifest_path, signature_path, *, public_key=None,
         status = result.stdout
         valid = [line.split()[11] for line in status.splitlines()
                  if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
-        expired = '[GNUPG:] EXPKEYSIG' in status or '[GNUPG:] KEYEXPIRED' in status
-        revoked = '[GNUPG:] REVKEYSIG' in status or '[GNUPG:] KEYREVOKED' in status
-        if result.returncode or expired or revoked or valid != [fingerprint]:
+        signers = [line.split()[2] for line in status.splitlines()
+                   if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        # A revoked or expired sibling subkey must not invalidate a signature
+        # made by another subkey of the same pinned primary key.
+        unusable = [line.split()[2] for line in status.splitlines()
+                    if line.startswith(('[GNUPG:] EXPKEYSIG', '[GNUPG:] REVKEYSIG'))
+                    and len(line.split()) > 2]
+        signer_unusable = any(fingerprint.endswith(item)
+                              for item in unusable for fingerprint in signers)
+        key_unusable = '[GNUPG:] KEYEXPIRED' in status or '[GNUPG:] KEYREVOKED' in status
+        if result.returncode or signer_unusable or key_unusable or valid != [fingerprint]:
             raise ManifestError('Release signature is missing, invalid, expired, revoked or from an unpinned key.')
     return True
 
@@ -296,15 +304,19 @@ def verify_manifest(manifest_path, signature_path, *, sums_path=None, tag=None,
                     expected_names=None, public_key=None, fingerprint=None,
                     next_signature_path=None, authorized_public_key=None,
                     authorized_fingerprint=None):
-    """Verify then parse then cross-check SHA256SUMS. Never executes a release."""
-    try:
+    """Verify then parse then cross-check SHA256SUMS. Never executes a release.
+
+    Once a replacement key has been authorized and recorded in trust state,
+    it is the only accepted signing authority: the original pinned key is
+    retired, not tried as a fallback.
+    """
+    if authorized_public_key and authorized_fingerprint:
+        verify_signature(manifest_path, signature_path,
+                         public_key=authorized_public_key,
+                         fingerprint=authorized_fingerprint)
+    else:
         verify_signature(manifest_path, signature_path, public_key=public_key,
                          fingerprint=fingerprint)
-    except ManifestError:
-        if not authorized_public_key or not authorized_fingerprint:
-            raise
-        verify_signature(manifest_path, signature_path, public_key=authorized_public_key,
-                         fingerprint=authorized_fingerprint)
     manifest = parse_manifest(Path(manifest_path).read_bytes(), tag=tag,
                               expected_names=expected_names)
     if sums_path is not None:

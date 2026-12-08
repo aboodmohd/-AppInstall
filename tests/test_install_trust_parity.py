@@ -267,6 +267,51 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         self.assertTrue(embedded_ok, embedded_error)
         self.assertTrue(shared_ok, shared_error)
 
+    def test_authorized_replacement_retires_the_original_key_in_both(self):
+        from tests.test_release_manifest import generate_key
+        new_home = self.root / 'parity-retire-key'
+        new_fpr, new_public = generate_key(new_home, 'Retire Rotation <retire@example.invalid>')
+        directory, _ = self.case('retire', sequence=6, mutate=lambda d, v: v.update(next_key=new_public))
+        next_signature = directory / 'appinstall-release.json.next.asc'
+        sign(new_home, new_fpr, directory / 'appinstall-release.json', next_signature)
+        state_home = self.root / 'state-retire'
+        (state_home / 'appinstall').mkdir(parents=True, exist_ok=True)
+        (state_home / 'appinstall/trust-state.json').write_text(json.dumps({
+            'schema': 1, 'sequence': 5, 'manifest_sha256': 'b' * 64, 'release': '1.10.4',
+            'authorized_fingerprint': new_fpr, 'authorized_public_key': new_public,
+        }))
+        later = self.root / 'retire-later'
+        later.mkdir()
+        signed = manifest(sequence=7, release='1.10.4')
+        later_file = later / 'appinstall-release.json'
+        later_file.write_text(json.dumps(signed, sort_keys=True))
+        (later / 'SHA256SUMS').write_text(rm.sha256sums_text(signed))
+        sign(self.home, self.fingerprint, later_file, later / 'appinstall-release.json.asc')
+        state_later = self.root / 'state-retire-later'
+        state_later.mkdir(parents=True, exist_ok=True)
+        (state_later / 'appinstall').mkdir(parents=True, exist_ok=True)
+        (state_later / 'appinstall/trust-state.json').write_text(json.dumps({
+            'schema': 1, 'sequence': 5, 'manifest_sha256': 'b' * 64, 'release': '1.10.4',
+            'authorized_fingerprint': new_fpr, 'authorized_public_key': new_public,
+        }))
+        embedded_ok, embedded_error = self.embedded(later, state_later)
+        shared_ok, shared_error = self.shared(
+            later, state_later,
+            authorized={'APPINSTALL_AUTHORIZED_PUBLIC_KEY': new_public,
+                        'APPINSTALL_AUTHORIZED_FINGERPRINT': new_fpr})
+        self.assertFalse(embedded_ok, 'retired key was accepted by the installer')
+        self.assertFalse(shared_ok, 'retired key was accepted by the module')
+        self.assertNotEqual(embedded_error, '', embedded_error)
+        self.assertNotEqual(shared_error, '', shared_error)
+        sign(new_home, new_fpr, later_file, later / 'appinstall-release.json.asc')
+        embedded_ok, embedded_error = self.embedded(later, state_later)
+        shared_ok, shared_error = self.shared(
+            later, state_later,
+            authorized={'APPINSTALL_AUTHORIZED_PUBLIC_KEY': new_public,
+                        'APPINSTALL_AUTHORIZED_FINGERPRINT': new_fpr})
+        self.assertTrue(embedded_ok, embedded_error)
+        self.assertTrue(shared_ok, shared_error)
+
     def test_advance_records_and_never_lowers_the_floor(self):
         directory, value = self.case('advance', sequence=8)
         state = self.root / 'state-advance'

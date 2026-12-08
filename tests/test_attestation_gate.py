@@ -35,6 +35,16 @@ class AttestationGateTests(unittest.TestCase):
         self.assertIn('a' * 40, command)
         self.assertIn(gate.SOURCE_REF, command)
 
+    def test_release_paths_pin_every_action_to_a_commit(self):
+        import re
+        for name in ('release-candidate.yml', 'publication-gate-v1.10.4.yml'):
+            text = (ROOT / '.github/workflows' / name).read_text()
+            used = re.findall(r'uses:\s*(\S+)', text)
+            self.assertTrue(used, name)
+            for action in used:
+                with self.subTest(workflow=name, action=action):
+                    self.assertRegex(action, r'^[^@]+@[0-9a-f]{40}$')
+
     def test_refuses_bad_digest_missing_file_and_failed_verification(self):
         with self.assertRaisesRegex(ValueError, '40-character'):
             gate.verify_artifact(self.artifact, 'short')

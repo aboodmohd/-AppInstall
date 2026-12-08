@@ -118,7 +118,8 @@ def archive_for(version, directory, inject_failure=False):
     return output
 
 
-def offline_release(archive, version, sequence, key_home, wrong_checksum=False):
+def offline_release(archive, version, sequence, key_home, wrong_checksum=False,
+                    rotation=None, signer=None):
     """Replay local transport while running genuine verification and trust writes."""
     tag = "v" + version
     filename = archive.name
@@ -133,43 +134,40 @@ def offline_release(archive, version, sequence, key_home, wrong_checksum=False):
     manifest = sha256sums(metadata).encode()
     if wrong_checksum:
         manifest = manifest.replace(digest.encode(), b"0" * 64)
+    if rotation:
+        metadata["next_key"] = rotation[2]
     signed = json.dumps(metadata, sort_keys=True).encode()
     signature = subprocess.run(
-        ["gpg", "--batch", "--armor", "--local-user", updater.release_manifest.KEY_FINGERPRINT,
-         "--detach-sign"],
+        ["gpg", "--batch", "--armor", "--local-user",
+         (signer or updater.release_manifest.KEY_FINGERPRINT) + "!", "--detach-sign"],
         input=signed, capture_output=True, check=True, timeout=30,
         env=dict(os.environ, GNUPGHOME=str(key_home)),
     ).stdout
+    next_signature = b""
+    if rotation:
+        next_signature = subprocess.run(
+            ["gpg", "--batch", "--armor", "--local-user", rotation[1] + "!", "--detach-sign"],
+            input=signed, capture_output=True, check=True, timeout=30,
+            env=dict(os.environ, GNUPGHOME=str(rotation[0])),
+        ).stdout
+    assets = [
+        {"name": filename, "size": archive.stat().st_size,
+         "browser_download_url": f"https://github.com/{updater.REPO}/releases/download/{tag}/{filename}"},
+        {"name": "SHA256SUMS", "size": len(manifest),
+         "browser_download_url": f"https://github.com/{updater.REPO}/releases/download/{tag}/SHA256SUMS"},
+        {"name": "appinstall-release.json", "size": len(signed),
+         "browser_download_url": f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json"},
+        {"name": "appinstall-release.json.asc", "size": len(signature),
+         "browser_download_url": f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json.asc"},
+    ]
+    if rotation:
+        assets.append({"name": "appinstall-release.json.next.asc", "size": len(next_signature),
+                       "browser_download_url": f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json.next.asc"})
     release = updater.parse_release({
         "tag_name": tag,
         "draft": False,
         "prerelease": False,
-        "assets": [
-            {
-                "name": filename,
-                "size": archive.stat().st_size,
-                "browser_download_url":
-                    f"https://github.com/{updater.REPO}/releases/download/{tag}/{filename}",
-            },
-            {
-                "name": "SHA256SUMS",
-                "size": len(manifest),
-                "browser_download_url":
-                    f"https://github.com/{updater.REPO}/releases/download/{tag}/SHA256SUMS",
-            },
-            {
-                "name": "appinstall-release.json",
-                "size": len(signed),
-                "browser_download_url":
-                    f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json",
-            },
-            {
-                "name": "appinstall-release.json.asc",
-                "size": len(signature),
-                "browser_download_url":
-                    f"https://github.com/{updater.REPO}/releases/download/{tag}/appinstall-release.json.asc",
-            },
-        ],
+        "assets": assets,
     })
 
     def downloader(url, destination=None, limit=None):
@@ -177,6 +175,8 @@ def offline_release(archive, version, sequence, key_home, wrong_checksum=False):
             return signed, hashlib.sha256(signed).hexdigest(), len(signed)
         if url == release[5]["url"] and destination is None:
             return signature, hashlib.sha256(signature).hexdigest(), len(signature)
+        if rotation and url == release[6]["url"] and destination is None:
+            return next_signature, hashlib.sha256(next_signature).hexdigest(), len(next_signature)
         if url == release[3]["url"] and destination is None:
             return manifest, hashlib.sha256(manifest).hexdigest(), len(manifest)
         if url == release[2]["url"] and destination is not None:
@@ -302,5 +302,62 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     assert not pending.exists()
     assert_preserved(fault_version)
     print("PASS: recovered the committed installation from local signed evidence")
+
+    # Genuine key rotation: dual-signed transition, interrupted floor write,
+    # local recovery, retirement of the original key and acceptance of the new.
+    parts = list(map(int, fault_version.split(".")))
+    rotation_version = ".".join(map(str, (parts[0], parts[1], parts[2] + 1)))
+    following_version = ".".join(map(str, (parts[0], parts[1], parts[2] + 2)))
+    new_home = fixtures / "gnupg-rotated"
+    new_fingerprint, new_public = generate_key(new_home, "Rotation Fixture <rotate@example.invalid>")
+    rotation_archive = archive_for(rotation_version, fixtures)
+    release, download = offline_release(
+        rotation_archive, rotation_version, 103, key_home,
+        rotation=(new_home, new_fingerprint, new_public))
+    installation = updater.require_user_install()
+    with patch.object(updater.release_manifest, "advance_trust_state",
+                      side_effect=OSError("injected rotation floor write failure")):
+        try:
+            updater.apply_update("v" + rotation_version, installation, release, downloader=download)
+        except updater.TrustStateRecoveryRequired:
+            pass
+        else:
+            raise AssertionError("Rotation floor write failure must require recovery")
+    floor = updater.release_manifest.read_trust_state()
+    assert floor["sequence"] == 102, "Interrupted rotation lowered or advanced the floor"
+    assert "authorized_fingerprint" not in floor
+    assert pending.is_dir(), "Interrupted rotation lost its signed evidence"
+    installed = updater.require_user_install()
+    assert updater.reconcile_trust(installed)
+    floor = updater.release_manifest.read_trust_state()
+    assert floor["sequence"] == 103
+    assert floor["authorized_fingerprint"] == new_fingerprint
+    assert not pending.exists()
+    print("PASS: interrupted rotation recovered from dual-signed local evidence")
+
+    (fixtures / "retired").mkdir()
+    retired_archive = archive_for(following_version, fixtures / "retired")
+    release, download = offline_release(retired_archive, following_version, 104, key_home)
+    installation = updater.require_user_install()
+    try:
+        updater.apply_update("v" + following_version, installation, release, downloader=download)
+    except updater.PortableUpdateError as error:
+        assert "authentication" in str(error).lower() or "signature" in str(error).lower(), error
+    else:
+        raise AssertionError("The retired original key must no longer update")
+    assert_preserved(rotation_version)
+    print("PASS: the original signing authority is retired after the replacement")
+
+    (fixtures / "authorized").mkdir()
+    new_archive = archive_for(following_version, fixtures / "authorized")
+    release, download = offline_release(new_archive, following_version, 104, new_home,
+                                        signer=new_fingerprint)
+    installation = updater.require_user_install()
+    assert updater.apply_update(
+        "v" + following_version, installation, release, downloader=download
+    ) == "v" + following_version
+    assert updater.release_manifest.read_trust_state()["sequence"] == 104
+    assert_preserved(following_version)
+    print("PASS: the authorized replacement key signs later releases")
 
 print("PASS: portable source upgrade/rollback on this disposable Linux image")

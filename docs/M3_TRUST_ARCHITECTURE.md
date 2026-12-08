@@ -188,7 +188,7 @@ Interrupted downloads are discarded; partial files are never installed.
 | `actions/setup-python@v6` | `ece7cb06caefa5fff74198d8649806c4678c61a1` |
 | `actions/upload-artifact@v4` | `ea165f8d65b6e75b540449e92b4886f43607fa02` |
 | `actions/download-artifact@v4` | `d3f86a106a0bac45b974a628896c90dbdf5c8093` |
-| `actions/attest-build-provenance@v2` | `96b4a1ef7235a096b17240c259729fdd70c83d45` |
+| `actions/attest-build-provenance@v2` | `e8998f949152b193b063cb0ec769d69d929409be` |
 
 ## 8. Key custody, rotation and revocation (M3-F)
 

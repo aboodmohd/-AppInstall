@@ -39,7 +39,7 @@ jobs:
           test -s "dist/abood-appinstall-${pkgver}-${pkgrel}-any.pkg.tar.zst"
       - name: Attest pacman candidate
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: dist/abood-appinstall-*.pkg.tar.zst
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -71,7 +71,7 @@ jobs:
           test -n "$(find dist -maxdepth 1 -name 'abood-appinstall_*_all.deb' -print -quit)"
       - name: Attest APT candidate
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: dist/abood-appinstall_*_all.deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -104,7 +104,7 @@ jobs:
           test -n "$(find dist -maxdepth 1 -name 'abood-appinstall-*.noarch.rpm' -print -quit)"
       - name: Attest RPM candidate
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: dist/abood-appinstall-*.noarch.rpm
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -132,7 +132,7 @@ jobs:
           test -n "$(find dist -maxdepth 1 -name 'appinstall-*-portable.tar.gz' -print -quit)"
       - name: Attest portable candidate
         if: github.event_name != 'pull_request'
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: dist/appinstall-*-portable.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -164,7 +164,8 @@ jobs:
             --artifact release/abood-appinstall_*_all.deb \
             --artifact release/abood-appinstall-*.noarch.rpm \
             --artifact release/appinstall-*-portable.tar.gz \
-            --source-digest "$SOURCE_DIGEST"
+            --source-digest "$SOURCE_DIGEST" \
+            --source-ref "$GITHUB_REF"
       - name: Verify exact version and common checksum manifest
         id: candidate
         shell: bash

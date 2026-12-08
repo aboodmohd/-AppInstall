@@ -62,7 +62,10 @@ jobs:
           }
           git cat-file -e "$TARGET_SHA^{commit}"
           git fetch --force --tags origin
-          git verify-tag "v1.10.4"
+          # Any valid signer is not enough: the tag must belong to the
+          # owner key pinned in release_manifest.py (or an authorized
+          # replacement recorded in trust state).
+          python3 tools/verify_owner_tag.py --tag v1.10.4 --repository .
           test "$(git rev-parse v1.10.4^{commit})" = "$TARGET_SHA"
           if gh release view v1.10.4 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release v1.10.4 already exists; verification is complete." >&2
@@ -83,6 +86,8 @@ jobs:
           name: appinstall-v1.10.4-release-candidate
           path: release
           run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
 
       - name: Verify every artifact attestation
         shell: bash
@@ -106,15 +111,6 @@ jobs:
           test -f "$manifest" && test ! -L "$manifest"
           test -f "$signature" && test ! -L "$signature"
           test -s release/SHA256SUMS
-          MANIFEST="$manifest" SIGNATURE="$signature" python3 - <<'PY'
-          import os
-          import release_manifest
-          from pathlib import Path
-          manifest = Path(os.environ['MANIFEST'])
-          signature = Path(os.environ['SIGNATURE'])
-          verified = release_manifest.verify_manifest(
-              manifest, signature, sums_path=Path('release/SHA256SUMS'), tag='v1.10.4')
-          if verified['source_commit'] != os.environ['TARGET_SHA']:
-              raise SystemExit('Publication manifest is not bound to the approved source commit.')
-          print('Publication gate: signed release manifest verified.')
-          PY
+          python3 tools/verify_release_assets.py \
+            --directory release --manifest "$manifest" --signature "$signature" \
+            --tag v1.10.4 --source-commit "$TARGET_SHA"

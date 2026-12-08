@@ -381,12 +381,136 @@ class KeyRotationTests(unittest.TestCase):
                                     fingerprint=state['authorized_fingerprint'])
         self.assertEqual(result['release'], '1.10.5')
 
+    def test_original_key_is_retired_after_replacement(self):
+        sign(self.new_home, self.new_fpr, self.manifest_path, self.next_signature)
+        verified = self.verify(next_signature_path=self.next_signature)
+        state = rm.advance_trust_state(verified, rm.check_sequence(verified),
+                                       next_fingerprint=self.new_fpr)
+        authorized = {"authorized_public_key": state["authorized_public_key"],
+                      "authorized_fingerprint": state["authorized_fingerprint"]}
+        later = manifest(sequence=7, release="1.10.5")
+        later_path = self.root / "later.json"
+        later_signature = self.root / "later.json.asc"
+        later_path.write_text(json.dumps(later, sort_keys=True))
+        sign(self.old_home, self.old_fpr, later_path, later_signature)
+        with self.assertRaises(rm.ManifestError):
+            rm.verify_manifest(later_path, later_signature, public_key=self.old_public,
+                               fingerprint=self.old_fpr, **authorized)
+        sign(self.new_home, self.new_fpr, later_path, later_signature)
+        self.assertEqual(rm.verify_manifest(
+            later_path, later_signature, public_key=self.old_public,
+            fingerprint=self.old_fpr, **authorized)["release"], "1.10.5")
+
     def test_rotation_without_verified_fingerprint_does_not_advance_state(self):
         sign(self.new_home, self.new_fpr, self.manifest_path, self.next_signature)
         verified = self.verify(next_signature_path=self.next_signature)
         with self.assertRaisesRegex(rm.TrustStateError, 'not verified'):
             rm.advance_trust_state(verified, rm.check_sequence(verified))
         self.assertFalse(rm.trust_state_path().exists())
+
+
+class GenuineRotationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='appinstall-genuine-rotation-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.root))
+        environment = patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(self.root / 'state'),
+            'XDG_DATA_HOME': str(self.root / 'data'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.manifest = self.root / 'appinstall-release.json'
+        self.signature = self.root / 'appinstall-release.json.asc'
+        self.sums = self.root / 'SHA256SUMS'
+
+    def write(self, value, signature_path=None, signer=None):
+        self.manifest.write_text(json.dumps(value, sort_keys=True))
+        self.sums.write_text(rm.sha256sums_text(value))
+        if signer:
+            sign(signer[0], signer[1], self.manifest, signature_path or self.signature)
+        return value
+
+    def primary(self, home):
+        return next(line.split(':')[9] for line in
+                    gpg(home, '--with-colons', '--list-secret-keys').stdout.splitlines()
+                    if line.startswith('fpr'))
+
+    def subkey(self, home):
+        return next(line.split(':')[4] for line in
+                    reversed(gpg(home, '--with-colons', '--list-secret-keys').stdout.splitlines())
+                    if line.startswith('ssb'))
+
+    def export(self, home, fingerprint):
+        return gpg(home, '--armor', '--export', fingerprint).stdout
+
+    def test_signing_subkey_rotation_and_revocation(self):
+        home = self.root / 'gnupg'
+        home.mkdir(mode=0o700)
+        gpg(home, '--passphrase', '', '--quick-generate-key',
+            'Subkey Rotation <sub@example.invalid>', 'ed25519', 'cert', '0')
+        pinned = self.primary(home)
+        gpg(home, '--passphrase', '', '--quick-add-key', pinned, 'ed25519', 'sign', '0')
+        old_subkey = self.subkey(home)
+        self.write(manifest(sequence=6), signer=(home, old_subkey + '!'))
+        self.assertTrue(rm.verify_signature(self.manifest, self.signature,
+                                           public_key=self.export(home, pinned), fingerprint=pinned))
+        gpg(home, '--passphrase', '', '--quick-add-key', pinned, 'ed25519', 'sign', '0')
+        new_subkey = self.subkey(home)
+        next_signature = self.root / 'next.asc'
+        self.write(manifest(sequence=6, next_key=self.export(home, pinned)))
+        sign(home, old_subkey + '!', self.manifest, self.signature)
+        sign(home, new_subkey + '!', self.manifest, next_signature)
+        self.assertEqual(rm.public_key_fingerprint(self.export(home, pinned)), pinned)
+        verified = rm.verify_manifest(self.manifest, self.signature, sums_path=self.sums,
+                                      public_key=self.export(home, pinned),
+                                      fingerprint=pinned,
+                                      next_signature_path=next_signature)
+        self.assertEqual(rm.advance_trust_state(
+            verified, rm.check_sequence(verified), next_fingerprint=pinned)['authorized_fingerprint'],
+            pinned)
+        subprocess.run(['gpg', '--batch', '--yes', '--homedir', str(home),
+                        '--command-fd', '0', '--edit-key', pinned],
+                       input='key 1\nrevkey\ny\n0\n\ny\nsave\n', capture_output=True,
+                       text=True, check=True)
+        revoked = self.export(home, pinned)
+        with self.assertRaisesRegex(rm.ManifestError, 'revoked'):
+            rm.verify_signature(self.manifest, self.signature,
+                                public_key=revoked, fingerprint=pinned)
+        rm.verify_signature(self.manifest, next_signature, public_key=revoked,
+                            fingerprint=pinned)
+
+    def test_skipped_intermediate_rotation(self):
+        keys = {}
+        for name in ('a', 'b', 'c'):
+            home = self.root / ('key-' + name)
+            home.mkdir(mode=0o700)
+            gpg(home, '--passphrase', '', '--quick-generate-key', name + ' <' + name + '@example.invalid>',
+                'ed25519', 'sign', '0')
+            fingerprint = self.primary(home)
+            keys[name] = (home, fingerprint, self.export(home, fingerprint))
+        next_signature = self.root / 'later.next.asc'
+        self.write(manifest(sequence=8, next_key=keys['c'][2]))
+        sign(keys['b'][0], keys['b'][1], self.manifest, self.signature)
+        sign(keys['c'][0], keys['c'][1], self.manifest, next_signature)
+        with self.assertRaisesRegex(rm.ManifestError, 'unpinned key'):
+            rm.verify_manifest(self.manifest, self.signature, sums_path=self.sums,
+                               public_key=keys['a'][2], fingerprint=keys['a'][1],
+                               next_signature_path=next_signature)
+        verified = rm.verify_manifest(
+            self.manifest, self.signature, sums_path=self.sums,
+            public_key=keys['a'][2], fingerprint=keys['a'][1],
+            next_signature_path=next_signature,
+            authorized_public_key=keys['b'][2], authorized_fingerprint=keys['b'][1])
+        state = rm.advance_trust_state(verified, rm.check_sequence(verified),
+                                       next_fingerprint=keys['c'][1])
+        self.assertEqual(state['authorized_fingerprint'], keys['c'][1])
+        later = manifest(sequence=9, release='1.10.5')
+        self.write(later, self.root / 'final.asc', signer=keys['c'][:2])
+        self.assertEqual(rm.verify_manifest(
+            self.root / 'appinstall-release.json', self.root / 'final.asc',
+            public_key=keys['a'][2], fingerprint=keys['a'][1],
+            authorized_public_key=state['authorized_public_key'],
+            authorized_fingerprint=state['authorized_fingerprint'])['sequence'], 9)
 
 
 class ManifestValidationTests(unittest.TestCase):
