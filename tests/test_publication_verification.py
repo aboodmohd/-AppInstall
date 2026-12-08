@@ -23,6 +23,9 @@ class ReleaseAssetTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='appinstall-assets-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        environment = patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.directory = self.root / 'release'
         self.directory.mkdir()
         self.home = self.root / 'gnupg'
@@ -105,15 +108,32 @@ class OwnerTagTests(unittest.TestCase):
             check=True, capture_output=True, text=True)
 
     def test_owner_tag_is_accepted_only_for_the_expected_fingerprint(self):
-        self.assertEqual(owner.verify_owner_tag('v1.0.0', self.repo, self.fingerprint),
-                         self.fingerprint)
-        with self.assertRaisesRegex(ValueError, 'not the authorized owner key'):
-            owner.verify_owner_tag('v1.0.0', self.repo, 'F' * 40)
+        public = subprocess.run(['gpg', '--armor', '--export', self.fingerprint],
+                                capture_output=True, text=True, check=True).stdout
+        empty = self.root / 'empty-gnupg'
+        empty.mkdir()
+        with patch.dict(os.environ, {'GNUPGHOME': str(empty)}):
+            self.assertEqual(owner.verify_owner_tag(
+                'v1.0.0', self.repo, self.fingerprint, public), self.fingerprint)
+            with self.assertRaisesRegex(ValueError, 'not the authorized owner key'):
+                owner.verify_owner_tag('v1.0.0', self.repo, 'F' * 40, public)
+            with self.assertRaisesRegex(ValueError, 'public key'):
+                owner.verify_owner_tag('v1.0.0', self.repo, self.fingerprint)
 
     def test_unsigned_tag_is_refused(self):
+        public = subprocess.run(['gpg', '--armor', '--export', self.fingerprint],
+                                capture_output=True, text=True, check=True).stdout
         self.git('tag', 'lightweight')
         with self.assertRaisesRegex(ValueError, 'valid signature'):
-            owner.verify_owner_tag('lightweight', self.repo, self.fingerprint)
+            owner.verify_owner_tag('lightweight', self.repo, self.fingerprint, public)
+
+    def test_unreadable_trust_state_does_not_restore_a_retired_key(self):
+        state = self.root / 'state' / 'appinstall' / 'trust-state.json'
+        state.parent.mkdir(parents=True)
+        state.write_text('{corrupt')
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state')}):
+            with self.assertRaisesRegex(ValueError, 'unreadable'):
+                owner.expected_keys('A' * 40, 'key')
 
 
 if __name__ == '__main__':

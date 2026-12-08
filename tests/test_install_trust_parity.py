@@ -312,6 +312,29 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         self.assertTrue(embedded_ok, embedded_error)
         self.assertTrue(shared_ok, shared_error)
 
+    def test_advance_refuses_unvalidated_pending_rotation(self):
+        directory, _ = self.case('advance-invalid', sequence=8)
+        pending = directory / 'trust-advance.json'
+        state = self.root / 'state-advance-invalid'
+        state.mkdir(parents=True, exist_ok=True)
+        for payload in (
+                {'schema': 1, 'sequence': 8, 'manifest_sha256': 'a' * 64,
+                 'release': '1.10.4', 'authorized_fingerprint': 'A' * 40,
+                 'authorized_public_key': 'not a key'},
+                {'schema': 1, 'sequence': 8, 'manifest_sha256': 'short',
+                 'release': '1.10.4'},
+                {'schema': 1, 'sequence': 8, 'manifest_sha256': 'a' * 64,
+                 'release': '1.10.4', 'unexpected': True}):
+            with self.subTest(payload=payload):
+                pending.write_text(json.dumps(payload))
+                pending.chmod(0o644)
+                result = subprocess.run(
+                    ['bash', '-c', f'source "{self.script}"; advance_signed_release "{directory}"'],
+                    env=dict(os.environ, XDG_STATE_HOME=str(state)),
+                    capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse((state / 'appinstall/trust-state.json').exists())
+
     def test_advance_records_and_never_lowers_the_floor(self):
         directory, value = self.case('advance', sequence=8)
         state = self.root / 'state-advance'

@@ -60,8 +60,8 @@ jobs:
           [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || {
             echo "Invalid source digest" >&2; exit 1;
           }
-          git cat-file -e "$TARGET_SHA^{commit}"
           git fetch --force --tags origin
+          git cat-file -e "$TARGET_SHA^{commit}"
           # Any valid signer is not enough: the tag must belong to the
           # owner key pinned in release_manifest.py (or an authorized
           # replacement recorded in trust state).
@@ -81,9 +81,18 @@ jobs:
               .status == "completed" and .conclusion == "success"
           ' <<<"$run"
 
+      - name: Resolve the candidate artifact name from the approved commit
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git show "$TARGET_SHA:PKGBUILD" | sed -n 's/^pkgver=//p')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "name=appinstall-v${version}-release-candidate" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: appinstall-v1.10.4-release-candidate
+          name: ${{ steps.candidate.outputs.name }}
           path: release
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}

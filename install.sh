@@ -105,8 +105,8 @@ def read_state(path, legacy=None):
     allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
                'bootstrap', 'authenticated', 'legacy_version', 'migration_context',
                'authorized_fingerprint', 'authorized_public_key'}
-    if value.get('authorized_fingerprint') is not None:
-        check(isinstance(value['authorized_fingerprint'], str)
+    if value.get('authorized_fingerprint') is not None or value.get('authorized_public_key') is not None:
+        check(isinstance(value.get('authorized_fingerprint'), str)
               and re.fullmatch(r'[0-9A-F]{40}', value['authorized_fingerprint'])
               and isinstance(value.get('authorized_public_key'), str)
               and len(value['authorized_public_key']) <= 32768
@@ -286,6 +286,17 @@ def gpg_verify(manifest_file, signature_file, key_text, expected, label):
 
 
 marker = read_era()
+if mode == 'recorded':
+    manifest_path = directory / 'appinstall-release.json'
+    check(manifest_path.is_file() and not manifest_path.is_symlink(),
+          'Pending native manifest is missing')
+    value = json.loads(manifest_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    current = read_state(state_path)
+    if not (current['sequence'] > 0 and current['manifest_sha256'] == digest):
+        sys.exit(1)
+    sys.exit(0)
+
 if mode == 'native-status':
     check(not os.path.lexists(pending_native), 'Native update has pending signed recovery evidence')
     if marker is not None or os.path.lexists(state_path):
@@ -299,7 +310,10 @@ if mode == 'stage-native':
     check(not os.path.lexists(pending_native), 'Native recovery evidence already exists')
     staging = Path(tempfile.mkdtemp(prefix='.native-update-', dir=pending_native.parent))
     try:
-        for name in ('appinstall-release.json', 'appinstall-release.json.asc', 'SHA256SUMS', pkg):
+        names = ['appinstall-release.json', 'appinstall-release.json.asc', 'SHA256SUMS', pkg]
+        if (directory / 'appinstall-release.json.next.asc').is_file():
+            names.append('appinstall-release.json.next.asc')
+        for name in names:
             check(name and Path(name).name == name, 'Unsafe native recovery file name')
             target = staging / name
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -366,7 +380,28 @@ if mode == 'bootstrap-native':
     sys.exit(0)
 
 if mode == 'advance':
-    pending = json.loads((directory / 'trust-advance.json').read_text(encoding='utf-8'))
+    advance_path = directory / 'trust-advance.json'
+    check(advance_path.is_file() and not advance_path.is_symlink()
+          and stat.S_IMODE(advance_path.stat().st_mode) == 0o600
+          and advance_path.stat().st_uid == os.geteuid()
+          and directory.stat().st_uid == os.geteuid()
+          and not (directory.stat().st_mode & 0o022),
+          'pending trust advance is not a private user-owned file')
+    pending = json.loads(advance_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    allowed_pending = {'schema', 'sequence', 'manifest_sha256', 'release',
+                       'authorized_fingerprint', 'authorized_public_key'}
+    check(isinstance(pending, dict) and pending.get('schema') == 1
+          and set(pending).issubset(allowed_pending)
+          and type(pending.get('sequence')) is int and pending['sequence'] >= 0
+          and isinstance(pending.get('manifest_sha256'), str)
+          and re.fullmatch(r'[0-9a-f]{64}', pending['manifest_sha256'])
+          and isinstance(pending.get('release'), str)
+          and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', pending['release'])
+          and (('authorized_fingerprint' in pending) == ('authorized_public_key' in pending)),
+          'pending trust advance is invalid')
+    if 'authorized_fingerprint' in pending:
+        check(pending['authorized_fingerprint'] == key_fingerprint(pending['authorized_public_key']),
+              'pending rotation key fingerprint does not match its key')
     state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state_path.parent / '.trust-state.lock').open('a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -507,8 +542,12 @@ if manifest['next_key'] is not None:
 elif current.get('authorized_fingerprint'):
     pending['authorized_fingerprint'] = current['authorized_fingerprint']
     pending['authorized_public_key'] = current['authorized_public_key']
-(directory / 'trust-advance.json').write_text(json.dumps(
-    pending, sort_keys=True), encoding='utf-8')
+advance_fd = os.open(directory / 'trust-advance.json',
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(advance_fd, 'w', encoding='utf-8') as stream:
+    json.dump(pending, stream, sort_keys=True)
+    stream.flush()
+    os.fsync(stream.fileno())
 print('Signed release verified: v' + manifest['release'] + ' sequence ' + str(manifest['sequence']))
 TRUST
 }
@@ -1319,16 +1358,31 @@ recover_native_update() { # pending-directory family installed-version-release
   pkg="$(native_artifact_name "$family" "$installed")"
   tag="v${installed%-*}"
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
-  for name in appinstall-release.json appinstall-release.json.asc SHA256SUMS "$pkg"; do
+  local names=(appinstall-release.json appinstall-release.json.asc SHA256SUMS "$pkg")
+  local next_signature=""
+  if [[ -f "$pending/appinstall-release.json.next.asc" && ! -L "$pending/appinstall-release.json.next.asc" ]]; then
+    names+=(appinstall-release.json.next.asc)
+  fi
+  for name in "${names[@]}"; do
     if [[ ! -f "$pending/$name" || -L "$pending/$name" ]] || ! cp -- "$pending/$name" "$TMP_DIR/$name"; then
       bad "Native recovery evidence is missing: $name"
       return 1
     fi
   done
-  verify_signed_release "$TMP_DIR" "$pkg" "$tag" "$family" || {
+  [[ -f "$TMP_DIR/appinstall-release.json.next.asc" ]] &&
+    next_signature="$TMP_DIR/appinstall-release.json.next.asc"
+  if ! verify_signed_release "$TMP_DIR" "$pkg" "$tag" "$family" "" "$next_signature"; then
+    # The floor may already contain this exact manifest (interrupted after the
+    # advance). Its key is recorded, so the evidence is safe to retire.
+    if _trust_python recorded "$TMP_DIR" "" "" "" ""; then
+      _trust_python retire-native "$TMP_DIR" || { bad "Native recovery evidence could not be cleared"; return 1; }
+      cleanup
+      TMP_DIR=""
+      return 0
+    fi
     bad "Native recovery signature verification failed"
     return 1
-  }
+  fi
   verify_checksums "$TMP_DIR" "$pkg" || {
     bad "Native recovery package checksum failed"
     return 1

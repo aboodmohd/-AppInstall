@@ -20,11 +20,27 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def authorized_keys():
+    """Trust-state replacement key, if one has been recorded."""
+    try:
+        state = release_manifest.read_trust_state()
+    except (OSError, release_manifest.TrustStateError) as error:
+        path = release_manifest.trust_state_path()
+        if path.exists() or path.is_symlink() or release_manifest.security_era_path().exists():
+            raise release_manifest.ManifestError(
+                'Trust state is unreadable; refusing to fall back to a retired key: ' + str(error))
+        return None, None
+    return state.get('authorized_public_key'), state.get('authorized_fingerprint')
+
+
 def verify_assets(directory, manifest_path, signature_path, tag=None, source_commit=None):
     directory = Path(directory)
+    authorized_public_key, authorized_fingerprint = authorized_keys()
     authenticated = release_manifest.verify_manifest(
         manifest_path, signature_path,
-        sums_path=directory / 'SHA256SUMS', tag=tag)
+        sums_path=directory / 'SHA256SUMS', tag=tag,
+        authorized_public_key=authorized_public_key,
+        authorized_fingerprint=authorized_fingerprint)
     if source_commit is not None and authenticated['source_commit'] != source_commit:
         raise release_manifest.ManifestError(
             'Manifest is not bound to the approved source commit.')

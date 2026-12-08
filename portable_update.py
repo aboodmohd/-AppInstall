@@ -446,6 +446,27 @@ def _check_installed_payload(folder, launcher, state):
     pairs.extend((path, state / path.name) for path in folder.glob("*.py"))
     pairs.extend((path, state / path.relative_to(folder))
                  for path in (folder / "manager_ui").rglob("*") if path.is_file())
+    deployment = state / "deployment.json"
+    if deployment.is_file() and not deployment.is_symlink():
+        try:
+            recorded = json.loads(deployment.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise TrustStateRecoveryRequired("Installed deployment manifest is invalid.") from error
+        files = recorded.get("files") if isinstance(recorded, dict) and recorded.get("format") == 2 else None
+        if not isinstance(files, dict):
+            raise TrustStateRecoveryRequired("Installed deployment manifest is invalid.")
+        root = state.resolve()
+        for name in files:
+            installed = Path(name)
+            if not installed.is_absolute():
+                raise TrustStateRecoveryRequired("Deployment manifest contains a relative path.")
+            try:
+                relative = installed.resolve().relative_to(root)
+            except (OSError, ValueError):
+                continue
+            expected = folder / relative
+            if expected.is_file():
+                pairs.append((expected, installed))
     for expected, installed in pairs:
         if (not installed.is_file() or installed.resolve() != installed.absolute()
                 or file_digest(installed) != file_digest(expected)):
