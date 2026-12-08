@@ -178,6 +178,30 @@ print(rm.read_trust_state()["sequence"])
         self.assertFalse((self.home / '.local/bin/abood-appinstall').exists())
         self.assertFalse(self.trust_state().exists())
 
+    def test_interrupted_floor_write_is_recovered_from_evidence(self):
+        manifest, signature = self.release(sequence=50)
+        self.assertEqual(self.install(manifest, signature).returncode, 0)
+        value = json.loads(manifest.read_text())
+        canonical = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        portable = next(item for item in value['artifacts'] if item['family'] == 'portable')
+        evidence = self.home / '.local/state/appinstall/authenticated-install.json'
+        evidence.write_text(json.dumps({
+            'schema': 1, 'authenticated': True, 'sequence': 50,
+            'manifest_sha256': hashlib.sha256(canonical).hexdigest(),
+            'release': self.version, 'tag': 'v' + self.version,
+            'source_commit': value['source_commit'],
+            'archive': {'name': portable['name'], 'size': portable['size'],
+                        'sha256': portable['sha256']},
+            'authorized_fingerprint': None, 'authorized_public_key': None,
+        }))
+        evidence.chmod(0o600)
+        self.trust_state().unlink()
+        (self.home / '.local/state/appinstall/security-era.json').unlink()
+        result = self.install(manifest, signature)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.trust_state().read_text())['sequence'], 50)
+        self.assertFalse(evidence.exists())
+
     def test_existing_signed_era_install_without_floor_still_refuses(self):
         installed = self.home / '.local/bin/abood-appinstall'
         installed.parent.mkdir(parents=True)
