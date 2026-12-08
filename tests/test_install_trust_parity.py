@@ -152,14 +152,16 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         self.assert_parity(directory, state, False)
 
     def test_valid_bootstrap_is_accepted_by_both(self):
-        directory, _ = self.case('zero-bootstrap')
-        state = self.root / 'state-zero-bootstrap'
-        (state / 'appinstall').mkdir(parents=True)
-        (state / 'appinstall/trust-state.json').write_text(json.dumps(
-            {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
-             'bootstrap': 'legacy-unsigned-migration', 'authenticated': False,
-             'legacy_version': '1.10.3', 'migration_context': 'portable-migration'}))
-        self.assert_parity(directory, state, True)
+        for version in ('1.2.2', '1.10.3'):
+            with self.subTest(version=version):
+                directory, _ = self.case('zero-bootstrap-' + version)
+                state = self.root / ('state-zero-bootstrap-' + version)
+                (state / 'appinstall').mkdir(parents=True)
+                (state / 'appinstall/trust-state.json').write_text(json.dumps(
+                    {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
+                     'bootstrap': 'legacy-unsigned-migration', 'authenticated': False,
+                     'legacy_version': version, 'migration_context': 'portable-migration'}))
+                self.assert_parity(directory, state, True)
 
     def test_authenticated_state_with_bootstrap_fields_is_refused_by_both(self):
         for name, extra in (('auth-bootstrap', {'bootstrap': 'legacy-unsigned-migration'}),

@@ -59,14 +59,15 @@ _trust_python() { # mode dir [pkg tag family]
     printf '%s\n' "$RELEASE_PUBLIC_KEY" > "$dir/release-key.asc" || return 3
   fi
   python3 - "$@" "$RELEASE_FINGERPRINT" <<'TRUST'
-import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
 mode, directory = sys.argv[1], Path(sys.argv[2])
 pkg = sys.argv[3] if len(sys.argv) > 3 else ''
 tag = sys.argv[4] if len(sys.argv) > 4 else ''
 family = sys.argv[5] if len(sys.argv) > 5 else ''
-fingerprint = sys.argv[6] if len(sys.argv) > 6 else ''
+fingerprint = sys.argv[-1]
+native_old = sys.argv[6] if len(sys.argv) > 7 else ''
 MAX_MANIFEST = 64 * 1024
 FAMILIES = {'arch', 'debian', 'fedora', 'portable'}
 
@@ -85,14 +86,15 @@ def pairs(items):
         result[key] = value
     return result
 
-def read_state(path):
+def read_state(path, legacy=None):
     if not path.is_file():
         check(not path.is_symlink(), 'trust state is a symbolic link')
         data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
         names = ('launchers.json', 'deployment.json', 'containers', 'launchers', 'launcher-backups')
         check(marker is None,
               'trust state is missing although the signed-update security era is established')
-        check(not any((folder / n).exists() for folder in (path.parent, data) for n in names),
+        check(legacy is not None or
+              not any((folder / n).exists() for folder in (path.parent, data) for n in names),
               'trust state is missing although AppInstall state exists; not resetting')
         return {'sequence': 0, 'manifest_sha256': '', 'release': ''}
     check(not path.is_symlink(), 'trust state is a symbolic link')
@@ -112,8 +114,9 @@ def read_state(path):
         check(value['manifest_sha256'] == '' and value['release'] == ''
               and value.get('bootstrap') == 'legacy-unsigned-migration'
               and value.get('authenticated') is False
-              and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', str(value.get('legacy_version', '')))
-              and value['legacy_version'] <= '1.10.3'
+              and isinstance(value.get('legacy_version'), str)
+              and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value['legacy_version'])
+              and tuple(map(int, value['legacy_version'].split('.'))) <= (1, 10, 3)
               and value.get('migration_context') in ('portable-migration', 'native-migration'),
               'zero-sequence trust state is not the explicit legacy bootstrap; it was preserved')
     else:
@@ -153,7 +156,95 @@ def write_era():
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, era_path)
+
+
+def native_legacy_evidence(installed):
+    version = installed.split('-')[0]
+    check(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*', installed)
+          and tuple(map(int, version.split('.'))) <= (1, 10, 3),
+          'Native migration requires an unsigned-era package version')
+    launcher = Path('/usr/lib/abood-appinstall/appinstall')
+    data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+    registry = data / 'launchers.json'
+    check(Path('/usr/bin/abood-appinstall').resolve() == launcher,
+          'Legacy native launcher is not the package-owned target')
+    files = {}
+    for name, path in (('launcher', launcher), ('registry', registry)):
+        check(path.is_file() and not path.is_symlink()
+              and all(not parent.is_symlink() for parent in path.parents),
+              'Legacy native ' + name + ' evidence is missing or unsafe')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            owner = 0 if name == 'launcher' else os.geteuid()
+            check(stat.S_ISREG(info.st_mode) and info.st_uid == owner
+                  and info.st_size <= 4 * 1024 * 1024,
+                  'Legacy native ' + name + ' evidence has invalid ownership, type or size')
+            content = stream.read(4 * 1024 * 1024 + 1)
+        if name == 'launcher':
+            check(os.access(path, os.X_OK) and
+                  re.search(rb'(?m)^VERSION="' + re.escape(version.encode()) + rb'"$', content),
+                  'Legacy native launcher does not match the installed package version')
+        else:
+            try:
+                check(isinstance(json.loads(content, object_pairs_hook=pairs), dict),
+                      'Legacy native registry evidence is not an object')
+            except (ValueError, UnicodeError):
+                fail('Legacy native registry evidence is invalid JSON')
+        files[name] = {'path': str(path), 'sha256': hashlib.sha256(content).hexdigest()}
+    return {'schema': 1, 'authenticated': False, 'installed_version': version,
+            'transaction_context': 'native-migration', 'files': {**files, 'deployment': None}}
+
+
+def write_private_record(path, payload):
+    fd, temporary = tempfile.mkstemp(prefix='.native-trust-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 marker = read_era()
+if mode == 'bootstrap-native':
+    snapshot = directory / 'legacy-native.json'
+    if not snapshot.exists():
+        sys.exit(0)
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(state_path.parent / '.trust-state.lock',
+                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        check(not os.path.lexists(state_path) and read_era() is None,
+              'Trust state changed during native migration; recheck before installing')
+        evidence = native_legacy_evidence(native_old)
+        payload = json.dumps(evidence, sort_keys=True).encode()
+        check(payload == snapshot.read_bytes(), 'Legacy native evidence changed; nothing was installed')
+        record = state_path.parent / 'legacy-migration-evidence.json'
+        if os.path.lexists(record):
+            check(record.is_file() and not record.is_symlink()
+                  and record.stat().st_uid == os.geteuid()
+                  and stat.S_IMODE(record.stat().st_mode) == 0o600
+                  and record.stat().st_size == len(payload) and record.read_bytes() == payload,
+                  'Recorded legacy evidence changed; recovery is required')
+        else:
+            write_private_record(record, payload)
+        bootstrap = {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
+                     'bootstrap': 'legacy-unsigned-migration', 'authenticated': False,
+                     'legacy_version': evidence['installed_version'], 'migration_context': 'native-migration'}
+        write_private_record(state_path, json.dumps(bootstrap, sort_keys=True).encode())
+        write_era()
+    sys.exit(0)
+
 if mode == 'advance':
     pending = json.loads((directory / 'trust-advance.json').read_text(encoding='utf-8'))
     state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -275,7 +366,11 @@ for line in sums_path.read_text(encoding='utf-8').splitlines():
     sums.append((item.group(1).lower(), item.group(2)))
 check(sorted(sums) == sorted((a['sha256'], a['name']) for a in artifacts),
       'SHA256SUMS does not match the signed manifest')
-current = read_state(state_path)
+legacy = None
+if native_old and not os.path.lexists(state_path) and marker is None:
+    legacy = native_legacy_evidence(native_old)
+    (directory / 'legacy-native.json').write_text(json.dumps(legacy, sort_keys=True), encoding='utf-8')
+current = read_state(state_path, legacy)
 digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 check(manifest['sequence'] >= current['sequence'],
       'release is older than the trusted sequence (unauthorized downgrade)')
@@ -290,6 +385,7 @@ TRUST
 }
 verify_signed_release() { _trust_python verify "$@"; }
 advance_signed_release() { _trust_python advance "$@"; }
+bootstrap_native_release() { _trust_python bootstrap-native "$1" "" "" "" "$2"; }
 APP_LOCAL_BIN="$HOME/.local/bin/abood-appinstall"
 
 # Every MIME type advertised in io.github.aboodmohd.AppInstall.desktop (handlers + aliases).
@@ -1318,6 +1414,17 @@ main() {
   prepare_tty
 
   # --- 7. resolve the latest stable release ---------------------------
+  if [[ $DESKTOP_CHECK -eq 0 && $DRY_RUN -eq 0 ]]; then
+    local trust_dir="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall" native_lock_fd
+    have_cmd flock || die 2 "Install util-linux to lock the native update transaction."
+    mkdir -p -- "$trust_dir"
+    [[ ! -L "$trust_dir/.native-update.lock" &&
+       ( ! -e "$trust_dir/.native-update.lock" || -f "$trust_dir/.native-update.lock" ) ]] ||
+      die 6 "Invalid native update lock; recovery is required."
+    (umask 077; : >> "$trust_dir/.native-update.lock")
+    exec {native_lock_fd}>>"$trust_dir/.native-update.lock"
+    flock -n "$native_lock_fd" || die 5 "Another AppInstall native update is active."
+  fi
   local installed_rel="" installed="0"
   installed_rel="$(installed_version "$family")" || true
   if [[ -z "$installed_rel" ]] &&
@@ -1407,7 +1514,11 @@ main() {
   download_to "$sums_url" "${TMP_DIR}/SHA256SUMS" ||
     die 4 "Checksum manifest download failed; nothing was installed."
   info "Verifying the signed release manifest…"
-  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family"; then
+  local legacy_native=""
+  if ((installed == 1 && already_current == 0)); then
+    legacy_native="$installed_rel"
+  fi
+  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family" "$legacy_native"; then
     bad "Release signature verification FAILED."
     bad "Nothing was installed. Do not disable verification; check your network or proxy,"
     bad "or report this at $PROJECT_URL/issues."
@@ -1449,6 +1560,10 @@ main() {
         grep -Fxq -- "$entry" <<<"$metadata" || die 3 "Arch package metadata did not match the selected release."
       done
     fi
+    [[ "$(installed_version "$family")" == "$installed_rel" ]] ||
+      die 5 "The installed package changed during verification; check again."
+    bootstrap_native_release "$TMP_DIR" "$legacy_native" ||
+      die 6 "Legacy native trust recovery is required; nothing was installed."
     install_package_file "${TMP_DIR}/${pkg_name}" "$family"
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] ||
       die 5 "The installed package identity and version could not be verified."

@@ -117,6 +117,16 @@ run_update() {
 
 run_update deny --desktop-check | grep -Fx 'APPINSTALL_UPDATE=v1.2.3'
 status=0
+run_update allow --desktop-update v1.2.3 > missing-evidence.log 2>&1 || status=$?
+if [[ "$status" -eq 0 ]] || ! grep -F 'Legacy native registry evidence' missing-evidence.log; then
+    cat missing-evidence.log >&2
+    exit 1
+fi
+test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
+runuser -u appinstall-ci -- bash -c \
+    'mkdir -p "$HOME/.local/share/appinstall"; printf "{}\n" > "$HOME/.local/share/appinstall/launchers.json"'
+
+status=0
 run_update deny --desktop-update v1.2.3 > denied.log 2>&1 || status=$?
 if [[ "$status" -eq 0 ]] || ! grep -F 'Signed release manifest verified.' denied.log; then
     cat denied.log >&2
@@ -138,6 +148,19 @@ output="$(run_update allow --desktop-update v1.2.3)" || { printf "%s\n" "$output
 printf "%s\n" "$output" | grep -Fx 'APPINSTALL_UPDATED=v1.2.3'
 test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
 grep -Fx '# AppInstall 1.2.3' /usr/share/abood-appinstall/RELEASE_NOTES.md
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+root = Path("/home/appinstall-ci/.local/state/appinstall")
+evidence = root / "legacy-migration-evidence.json"
+metadata = json.loads(evidence.read_text())
+assert evidence.stat().st_mode & 0o777 == 0o600
+assert metadata["installed_version"] == "1.2.2"
+assert metadata["transaction_context"] == "native-migration"
+assert metadata["authenticated"] is False
+assert json.loads((root / "trust-state.json").read_text())["release"] == "1.2.3"
+PY
 output="$(runuser -u appinstall-ci -- env PATH="$fixture/bin:$PATH" \
     APPINSTALL_FIXTURE="$fixture/feed" "$installer" --desktop-check)"
 ! grep -q '^APPINSTALL_UPDATE=' <<<"$output"
