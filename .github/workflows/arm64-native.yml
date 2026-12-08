@@ -61,7 +61,7 @@ jobs:
           archive="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$meta")"
           version="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")"
           test -s "$archive"
-          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/arm64-portable/
+          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/arm64-portable/extracted/
           printf '%s\n' "$version" > /tmp/arm64-version
           sudo useradd -m -s /bin/bash arm64-test
           sudo runuser -u arm64-test -- python3 -c \

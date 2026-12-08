@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           version="$(cat /tmp/appinstall-expected-version)"
           useradd -m -s /bin/bash appinstall-test
-          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/appinstall-portable-check/
+          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/appinstall-portable-check/extracted/
           chown -R appinstall-test:appinstall-test /tmp/appinstall-portable-check
           runuser -u appinstall-test -- env \
             HOME=/home/appinstall-test \

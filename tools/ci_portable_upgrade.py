@@ -217,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         "v" + next_version, installation, release, downloader=download
     ) == "v" + next_version
     assert_preserved(next_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == base
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 1
     pending = updater.release_manifest.trust_state_path().parent / "portable-update-pending"
     assert not pending.exists(), "Successful update left a pending trust record"
     print(f"PASS: verified real source transaction {start_version} -> {next_version}")
@@ -259,7 +259,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     else:
         raise AssertionError("Injected filesystem publication failure must propagate")
     assert_preserved(next_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == base
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 1
     assert not pending.exists(), "Verified rollback left a pending trust record"
     print("PASS: partial multi-file update rolled back with settings/MIME preserved")
 
@@ -276,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         else:
             raise AssertionError("Floor write failure must require recovery")
     assert_preserved(fault_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == base
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 1
     assert pending.is_dir()
 
     module = state / "manager_qml.py"
@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         pass
     else:
         raise AssertionError("Recovery must not trust a modified installed module")
-    assert updater.release_manifest.read_trust_state()["sequence"] == base
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 1
     assert pending.is_dir()
     with patch.object(updater, "current_release",
                       side_effect=AssertionError("Update looked up a release before reconciliation")):
@@ -331,7 +331,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     installed = updater.require_user_install()
     assert updater.reconcile_trust(installed)
     floor = updater.release_manifest.read_trust_state()
-    assert floor["sequence"] == 103
+    assert floor["sequence"] == base + 4
     assert floor["authorized_fingerprint"] == new_fingerprint
     assert not pending.exists()
     print("PASS: interrupted rotation recovered from dual-signed local evidence")

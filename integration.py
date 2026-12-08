@@ -379,6 +379,7 @@ with registration_transaction() as (transaction, container_guard):
                                  (root / 'appinstall').read_bytes())[1].decode()
             try:
                 release_manifest.initialize_authenticated_trust(evidence, incoming)
+                os.unlink(evidence)
             except release_manifest.TrustStateError as error:
                 raise SystemExit(
                     'AppInstall authenticated install could not record its trust floor: '

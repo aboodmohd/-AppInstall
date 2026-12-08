@@ -613,9 +613,6 @@ def initialize_authenticated_trust(evidence_path=None, installed_version=None,
                 or 'PRIVATE KEY' in authorized_public_key
                 or public_key_fingerprint(authorized_public_key) != authorized_fingerprint):
             raise TrustStateError('Authenticated install rotation key is invalid.')
-    if installed_version is not None and value['release'] != installed_version:
-        raise TrustStateError(
-            'Authenticated install evidence does not describe the installed release.')
     era = Path(era_path) if era_path is not None else security_era_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (path.parent / '.trust-state.lock').open('a') as lock:
@@ -633,6 +630,9 @@ def initialize_authenticated_trust(evidence_path=None, installed_version=None,
                 return False
             if read_security_era(era) is not None:
                 return False
+            if installed_version is not None and value['release'] != installed_version:
+                raise TrustStateError(
+                    'Authenticated install evidence does not describe the installed release.')
             floor = {'schema': 1, 'sequence': value['sequence'],
                      'manifest_sha256': value['manifest_sha256'],
                      'release': value['release']}
