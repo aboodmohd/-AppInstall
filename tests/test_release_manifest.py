@@ -734,6 +734,34 @@ class TrustStateTests(unittest.TestCase):
         self.assertFalse(rm.bootstrap_trust_state(evidence, self.state, self.root / 'era.json'))
         self.assertEqual(rm.read_trust_state(self.state)['sequence'], 5)
 
+    def test_interrupted_marker_write_is_repaired_without_resetting_the_floor(self):
+        evidence = self.root / 'evidence.json'
+        launcher = self.root / 'bin/abood-appinstall'
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text('#!/bin/sh\n'); launcher.chmod(0o755)
+        registry = self.root / 'data/appinstall/launchers.json'
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text('{}')
+        deployment = self.root / 'data/appinstall/deployment.json'
+        deployment.write_text('{}')
+        value = {'schema': 1, 'authenticated': True, 'sequence': 12,
+                 'manifest_sha256': 'a' * 64, 'release': '1.10.4', 'tag': 'v1.10.4',
+                 'source_commit': 'b' * 40,
+                 'archive': {'name': 'appinstall-1.10.4-portable.tar.gz',
+                             'size': 3, 'sha256': 'c' * 64},
+                 'authorized_fingerprint': None, 'authorized_public_key': None}
+        evidence.write_text(json.dumps(value))
+        evidence.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state'),
+                                     'XDG_DATA_HOME': str(self.root / 'data')}):
+            state = self.root / 'state/appinstall/trust-state.json'
+            era = self.root / 'state/appinstall/security-era.json'
+            self.assertTrue(rm.initialize_authenticated_trust(evidence, '1.10.4', state, era))
+            era.unlink()
+            self.assertFalse(rm.initialize_authenticated_trust(evidence, '1.10.4', state, era))
+            self.assertEqual(rm.read_trust_state(state, era)['sequence'], 12)
+            self.assertIsNotNone(rm.read_security_era(era))
+
     def test_concurrent_bootstrap_creates_one_state(self):
         evidence = self.legacy()
         results = []

@@ -16,24 +16,6 @@ from tests.test_release_manifest import generate_key, sign
 
 
 class FreshPortableInstallTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.build = tempfile.TemporaryDirectory(prefix='appinstall-fresh-build-')
-        root = Path(cls.build.name)
-        subprocess.run(['bash', 'tools/build_portable.sh', str(root / 'dist')],
-                       cwd=ROOT, check=True, capture_output=True, timeout=120)
-        cls.archive = next((root / 'dist').glob('appinstall-*-portable.tar.gz'))
-        cls.version = cls.archive.name.split('-')[1]
-        extract = root / 'extract'
-        extract.mkdir()
-        subprocess.run(['tar', '-xzf', str(cls.archive), '-C', str(extract)],
-                       check=True, timeout=60)
-        cls.template = extract / ('appinstall-' + cls.version)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.build.cleanup()
-
     def setUp(self):
         self.case = Path(tempfile.mkdtemp(prefix='appinstall-fresh-'))
         self.addCleanup(shutil.rmtree, self.case)
@@ -55,11 +37,24 @@ class FreshPortableInstallTests(unittest.TestCase):
             QT_QPA_PLATFORM='offscreen', PYTHONDONTWRITEBYTECODE='1')
         self.gnupg = self.case / 'gnupg'
         self.fingerprint, self.public = generate_key(self.gnupg, 'Fresh <fresh@example.invalid>')
-        self.source = self.case / 'source'
-        shutil.copytree(self.template, self.source)
-        substitute_installer(self.template / 'install-user.sh',
-                             self.source / 'install-user.sh',
+        # Build the archive from a copy whose test anchor matches the tree, so
+        # the installer's tree-versus-archive check can be exercised genuinely.
+        checkout = self.case / 'checkout'
+        shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns('.git', 'dist'))
+        temporary = checkout / 'install-user.sh.new'
+        substitute_installer(checkout / 'install-user.sh', temporary,
                              self.fingerprint, self.public)
+        os.replace(temporary, checkout / 'install-user.sh')
+        dist = self.case / 'dist'
+        subprocess.run(['bash', 'tools/build_portable.sh', str(dist)], cwd=checkout,
+                       check=True, capture_output=True, timeout=120)
+        self.archive = next(dist.glob('appinstall-*-portable.tar.gz'))
+        self.version = self.archive.name.split('-')[1]
+        extract = self.case / 'extract'
+        extract.mkdir()
+        subprocess.run(['tar', '-xzf', str(self.archive), '-C', str(extract)],
+                       check=True, timeout=60)
+        self.source = extract / ('appinstall-' + self.version)
 
     def release(self, sequence=50, archive=None, signer=None, mutate=None, name=None):
         archive = Path(archive or self.archive)
@@ -143,24 +138,17 @@ print(rm.read_trust_state()["sequence"])
         self.assertFalse((self.home / '.local/bin/abood-appinstall').exists())
         self.assertFalse(self.trust_state().exists())
 
-    def test_interruption_before_floor_is_recovered_without_reset(self):
+    def test_installed_tree_must_match_the_signed_archive(self):
         manifest, signature = self.release(sequence=50)
         faulty = self.case / 'faulty'
-        shutil.copytree(self.template, faulty)
-        substitute_installer(self.template / 'install-user.sh',
-                             faulty / 'install-user.sh', self.fingerprint, self.public)
-        text = (faulty / 'integration.py').read_text()
-        anchor = '    if not uninstalling:\n        # A fresh signed install'
-        self.assertIn(anchor, text)
-        (faulty / 'integration.py').write_text(
-            text.replace(anchor, '    import os; os._exit(77)\n' + anchor, 1))
+        shutil.copytree(self.source, faulty)
+        with (faulty / 'manager_qml.py').open('a') as stream:
+            stream.write('\n# modified after extraction\n')
         result = self.install(manifest, signature, source=faulty)
-        self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
-        self.assertTrue((self.home / '.local/bin/abood-appinstall').is_file())
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('differs from the signed archive', result.stderr)
+        self.assertFalse((self.home / '.local/bin/abood-appinstall').exists())
         self.assertFalse(self.trust_state().exists())
-        result = self.install(manifest, signature)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(self.trust_state().read_text())['sequence'], 50)
 
     def test_existing_signed_era_install_without_floor_still_refuses(self):
         installed = self.home / '.local/bin/abood-appinstall'

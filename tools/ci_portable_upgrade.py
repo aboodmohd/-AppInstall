@@ -193,6 +193,7 @@ def offline_release(archive, version, sequence, key_home, wrong_checksum=False,
 installation = updater.require_user_install()
 assert installation[0] == start_version
 assert_preserved(start_version)
+base = updater.release_manifest.read_trust_state()["sequence"]
 
 with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     fixtures = Path(tmp)
@@ -201,7 +202,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     updater.release_manifest.KEY_FINGERPRINT = fingerprint
     updater.release_manifest.PUBLIC_KEY = public
     good = archive_for(next_version, fixtures)
-    release, download = offline_release(good, next_version, 100, key_home, wrong_checksum=True)
+    release, download = offline_release(good, next_version, base + 1, key_home, wrong_checksum=True)
     try:
         updater.apply_update("v" + next_version, installation, release, downloader=download)
     except updater.PortableUpdateError:
@@ -211,18 +212,18 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     assert_preserved(start_version)
     print("PASS: wrong checksum refused with no source/user data changes")
 
-    release, download = offline_release(good, next_version, 100, key_home)
+    release, download = offline_release(good, next_version, base + 1, key_home)
     assert updater.apply_update(
         "v" + next_version, installation, release, downloader=download
     ) == "v" + next_version
     assert_preserved(next_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert updater.release_manifest.read_trust_state()["sequence"] == base
     pending = updater.release_manifest.trust_state_path().parent / "portable-update-pending"
     assert not pending.exists(), "Successful update left a pending trust record"
     print(f"PASS: verified real source transaction {start_version} -> {next_version}")
 
     preinstall = archive_for(fault_version, fixtures)
-    release, download = offline_release(preinstall, fault_version, 101, key_home)
+    release, download = offline_release(preinstall, fault_version, base + 2, key_home)
     installation = updater.require_user_install()
     real_run = subprocess.run
 
@@ -246,7 +247,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     print("PASS: pre-install interruption recovers without wedging later updates")
 
     bad = archive_for(fault_version, fixtures, inject_failure=True)
-    release, download = offline_release(bad, fault_version, 101, key_home)
+    release, download = offline_release(bad, fault_version, base + 2, key_home)
     installation = updater.require_user_install()
     assert installation[0] == next_version
     try:
@@ -258,14 +259,14 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     else:
         raise AssertionError("Injected filesystem publication failure must propagate")
     assert_preserved(next_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert updater.release_manifest.read_trust_state()["sequence"] == base
     assert not pending.exists(), "Verified rollback left a pending trust record"
     print("PASS: partial multi-file update rolled back with settings/MIME preserved")
 
     after_rollback = fixtures / "after-rollback"
     after_rollback.mkdir()
     recovery_archive = archive_for(fault_version, after_rollback)
-    release, download = offline_release(recovery_archive, fault_version, 102, key_home)
+    release, download = offline_release(recovery_archive, fault_version, base + 3, key_home)
     with patch.object(updater.release_manifest, "advance_trust_state",
                       side_effect=OSError("injected trust floor write failure")):
         try:
@@ -275,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         else:
             raise AssertionError("Floor write failure must require recovery")
     assert_preserved(fault_version)
-    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert updater.release_manifest.read_trust_state()["sequence"] == base
     assert pending.is_dir()
 
     module = state / "manager_qml.py"
@@ -288,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         pass
     else:
         raise AssertionError("Recovery must not trust a modified installed module")
-    assert updater.release_manifest.read_trust_state()["sequence"] == 100
+    assert updater.release_manifest.read_trust_state()["sequence"] == base
     assert pending.is_dir()
     with patch.object(updater, "current_release",
                       side_effect=AssertionError("Update looked up a release before reconciliation")):
@@ -298,7 +299,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     with patch.object(updater, "current_release",
                       side_effect=AssertionError("Explicit trust recovery must not use the network")):
         assert updater.main(["--recover-trust"]) == 0
-    assert updater.release_manifest.read_trust_state()["sequence"] == 102
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 3
     assert not pending.exists()
     assert_preserved(fault_version)
     print("PASS: recovered the committed installation from local signed evidence")
@@ -312,7 +313,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
     new_fingerprint, new_public = generate_key(new_home, "Rotation Fixture <rotate@example.invalid>")
     rotation_archive = archive_for(rotation_version, fixtures)
     release, download = offline_release(
-        rotation_archive, rotation_version, 103, key_home,
+        rotation_archive, rotation_version, base + 4, key_home,
         rotation=(new_home, new_fingerprint, new_public))
     installation = updater.require_user_install()
     with patch.object(updater.release_manifest, "advance_trust_state",
@@ -324,7 +325,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
         else:
             raise AssertionError("Rotation floor write failure must require recovery")
     floor = updater.release_manifest.read_trust_state()
-    assert floor["sequence"] == 102, "Interrupted rotation lowered or advanced the floor"
+    assert floor["sequence"] == base + 3, "Interrupted rotation lowered or advanced the floor"
     assert "authorized_fingerprint" not in floor
     assert pending.is_dir(), "Interrupted rotation lost its signed evidence"
     installed = updater.require_user_install()
@@ -337,7 +338,7 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
 
     (fixtures / "retired").mkdir()
     retired_archive = archive_for(following_version, fixtures / "retired")
-    release, download = offline_release(retired_archive, following_version, 104, key_home)
+    release, download = offline_release(retired_archive, following_version, base + 5, key_home)
     installation = updater.require_user_install()
     try:
         updater.apply_update("v" + following_version, installation, release, downloader=download)
@@ -350,13 +351,13 @@ with tempfile.TemporaryDirectory(prefix="appinstall-real-upgrade-") as tmp:
 
     (fixtures / "authorized").mkdir()
     new_archive = archive_for(following_version, fixtures / "authorized")
-    release, download = offline_release(new_archive, following_version, 104, new_home,
+    release, download = offline_release(new_archive, following_version, base + 5, new_home,
                                         signer=new_fingerprint)
     installation = updater.require_user_install()
     assert updater.apply_update(
         "v" + following_version, installation, release, downloader=download
     ) == "v" + following_version
-    assert updater.release_manifest.read_trust_state()["sequence"] == 104
+    assert updater.release_manifest.read_trust_state()["sequence"] == base + 5
     assert_preserved(following_version)
     print("PASS: the authorized replacement key signs later releases")
 

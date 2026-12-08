@@ -57,12 +57,10 @@ jobs:
       - name: Build and install the portable candidate
         run: |
           set -euo pipefail
-          bash tools/build_portable.sh dist
-          version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-          archive="dist/appinstall-${version}-portable.tar.gz"
+          meta="$(python3 tools/ci_portable_install.py "$GITHUB_WORKSPACE" /tmp/arm64-portable)"
+          archive="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$meta")"
+          version="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")"
           test -s "$archive"
-          mkdir -p /tmp/arm64-portable
-          tar -xzf "$archive" -C /tmp/arm64-portable
           cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/arm64-portable/
           printf '%s\n' "$version" > /tmp/arm64-version
           sudo useradd -m -s /bin/bash arm64-test
@@ -75,8 +73,11 @@ jobs:
             QT_QPA_PLATFORM=offscreen APPINSTALL_DISABLE_UPDATE_TIMER=1 \
             bash -c '
               set -e
-              cd /tmp/arm64-portable/appinstall-'"$version"'
-              bash ./install-user.sh
+              cd /tmp/arm64-portable/extracted/appinstall-'"$version"'
+              bash ./install-user.sh \
+                --release-manifest /tmp/arm64-portable/fixture/appinstall-release.json \
+                --release-signature /tmp/arm64-portable/fixture/appinstall-release.json.asc \
+                --release-archive /tmp/arm64-portable/dist/appinstall-'"$version"'-portable.tar.gz
               test "$(uname -m)" = aarch64
               test "$("$HOME/.local/bin/abood-appinstall" --version)" = "appinstall '"$version"'"
               test -f "$HOME/.local/share/appinstall/manager_ui/main.qml"

@@ -583,7 +583,8 @@ def initialize_authenticated_trust(evidence_path=None, installed_version=None,
     except (OSError, ValueError) as error:
         raise TrustStateError('Authenticated install evidence is corrupt: ' + str(error)) from error
     keys = {'schema', 'authenticated', 'sequence', 'manifest_sha256', 'release',
-            'tag', 'source_commit', 'archive'}
+            'tag', 'source_commit', 'archive',
+            'authorized_fingerprint', 'authorized_public_key'}
     if (not isinstance(value, dict) or set(value) != keys
             or value.get('schema') != 1 or value.get('authenticated') is not True
             or not _is_int(value.get('sequence')) or value['sequence'] < 1
@@ -602,6 +603,16 @@ def initialize_authenticated_trust(evidence_path=None, installed_version=None,
             or not isinstance(value['archive']['sha256'], str)
             or not SHA256.fullmatch(value['archive']['sha256'])):
         raise TrustStateError('Authenticated install evidence is invalid; it was preserved.')
+    authorized_fingerprint = value.get('authorized_fingerprint')
+    authorized_public_key = value.get('authorized_public_key')
+    if authorized_fingerprint is not None or authorized_public_key is not None:
+        if (not isinstance(authorized_fingerprint, str)
+                or not FINGERPRINT.fullmatch(authorized_fingerprint)
+                or not isinstance(authorized_public_key, str)
+                or len(authorized_public_key) > MAX_KEY
+                or 'PRIVATE KEY' in authorized_public_key
+                or public_key_fingerprint(authorized_public_key) != authorized_fingerprint):
+            raise TrustStateError('Authenticated install rotation key is invalid.')
     if installed_version is not None and value['release'] != installed_version:
         raise TrustStateError(
             'Authenticated install evidence does not describe the installed release.')
@@ -610,11 +621,24 @@ def initialize_authenticated_trust(evidence_path=None, installed_version=None,
     with (path.parent / '.trust-state.lock').open('a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
-            if os.path.lexists(path) or read_security_era(era) is not None:
+            if os.path.lexists(path):
+                # An interrupted marker write is repairable; the floor itself is
+                # never replaced or recreated from evidence.
+                floor = read_trust_state(path, era)
+                if (floor['sequence'] == value['sequence']
+                        and floor['manifest_sha256'] == value['manifest_sha256']
+                        and floor['release'] == value['release']
+                        and read_security_era(era) is None):
+                    _write_security_era(era)
+                return False
+            if read_security_era(era) is not None:
                 return False
             floor = {'schema': 1, 'sequence': value['sequence'],
                      'manifest_sha256': value['manifest_sha256'],
                      'release': value['release']}
+            if authorized_fingerprint is not None:
+                floor['authorized_fingerprint'] = authorized_fingerprint
+                floor['authorized_public_key'] = authorized_public_key
             temporary = path.with_name('.' + path.name + '.' + os.urandom(8).hex() + '.tmp')
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:

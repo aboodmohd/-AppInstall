@@ -8,12 +8,13 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 RELEASE_FINGERPRINT=''
 RELEASE_PUBLIC_KEY=''
 
-manifest='' signature='' archive=''
+manifest='' signature='' archive='' next_signature=''
 while [ $# -gt 0 ]; do
   case $1 in
     --release-manifest) manifest=${2:-}; shift ;;
     --release-signature) signature=${2:-}; shift ;;
     --release-archive) archive=${2:-}; shift ;;
+    --release-next-signature) next_signature=${2:-}; shift ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
   shift
@@ -92,13 +93,13 @@ if [ -n "$manifest" ]; then
     printf '%s\n' "AppInstall $existing exists without a trust floor; automatic bootstrap is refused. Use its signed updater or seek support." >&2
     exit 2
   fi
-  python3 - "$manifest" "$signature" "$archive" "$here" "$state_root" "$RELEASE_FINGERPRINT" "$RELEASE_PUBLIC_KEY" <<'TRUST'
-import hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
-from pathlib import Path
+  python3 - "$manifest" "$signature" "$archive" "$here" "$state_root" "$RELEASE_FINGERPRINT" "$RELEASE_PUBLIC_KEY" "$next_signature" <<'TRUST'
+import hashlib, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
+from pathlib import Path, PurePosixPath
 
 manifest_path, signature_path, archive_path = (Path(value) for value in sys.argv[1:4])
 source, state_root = Path(sys.argv[4]), Path(sys.argv[5])
-fingerprint, public_key = sys.argv[6], sys.argv[7]
+fingerprint, public_key, next_signature_path = sys.argv[6], sys.argv[7], sys.argv[8]
 MAX_MANIFEST, MAX_ARCHIVE = 64 * 1024, 100 * 1024 * 1024
 FAMILIES = {'arch', 'debian', 'fedora', 'portable'}
 
@@ -142,8 +143,13 @@ with tempfile.TemporaryDirectory() as folder:
     status = result.stdout
     valid = [line.split()[11] for line in status.splitlines()
              if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
+    signers = [line.split()[2] for line in status.splitlines()
+               if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+    unusable = [line.split()[2] for line in status.splitlines()
+                if line.startswith(('[GNUPG:] EXPKEYSIG', '[GNUPG:] REVKEYSIG'))
+                and len(line.split()) > 2]
     check(result.returncode == 0 and valid == [fingerprint]
-          and 'REVKEYSIG' not in status and 'EXPKEYSIG' not in status
+          and not any(fingerprint.endswith(item) for item in unusable for fingerprint in signers)
           and 'KEYEXPIRED' not in status and 'KEYREVOKED' not in status,
           'signature is missing, invalid, expired, revoked or from another key')
 raw = manifest_path.read_bytes()
@@ -161,7 +167,11 @@ check(manifest['product'] == 'abood-appinstall'
 check(isinstance(manifest['release'], str)
       and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest['release']), 'invalid release version')
 check(manifest['tag'] == 'v' + manifest['release'], 'manifest tag does not match its release')
-check(type(manifest['sequence']) is int and manifest['sequence'] >= 1, 'invalid release sequence')
+check(type(manifest['sequence']) is int and 1 <= manifest['sequence'] <= 10**9,
+      'invalid release sequence')
+check(isinstance(manifest['published_at'], str)
+      and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',
+                       manifest['published_at']), 'invalid publication time')
 check(isinstance(manifest['source_commit'], str)
       and re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit']), 'invalid source commit')
 check(manifest['next_key'] is None or (isinstance(manifest['next_key'], str)
@@ -196,6 +206,69 @@ check(digest.hexdigest() == portable['sha256'], 'archive SHA-256 does not match 
 match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$', (source / 'appinstall').read_bytes())
 check(match and match[1].decode() == manifest['release'],
       'release identity does not match this AppInstall version')
+# The installed tree must be exactly the signed archive, not merely
+# accompanied by one.
+total = 0
+with tarfile.open(archive_path, mode='r:gz') as bundle:
+    for item in bundle:
+        relative = PurePosixPath(item.name)
+        check(relative.parts and not relative.is_absolute()
+              and '..' not in relative.parts
+              and relative.parts[0] == 'appinstall-' + manifest['release'],
+              'archive contains an unsafe path')
+        if item.isdir():
+            continue
+        check(item.isfile() and item.size >= 0, 'archive contains a non-regular entry')
+        total += item.size
+        check(total <= MAX_ARCHIVE, 'archive expands beyond the size limit')
+        target = source.joinpath(*relative.parts[1:])
+        check(target.is_file() and not target.is_symlink(),
+              'installed tree is missing a signed file: ' + str(target))
+        member = bundle.extractfile(item)
+        check(member is not None
+              and hashlib.sha256(member.read()).hexdigest()
+              == hashlib.sha256(target.read_bytes()).hexdigest(),
+              'installed tree differs from the signed archive: ' + str(target))
+authorized_fingerprint = authorized_public_key = None
+if manifest['next_key'] is not None:
+    check(next_signature_path, 'key rotation requires a second signature')
+    next_signature = Path(next_signature_path)
+    check(next_signature.is_file() and not next_signature.is_symlink(),
+          'rotation signature is missing')
+    with tempfile.TemporaryDirectory() as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=manifest['next_key'].encode(), env=env,
+                                  capture_output=True)
+        check(imported.returncode == 0, 'rotation key could not be loaded')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, capture_output=True, text=True).stdout
+    primary, current_is_primary = [], False
+    for line in listing.splitlines():
+        if line.startswith('pub:'):
+            current_is_primary = True
+        elif line.startswith('sub:'):
+            current_is_primary = False
+        elif line.startswith('fpr:') and current_is_primary:
+            primary.append(line.split(':')[9])
+    check(len(primary) == 1 and re.fullmatch(r'[0-9A-F]{40}', primary[0]),
+          'rotation key must contain exactly one primary fingerprint')
+    authorized_fingerprint, authorized_public_key = primary[0], manifest['next_key']
+    next_result = subprocess.run(
+        ['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+         str(next_signature), str(manifest_path)],
+        env=env, capture_output=True, text=True)
+    next_status = next_result.stdout
+    next_valid = [line.split()[11] for line in next_status.splitlines()
+                  if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
+    check(next_result.returncode == 0 and next_valid == [authorized_fingerprint]
+          and 'EXPKEYSIG' not in next_status and 'REVKEYSIG' not in next_status
+          and 'KEYEXPIRED' not in next_status and 'KEYREVOKED' not in next_status,
+          'rotation signature is invalid or from another key')
+elif next_signature_path:
+    fail('a rotation signature was supplied for a manifest without next_key')
 canonical = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
 evidence = {
     'schema': 1, 'authenticated': True,
@@ -204,6 +277,8 @@ evidence = {
     'release': manifest['release'], 'tag': manifest['tag'],
     'source_commit': manifest['source_commit'],
     'archive': {'name': portable['name'], 'size': portable['size'], 'sha256': portable['sha256']},
+    'authorized_fingerprint': authorized_fingerprint,
+    'authorized_public_key': authorized_public_key,
 }
 state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
 target = state_root / 'authenticated-install.json'
