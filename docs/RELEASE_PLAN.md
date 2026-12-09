@@ -14,7 +14,7 @@ Status: M0 complete; M1–M10 require owner approval, one milestone at a time.
 ## v1.10.4
 
 ### M1 — Real KDE Plasma desktop acceptance (next up)
-- Non-destructive checks on the owner's live CachyOS KDE session; destructive checks only in disposable CachyOS VMs.
+- Non-destructive checks on the owner's live CachyOS KDE session; destructive checks only in disposable hosted environments.
 - Matrix: Breeze Light/Dark, 100/125/150/200% scaling, Wayland/XWayland, X11 where supported, KRunner, Dolphin, application menus, taskbar grouping, notifications, accessibility, suspend/resume, reboot.
 - Deliverables: `tools/ci_desktop_acceptance_kde.sh` + probe log template, `docs/KDE_PLASMA_ACCEPTANCE.md`, deterministic regressions where possible.
 - No settings changes or package installs on the live system without approval.
@@ -86,22 +86,27 @@ Existing CLI flags remain backward compatible.
 | ARM64 | Hosted CI | Preserve | Preserve |
 
 
-## Mandatory M4 release acceptance (deferred from M1)
+## Mandatory M4 release acceptance (owner-operated, physical device)
 
-A disposable CachyOS KDE Plasma VM is required before v1.10.4 is released. These
-are NOT passed; they carry forward from M1 Phase C/D:
+The owner performs final desktop acceptance on the physical CachyOS KDE
+device. A disposable VM is **not** required. The exact procedure, approval
+gates, backup/restoration, disk checks and result table are in
+[M4_OWNER_ACCEPTANCE.md](M4_OWNER_ACCEPTANCE.md).
 
-- genuine application installation and removal through AppImage, Flatpak, DEB, RPM, Discover and URL;
+These rows carry forward from M1 and are recorded as PASS, FAIL or NOT TESTED:
+
+- genuine application installation and removal through AppImage, Flatpak preview, DEB, RPM, Discover and URL;
 - application independence after manager removal;
-- full fractional scaling matrix (100/125/150/200 %);
+- fractional scaling 100/125/150/200 %;
 - Breeze Light and Dark;
 - suspend/resume;
 - logout/login;
 - reboot persistence;
-- destructive transaction recovery and rollback.
+- desktop integration (Dolphin, KRunner, taskbar, menus).
 
-Owner approval is required to install virtualization tooling or to provide an
-existing VM. Until then M1 acceptance is conditional and M4 is blocked.
+Destructive transaction recovery and rollback are tested only in disposable
+hosted environments. Until the owner returns the completed table, M4 acceptance
+is pending, not failed.
 
 ## M0 acceptance checklist
 
@@ -126,11 +131,19 @@ requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.
 ## Future release roadmap
 
 - **v1.10.4 (current):** signed releases, trust recovery, production key
-  pinned; final owner acceptance on the physical CachyOS KDE device.
-- **v1.10.5:** performance and footprint pass against the recorded baselines;
-  CachyOS desktop integration polish informed by the owner acceptance results.
-- **Next:** completed desktop acceptance matrix evidence, any Dolphin dispatch
-  root cause confirmed by reproducible evidence, and continued cross-distro and
-  ARM64 gates.
-
-No roadmap item changes v1.10.4 behavior or reopens completed M3 work.
+  pinned, genuine ARM64 FUSE and AppImage update qualification. Pending: the
+  owner-operated physical desktop matrix.
+- **v1.10.5:** performance and footprint pass against the recorded baselines
+  (CLI 0.006-0.026 s / 12.3 MiB peak; offscreen QML smoke 1.1-2.8 s /
+  145-148 MiB peak, ~146 MiB idle; portable archive ~312 KB).
+- **v1.11:** CachyOS-first desktop integration polish (Dolphin, KRunner, menu,
+  taskbar) informed by the owner acceptance results, with CachyOS KDE as the
+  primary acceptance platform.
+- **Ongoing gates:** Debian 13, Ubuntu 24.04/26.04, Mint 22, Fedora 44, Arch
+  and native ARM64 workflows stay required for every release.
+- **Investigation:** Dolphin MIME dispatch remains intermittent and
+  undiagnosed; it is closed only by reproducible evidence, never by a passing
+  rerun.
+- **Long term:** keep upstream compatibility review current against
+  docs/UPSTREAM_COMPATIBILITY.md, and expand the desktop matrix as the owner
+  performs it.

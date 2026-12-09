@@ -1,187 +1,238 @@
 # M4 owner acceptance on a physical CachyOS KDE device
 
-This procedure is executed **by the owner** on the real desktop, not by an
-agent. Nothing here is run automatically. Each step has an approval gate;
-record every result as **PASS**, **FAIL** or **NOT TESTED**.
+Executed by the owner, one operation at a time. Every step is gated on your
+approval. Record each result as **PASS**, **FAIL** or **NOT TESTED**.
 
-Candidate: the exact `v1.10.4` commit approved for release. Never mix files
-from different commits.
+Candidate: the exact approved `v1.10.4` commit. Never mix files from another
+commit.
 
-## 0. Ground rules
+## Ground rules
 
-- Do not install virtualization tools.
 - Destructive failure injection, interrupted transactions and rollback are
-  **only** run in the disposable hosted environments (already covered by
-  `real-filesystem-recovery`, native upgrade/rollback and portable lifecycle
-  jobs). They are not repeated on this device.
-- Keep at least 3 GiB free at all times; this device has ~9.3 GiB free.
-- Take one backup before touching anything.
+  **only** run in disposable hosted environments; never on this device.
+- Disposable signing keys and test trust state are **isolated** from production.
+  Never sign a temporary test release with your production key.
+- Never install a portable candidate over an existing native package.
+- Keep at least 3 GiB free; this device has ~9.3 GiB free.
+- No step runs without your explicit approval.
 
-## 1. Pre-flight snapshot and free space
+## Step 0 — Detect the existing installation
 
 ```bash
-stamp=$(date +%Y%m%d-%H%M)
-backup="$HOME/appinstall-m4-backup-$stamp"; mkdir -m700 "$backup"
-tar -C "$HOME" -czf "$backup/user-state.tar.gz" \
-  .local/share/appinstall .local/state/appinstall .config/mimeapps.list \
-  .local/bin/abood-appinstall .local/bin/abood-appinstall-uninstall 2>/dev/null || true
-cp /usr/share/applications/io.github.aboodmohd.AppInstall.desktop "$backup/" 2>/dev/null || true
-df -h / /home; du -sh "$backup"; free -h
-sensors 2>/dev/null | head; uptime
+command -v pacman >/dev/null && pacman -Q abood-appinstall; true
+command -v dpkg-query >/dev/null && dpkg-query -W -f='${Status} ${Version}\n' abood-appinstall; true
+command -v rpm >/dev/null && rpm -q abood-appinstall; true
+[ -e ~/.local/bin/abood-appinstall ] && sed -n 's/^VERSION="\(.*\)"/portable \1/p' ~/.local/bin/abood-appinstall; true
 ```
 
-Record: free space before, backup size, idle CPU (`uptime` load), temperature.
+Result: ______________________ (native / portable / none)
 
-## 2. Approve the candidate build
+- **Native package present:** use the isolated test profile below for the
+  candidate. Do not run `install-user.sh` against your real home.
+- **Portable present:** the candidate must not replace it during testing; use
+  the isolated profile.
+- **None:** the isolated profile is still recommended for the signed tests.
 
-Build from the exact approved commit (no root needed for the portable route):
+## Step 1 — Backup with verification
+
+```bash
+stamp=$(date +%Y%m%d-%H%M); backup="$HOME/appinstall-m4-backup-$stamp"
+mkdir -m700 "$backup"
+paths=()
+for p in .local/share/appinstall .local/state/appinstall .config/mimeapps.list \
+         .local/bin/abood-appinstall .local/bin/abood-appinstall-uninstall \
+         .local/share/applications .local/share/appinstall-apps; do
+  [ -e "$HOME/$p" ] && paths+=("$p")
+done
+printf 'backing up:\n'; printf '  %s\n' "${paths[@]}"
+tar -C "$HOME" -czf "$backup/user-state.tar.gz" "${paths[@]}"
+```
+
+The command must exit 0. A missing optional path is skipped explicitly above;
+a tar failure stops the procedure. Verify the archive:
+
+```bash
+tar -tzf "$backup/user-state.tar.gz" >/dev/null && echo 'archive readable'
+for p in "${paths[@]}"; do tar -tzf "$backup/user-state.tar.gz" | grep -qx -- "$p" || echo "MISSING $p"; done
+sha256sum "$backup/user-state.tar.gz"
+```
+
+Every listed path must appear; no `MISSING` line is allowed.
+
+## Step 2 — Disk, memory and temperature baseline
+
+```bash
+df -h / /home; free -h; podman system df 2>/dev/null; sensors 2>/dev/null | head; uptime
+```
+
+Record free disk, container storage, idle load and temperature:
+
+```text
+free: ______  podman storage: ______  load: ______  temp: ______
+```
+
+## Step 3 — Exact-commit candidate
 
 ```bash
 git clone --branch release/v1.10.4 https://github.com/aboodmohd/-AppInstall /tmp/appinstall-candidate
-cd /tmp/appinstall-candidate && git log -1 --oneline   # confirm the approved commit
+cd /tmp/appinstall-candidate
+git rev-parse HEAD                    # must equal the approved commit
 bash tools/build_portable.sh /tmp/appinstall-candidate/dist
 sha256sum /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz
 ```
 
-For a signed candidate (needed to test updates), the owner prepares
-`appinstall-release.json`, signs it offline with the production signing
-subkey and publishes the matching `.asc` next to the archive. This is the
-owner's key operation; no agent handles the private key.
+Approved commit: ______________________  Archive SHA-256: ______________________
 
-**Approval gate:** review the commit hash and archive checksum before
-installing.
+**Stop here for your approval before installing anything.**
 
-## 3. Safe installation (recommended: portable, user-local)
-
-This changes only `~/.local`, `~/.config` and `~/.state`-style user files; it
-does not touch system packages.
+## Step 4 — Isolated candidate profile (no production trust changes)
 
 ```bash
-mkdir -p /tmp/appinstall-candidate/release && cd /tmp/appinstall-candidate/release
-tar -xzf /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz
-cd appinstall-1.10.4
-# Signed route (after the owner signs the manifest):
-bash ./install-user.sh \
-  --release-manifest ../appinstall-release.json \
-  --release-signature ../appinstall-release.json.asc \
-  --release-archive /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz
+test_home=/tmp/appinstall-owner-test; rm -rf "$test_home"; mkdir -m700 "$test_home"
+mkdir -p /tmp/appinstall-candidate/extracted
+tar -xzf /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz -C /tmp/appinstall-candidate/extracted
+cd /tmp/appinstall-candidate/extracted/appinstall-1.10.4
+HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
+XDG_STATE_HOME=$test_home/state XDG_CACHE_HOME=$test_home/cache \
+bash ./install-user.sh
 ```
 
-If no signed manifest exists yet, a manual install (`bash ./install-user.sh`)
-is possible but is **not** authenticated and cannot self-update; record it and
-expect `recovery-required` on update.
+The isolated profile cannot shadow your native package: its `~/.local/bin` is
+under `/tmp`, not in your `PATH`. If the installer warns about an existing
+native package, continue only inside this isolated profile.
 
-Verify the floor was recorded:
+This is a manual source install: it is not authenticated and records no trust
+floor. Production state is untouched. Confirm:
 
 ```bash
-cat ~/.local/state/appinstall/trust-state.json
-~/.local/bin/abood-appinstall --version    # must print appinstall 1.10.4
+ls "$test_home/state/appinstall" 2>/dev/null || echo 'no production trust state touched'
+HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
+XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --version
 ```
 
-## 4. Trusted, small test packages
+Expected: `appinstall 1.10.4`.
 
-Build tiny local fixtures (nothing is installed by the builder):
+Do **not** test signed updates on this device: the candidate trusts only your
+production key, and you must not sign temporary test releases with it. Signed
+update, interruption and rollback evidence comes from the hosted disposable
+runs (`Genuine FUSE execution and extracted fallback`, `Desktop upgrade`,
+portable lifecycle jobs).
+
+## Step 5 — Tiny trusted test packages
 
 ```bash
+mkdir -p /tmp/appinstall-owner-test
 bash tools/owner_test_packages.sh /tmp/appinstall-owner-test
-ls -lh /tmp/appinstall-owner-test
+du -sh /tmp/appinstall-owner-test
+df -h /tmp
 ```
 
-The script produces an AppImage, a DEB and an RPM containing an inert probe
-(`appinstall-owner-probe`, one desktop entry, one 16×16 icon), and explains the
-Flatpak preview fixture. Missing host tools are reported, never installed.
+The script installs nothing and reports `NOT TESTED` for any missing host tool
+(for example `rpmbuild`). Test one format per step, verifying name, icon,
+destination, launcher, update check and uninstall before the next. Use the
+isolated profile:
 
-## 5. Application lifecycle checks
+```bash
+HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
+XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" /tmp/appinstall-owner-test/<package>
+```
 
-For each format, open the fixture with AppInstall (double-click or
-`~/.local/bin/abood-appinstall <file>`) and record:
+For DEB/RPM the container backend needs Podman and storage. Check first:
 
-| Check | AppImage | Flatpak preview | DEB | RPM |
-|---|---|---|---|---|
-| Correct application name shown | | | | |
-| Icon shown correctly | | | | |
-| Source/destination shown before install | | | | |
-| Installed location recorded | | | | |
-| Launcher created and works | | | | |
-| Update check behaves (no false update) | | | | |
-| Uninstall removes only the app | | | | |
+```bash
+podman system df 2>/dev/null; df -h /home
+```
 
-Expected locations: AppImage under `~/Applications/<name>`; DEB/RPM apps inside
-the AppInstall container runtime; launchers under
-`~/.local/share/appinstall-apps/launchers` and `~/.local/share/applications`.
-Verify with `~/.local/bin/abood-appinstall --list` and the file manager.
+If less than 2 GiB would remain free, skip the container formats and record
+**NOT TESTED (insufficient disk)**. Flatpak real installation is skipped unless
+a runtime is already installed; the local `.flatpak` preview is used instead.
 
-Actual Flatpak installation downloads a runtime (hundreds of MiB), which is
-not disk-safe here: test the local `.flatpak` **preview** only and mark real
-install **NOT TESTED** unless an approved small runtime already exists.
+## Step 6 — Desktop integration
 
-## 6. Desktop integration
+Use your existing installation for the session-wide surfaces:
 
-| Surface | Check | Result |
+| Surface | One action | Result |
 |---|---|---|
-| Dolphin | Right-click a fixture → Open With → AppInstall opens the preview | |
-| KRunner | AppInstall appears and launches | |
-| Taskbar | Window groups under one AppInstall entry while running | |
-| Desktop menu | AppInstall entry launches the manager | |
+| Dolphin | Right-click a fixture → Open With → AppInstall | |
+| KRunner | Open KRunner, type AppInstall, launch it | |
+| Taskbar | Open the manager and check window grouping | |
+| Desktop menu | Launch AppInstall from the application menu | |
 
-## 7. Interactive measurements
+Optionally, with your approval, add the candidate's desktop entry temporarily to
+your real profile, test it, then remove it and restore `mimeapps.list` from the
+backup.
 
-Close other heavy applications, wait for idle, then measure:
+## Step 7 — Bounded, Wayland-compatible measurements
+
+No `xdotool`: it is X11-only and unbounded. Measure time to a steady RSS state:
 
 ```bash
-# interactive startup (from the menu, stopwatch or this):
-start=$(date +%s%N); ~/.local/bin/abood-appinstall --manage >/dev/null 2>&1 & pid=$!
-while ! xdotool search --name '^AppInstall$' >/dev/null 2>&1; do sleep 0.1; done
-echo "interactive startup: $(( ($(date +%s%N)-start)/1000000 )) ms"
-# idle RAM/CPU after 10 s without interaction:
-sleep 10; ps -o pid,rss,%cpu,nlwp,cmd -p "$pid"; top -b -n1 -p "$pid" | tail -2
-# temperature and system load during the test:
-sensors 2>/dev/null | grep -iE 'edge|tctl|Tdie'; uptime
-# installation speed of one fixture:
-time ~/.local/bin/abood-appinstall /tmp/appinstall-owner-test/<fixture>
+test_home=/tmp/appinstall-owner-test
+start=$(date +%s%N)
+HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
+XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --manage \
+  >/tmp/owner-manage.log 2>&1 &
+pid=$!
+last=0; stable=0; deadline=$((SECONDS + 60))
+while (( SECONDS < deadline )); do
+  rss=$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || break
+  [ -n "$rss" ] || break
+  if [ "$rss" -eq "$last" ]; then stable=$((stable+1)); else stable=0; fi
+  last=$rss
+  (( stable >= 5 )) && break
+  sleep 0.2
+done
+echo "startup to steady state: $(( ($(date +%s%N) - start) / 1000000 )) ms, RSS ${last} kB"
+sleep 10
+ps -o pid,rss,%cpu,nlwp,cmd -p "$pid"
+sensors 2>/dev/null | grep -iE 'edge|tctl|Tdie'
+kill "$pid"
 ```
 
-Record: startup ms, idle RSS MiB, idle CPU %, peak temperature, install time.
-Compare with the CI baselines (offscreen smoke 1.1–2.8 s, 145–148 MiB peak;
-CLI 0.006–0.026 s) and note that interactive numbers are expected to be higher.
-
-## 8. Owner-only session tests
-
-Perform personally, in this order, recording PASS/FAIL/NOT TESTED after each:
-
-1. Theme change: Breeze Light, then Breeze Dark.
-2. Scaling: 100 %, 125 %, 150 %, 200 % (log out if KDE requires it).
-3. Logout and login.
-4. Reboot, then reopen AppInstall and confirm it still works.
-5. Suspend and resume, then reopen AppInstall.
-
-## 9. Restoration (any time you decide to stop)
+Bounded at 60 s, works on Wayland, and reports steady-state RSS. Record
+startup ms, idle RSS, idle CPU %, and peak temperature. Also measure one CLI run:
 
 ```bash
-~/.local/bin/abood-appinstall-uninstall
-# restore the snapshot only if something is wrong:
+time "$test_home/.local/bin/abood-appinstall" --version
+```
+
+For installation speed, time one tiny-package install from the UI with a
+stopwatch and record it: ______ s.
+
+## Step 8 — Owner-only session tests
+
+Perform personally, one at a time, recording each result:
+
+1. Theme: Breeze Light. 2. Theme: Breeze Dark.
+3. Scaling 100 %. 4. Scaling 125 %. 5. Scaling 150 %. 6. Scaling 200 %.
+7. Logout and login. 8. Reboot, reopen AppInstall. 9. Suspend and resume.
+
+## Step 9 — Restoration
+
+```bash
+rm -rf /tmp/appinstall-owner-test /tmp/appinstall-candidate
+# Only if something in your real profile changed:
 tar -C "$HOME" -xzf "$HOME/appinstall-m4-backup-<stamp>/user-state.tar.gz"
 ```
 
-Native package installs, if the owner chose that route, are restored with the
-distribution package manager, never by deleting user files.
+Your native package, managed applications, launchers, icons, registries, MIME
+associations and trust state are untouched by the isolated profile. Never
+delete files to "reset" an installation.
 
-## 10. Results summary
+## Results
 
 | Area | Result | Notes |
 |---|---|---|
-| Candidate identity and checksum | | |
-| Signed portable install and trust floor | | |
-| AppImage lifecycle | | |
+| Existing installation detected | | |
+| Backup verified | | |
+| Candidate commit and checksum | | |
+| Isolated profile install and version | | |
+| AppImage fixture lifecycle | | |
 | Flatpak preview | | |
-| DEB lifecycle | | |
-| RPM lifecycle | | |
-| Dolphin dispatch | | |
-| KRunner / taskbar / menu | | |
-| Interactive startup | | |
-| Idle RAM / CPU | | |
+| DEB fixture lifecycle | | |
+| RPM fixture lifecycle | | |
+| Dolphin / KRunner / taskbar / menu | | |
+| Interactive startup / idle RAM / CPU / temperature | | |
 | Theme and scaling | | |
 | Logout / reboot / suspend | | |
-| Temperature and disk usage | | |
-
-Return the completed table with PASS, FAIL or NOT TESTED for every row.
+| Disk usage after testing | | |
