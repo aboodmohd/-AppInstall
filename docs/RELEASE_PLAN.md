@@ -149,6 +149,12 @@ requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.
 - **Investigation:** Dolphin MIME dispatch remains intermittent and
   undiagnosed; it is closed only by reproducible evidence, never by a passing
   rerun.
+- **Storage management backlog (v1.10.5, not yet implemented):**
+  detect RAM-backed `/tmp` and default bulky work to disk-backed storage;
+  surface container and package-cache usage in the manager with explicit,
+  never-automatic pruning; delete candidate archives after install; bound
+  retained recovery evidence and launch logs.
+
 - **Long term:** keep upstream compatibility review current against
   docs/UPSTREAM_COMPATIBILITY.md, and expand the desktop matrix as the owner
   performs it.

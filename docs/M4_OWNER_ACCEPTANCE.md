@@ -99,21 +99,27 @@ require_space() { # path
   fi
   echo "space ok on $1: $((avail/1024)) MiB free"
 }
-declare -f require_space > /tmp/appinstall-require-space.sh
-require_space "$HOME"; require_space "${TMPDIR:-/tmp}"
+# /tmp is RAM-backed on this device: keep every extracted tree, GPG home and
+# package fixture on disk-backed root storage instead.
+mkdir -p "$HOME/.cache"
+work=$(mktemp -d "$HOME/.cache/appinstall-m4.XXXXXX"); chmod 700 "$work"
+echo "$work" > "$HOME/.cache/appinstall-m4.path"
+echo "disk-backed work directory: $work"
+declare -f require_space > "$work/require-space.sh"
+require_space "$HOME"
 df -h / /home; free -h; podman system df 2>/dev/null; sensors 2>/dev/null | head; uptime
 ```
 
 Record: free ______ podman storage ______ load ______ temp ______
 
-Run `require_space "$HOME"` before every later operation that writes files.
+Run `require_space "$HOME"` before every later operation that writes files. Never place extracted archives, GPG homes or package fixtures in `/tmp` on this device.
 
 ## Step 3 — Exact-commit candidate
 
 ```bash
-source /tmp/appinstall-require-space.sh
-require_space "${TMPDIR:-/tmp}"
-candidate=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-candidate.XXXXXX"); chmod 700 "$candidate"
+source "$work/require-space.sh"
+require_space "$work"
+candidate=$(mktemp -d "$work/appinstall-candidate.XXXXXX"); chmod 700 "$candidate"
 git clone --branch release/v1.10.4 https://github.com/aboodmohd/-AppInstall "$candidate/repo"
 git -C "$candidate/repo" rev-parse HEAD          # must equal the approved commit
 bash "$candidate/repo/tools/build_portable.sh" "$candidate/dist"
@@ -127,10 +133,10 @@ Approved commit: ______________________  Archive SHA-256: ______________________
 ## Step 4 — Isolated candidate profile (no production trust changes)
 
 ```bash
-source /tmp/appinstall-require-space.sh
-require_space "${TMPDIR:-/tmp}"
-test_home=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-owner-test.XXXXXX"); chmod 700 "$test_home"
-echo "$test_home" > /tmp/appinstall-test-home.path
+source "$work/require-space.sh"
+require_space "$work"
+test_home=$(mktemp -d "$work/appinstall-owner-test.XXXXXX"); chmod 700 "$test_home"
+echo "$test_home" > "$work/test-home.path"
 mkdir -p "$candidate/extracted"
 tar -xzf "$candidate/dist/appinstall-1.10.4-portable.tar.gz" -C "$candidate/extracted"
 cd "$candidate/extracted/appinstall-1.10.4"
@@ -147,7 +153,7 @@ This is a manual source install: it is not authenticated and records no trust
 floor. Production state is untouched. Confirm:
 
 ```bash
-test_home=$(cat /tmp/appinstall-test-home.path)
+test_home=$(cat "$work/test-home.path")
 ls "$test_home/state/appinstall" 2>/dev/null || echo 'no trust state created'
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --version
@@ -160,15 +166,78 @@ production key, and you must not sign temporary test releases with it. Signed
 update, interruption and rollback evidence comes from the hosted disposable
 runs.
 
+## Step 4b — Verify legacy directory migration without touching production
+
+The candidate migrates launcher data into `appinstall-apps/launchers` on
+registration. Verify it on a **copy**, with every recorded absolute path
+rewritten to the copy, then prove production is byte-identical.
+The 1.6 GiB container homes and the Flatpak applications are not copied.
+
+```bash
+source "$work/require-space.sh"
+require_space "$HOME"
+find ~/.local/share/appinstall ~/.local/share/applications ~/.local/state/appinstall \
+  -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum > "$work/production-before.sha256"
+mig_home=$(mktemp -d "$work/appinstall-migration.XXXXXX"); chmod 700 "$mig_home"
+mkdir -p "$mig_home/data" "$mig_home/state"
+# Exclude containers/ (1.6 GiB of homes) - migration only needs manager data.
+tar -C ~/.local/share --exclude='appinstall/containers' -cf - appinstall \
+  | tar -C "$mig_home/data" -xf -
+cp -a ~/.local/share/applications "$mig_home/data/" 2>/dev/null || true
+[ -d ~/.local/state/appinstall ] && cp -a ~/.local/state/appinstall "$mig_home/state/"
+```
+
+Rewrite the copied records so no copied path still points at your real home:
+
+```bash
+python3 - "$mig_home" <<'REWRITE'
+import json, sys
+from pathlib import Path
+home = Path.home(); copy = Path(sys.argv[1]).resolve()
+def rewrite(value):
+    if isinstance(value, str):
+        return value.replace(str(home), str(copy))
+    if isinstance(value, list):
+        return [rewrite(item) for item in value]
+    if isinstance(value, dict):
+        return {key: rewrite(item) for key, item in value.items()}
+    return value
+for name in (copy/'data/appinstall/launchers.json', copy/'data/appinstall/deployment.json'):
+    if name.is_file():
+        name.write_text(json.dumps(rewrite(json.loads(name.read_text()))))
+print('copied records now point at', copy)
+REWRITE
+```
+
+Run the candidate registration only in the copy:
+
+```bash
+cd "$candidate/extracted/appinstall-1.10.4"
+HOME=$mig_home XDG_DATA_HOME=$mig_home/data XDG_CONFIG_HOME=$mig_home/config \
+XDG_STATE_HOME=$mig_home/state XDG_CACHE_HOME=$mig_home/cache bash ./install-user.sh
+# If it warns about the native package, continue only inside the copy.
+ls "$mig_home/data/appinstall-apps/launchers" 2>/dev/null | head
+```
+
+Then prove production is unchanged:
+
+```bash
+find ~/.local/share/appinstall ~/.local/share/applications ~/.local/state/appinstall \
+  -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum > "$work/production-after.sha256"
+diff "$work/production-before.sha256" "$work/production-after.sha256" && echo 'PASS: production data unchanged'
+```
+
+Expected: the copy gains standalone launchers and the diff prints nothing.
+
 ## Step 5 — Tiny trusted test packages
 
 ```bash
-source /tmp/appinstall-require-space.sh
-require_space "${TMPDIR:-/tmp}"
-packages=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-owner-packages.XXXXXX"); chmod 700 "$packages"
-echo "$packages" > /tmp/appinstall-packages.path
+source "$work/require-space.sh"
+require_space "$work"
+packages=$(mktemp -d "$work/appinstall-owner-packages.XXXXXX"); chmod 700 "$packages"
+echo "$packages" > "$work/packages.path"
 bash tools/owner_test_packages.sh "$packages"
-du -sh "$packages"; df -h "${TMPDIR:-/tmp}"
+du -sh "$packages"; df -h "$work"
 ```
 
 The script installs nothing and reports `NOT TESTED` for missing host tools
@@ -176,7 +245,7 @@ The script installs nothing and reports `NOT TESTED` for missing host tools
 destination, launcher, update check and uninstall before the next:
 
 ```bash
-test_home=$(cat /tmp/appinstall-test-home.path); packages=$(cat /tmp/appinstall-packages.path)
+test_home=$(cat "$work/test-home.path"); packages=$(cat "$work/packages.path")
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" "$packages/<package>"
 ```
@@ -198,7 +267,7 @@ The candidate lives in the isolated profile, so its desktop entry is not in the
 session's XDG directories. With your explicit approval, register it temporarily:
 
 ```bash
-test_home=$(cat /tmp/appinstall-test-home.path)
+test_home=$(cat "$work/test-home.path")
 apps=~/.local/share/applications; entry=$apps/io.github.aboodmohd.AppInstall.desktop
 mkdir -p ~/appinstall-m4-backup-$(date +%Y%m%d-%H%M)
 backup=$(ls -d ~/appinstall-m4-backup-* | tail -1)
@@ -236,11 +305,11 @@ No `xdotool`: it is X11-only and unbounded. Window readiness and RSS
 stabilization are recorded **separately**:
 
 ```bash
-test_home=$(cat /tmp/appinstall-test-home.path)
+test_home=$(cat "$work/test-home.path")
 start=$(date +%s%N)
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --manage \
-  >/tmp/owner-manage.log 2>&1 &
+  >"$work/owner-manage.log" 2>&1 &
 pid=$!
 echo "start watch: $(date +%T)  (note the second the window appears)"
 last=0; stable=0; deadline=$((SECONDS + 60))
@@ -294,15 +363,16 @@ Perform personally, one at a time, recording each result:
 ## Step 9 — Restoration
 
 ```bash
-test_home=$(cat /tmp/appinstall-test-home.path 2>/dev/null || true)
-packages=$(cat /tmp/appinstall-packages.path 2>/dev/null || true)
+test_home=$(cat "$work/test-home.path" 2>/dev/null || true)
+packages=$(cat "$work/packages.path" 2>/dev/null || true)
 [ -n "${test_home:-}" ] && HOME=$test_home XDG_DATA_HOME=$test_home/data \
   XDG_CONFIG_HOME=$test_home/config XDG_STATE_HOME=$test_home/state \
   "$test_home/.local/bin/abood-appinstall-uninstall"
-for dir in "${test_home:-}" "${packages:-}" "${candidate:-}"; do
-  [ -n "$dir" ] && [ "$dir" != "/" ] && rm -rf -- "$dir"
-done
-rm -f /tmp/appinstall-test-home.path /tmp/appinstall-packages.path /tmp/appinstall-require-space.sh
+# OPTIONAL, only with your approval: remove only the directories this
+# procedure created. Nothing is deleted by default.
+# for dir in "${test_home:-}" "${packages:-}" "${candidate:-}"; do
+#   [ -n "$dir" ] && [ "$dir" != "/" ] && rm -rf -- "$dir"
+# done
 # Only if something in your real profile changed:
 # tar -C "$HOME" -xzf "$HOME/appinstall-m4-backup-<stamp>/user-state.tar.gz"
 ```
