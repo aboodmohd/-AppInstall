@@ -36,6 +36,62 @@ jobs:
             tests.test_native.NativeTests \
             tests.test_containers.ContainerTests.test_arm64_host_accepts_only_arm64_packages
 
+  fuse:
+    name: Genuine FUSE execution and extracted fallback on native ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install FUSE and SquashFS tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2t64 squashfs-tools curl file
+      - name: Report FUSE environment
+        run: |
+          set -euo pipefail
+          uname -m
+          ls -l /dev/fuse || echo 'FUSE: /dev/fuse is absent'
+          command -v fusermount || echo 'FUSE: fusermount is absent'
+      - name: Build a trusted type-2 AppImage fixture
+        run: |
+          set -euo pipefail
+          mkdir -p fixture/AppDir
+          printf '[Desktop Entry]\nType=Application\nName=FuseFixture\nExec=AppRun --flag\n' \
+            > fixture/AppDir/fixture.desktop
+          cat > fixture/AppDir/AppRun <<'SH'
+          #!/bin/sh
+          printf '%s|%s|%s|%s\n' "$*" "$PWD" "${APPDIR:-}" "${APPIMAGE:-}" >> "$MARK_LOG"
+          SH
+          chmod +x fixture/AppDir/AppRun
+          mksquashfs fixture/AppDir fixture/payload.squashfs -noappend -no-progress
+          curl -fsSL --retry 3 -o fixture/runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+          echo '9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900  fixture/runtime' | sha256sum -c -
+          cat fixture/runtime fixture/payload.squashfs > fixture/FuseFixture.AppImage
+          chmod +x fixture/FuseFixture.AppImage
+      - name: Qualify mounted execution versus extracted fallback
+        run: |
+          set -euo pipefail
+          export MARK_LOG="$PWD/marker.log"
+          strategy="$(python3 fuse_probe.py --strategy fixture/FuseFixture.AppImage)"
+          echo "probe strategy: $strategy"
+          if [ "$strategy" = fuse ]; then
+            : > "$MARK_LOG"
+            ./fixture/FuseFixture.AppImage --flag
+            awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+            echo 'PASS: genuine mounted FUSE execution on native ARM64'
+          else
+            echo "FUSE UNAVAILABLE on this runner: probe strategy=$strategy"
+            ls -l /dev/fuse || true
+            command -v fusermount || true
+          fi
+          : > "$MARK_LOG"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./fixture/FuseFixture.AppImage --flag
+          awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+          echo 'PASS: extracted fallback preserved argument and environment'
+
   portable:
     name: Portable install, QML, update and uninstall (ARM64)
     runs-on: ubuntu-24.04-arm
@@ -49,7 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             python3 python3-pip python3-venv git curl xdg-utils \
-            desktop-file-utils squashfs-tools libarchive-tools \
+            desktop-file-utils squashfs-tools libarchive-tools gnupg gpgv \
             libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 passwd
           # System-wide so the disposable test user can import PySide6 too.
           sudo python3 -m pip install --break-system-packages PySide6
@@ -57,13 +113,11 @@ jobs:
       - name: Build and install the portable candidate
         run: |
           set -euo pipefail
-          bash tools/build_portable.sh dist
-          version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-          archive="dist/appinstall-${version}-portable.tar.gz"
+          meta="$(python3 tools/ci_portable_install.py "$GITHUB_WORKSPACE" /tmp/arm64-portable)"
+          archive="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$meta")"
+          version="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")"
           test -s "$archive"
-          mkdir -p /tmp/arm64-portable
-          tar -xzf "$archive" -C /tmp/arm64-portable
-          cp tools/ci_portable_upgrade.py /tmp/arm64-portable/
+          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/arm64-portable/extracted/
           printf '%s\n' "$version" > /tmp/arm64-version
           sudo useradd -m -s /bin/bash arm64-test
           sudo runuser -u arm64-test -- python3 -c \
@@ -75,8 +129,11 @@ jobs:
             QT_QPA_PLATFORM=offscreen APPINSTALL_DISABLE_UPDATE_TIMER=1 \
             bash -c '
               set -e
-              cd /tmp/arm64-portable/appinstall-'"$version"'
-              bash ./install-user.sh
+              cd /tmp/arm64-portable/extracted/appinstall-'"$version"'
+              bash ./install-user.sh \
+                --release-manifest /tmp/arm64-portable/fixture/appinstall-release.json \
+                --release-signature /tmp/arm64-portable/fixture/appinstall-release.json.asc \
+                --release-archive /tmp/arm64-portable/dist/appinstall-'"$version"'-portable.tar.gz
               test "$(uname -m)" = aarch64
               test "$("$HOME/.local/bin/abood-appinstall" --version)" = "appinstall '"$version"'"
               test -f "$HOME/.local/share/appinstall/manager_ui/main.qml"
@@ -384,51 +441,69 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl ca-certificates desktop-file-utils xdg-utils
+            curl ca-certificates desktop-file-utils xdg-utils python3 gnupg gpgv
           test "$(uname -m)" = aarch64
-      - name: Dry run against the live stable release
+      - name: Dry run, install and check updates against a signed candidate
         run: |
           set -euo pipefail
-          latest="$(curl -fsSL https://api.github.com/repos/aboodmohd/-AppInstall/releases/latest \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
-          bash ./install.sh --dry-run --yes --no-defaults --no-optional | tee /tmp/arm64-dry.log
-          grep -F "Latest stable: $latest" /tmp/arm64-dry.log
-          echo 'PASS: one-command installer accepted aarch64 against live release metadata'
-      - name: Real install from verified candidate artifacts
-        run: |
-          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf -- "$fixture"' EXIT
           version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-          bash tools/build_deb.sh dist
-          (cd dist && sha256sum "abood-appinstall_${version}-1_all.deb" > SHA256SUMS)
-          dist="$(realpath dist)"
-          python3 - "$dist" "$version" <<'PY'
+          bash tools/build_deb.sh "$fixture"
+          python3 - "$fixture" "$version" <<'PY'
           import json, sys
-          dist, version = sys.argv[1], sys.argv[2]
-          deb = 'abood-appinstall_' + version + '-1_all.deb'
-          data = {'tag_name': 'v' + version, 'draft': False, 'prerelease': False,
-                  'assets': [{'name': deb,
-                              'browser_download_url': 'file://' + dist + '/' + deb},
-                             {'name': 'SHA256SUMS',
-                              'browser_download_url': 'file://' + dist + '/SHA256SUMS'}]}
-          open(dist + '/releases.json', 'w').write(json.dumps(data))
+          from pathlib import Path
+          from tools.signed_release_fixture import NAMES, REPOSITORY, create_fixture
+
+          root, version = Path(sys.argv[1]), sys.argv[2]
+          artifacts = {family: root / name.format(v=version) for family, name in NAMES.items()}
+          for family, path in artifacts.items():
+              if family != "debian":
+                  path.write_text(f"Unused {family} test asset\n")
+          signed = root / "signed"
+          create_fixture(signed, version, artifacts, installer="install.sh")
+          assets = (artifacts["debian"], *(signed / name for name in (
+              "SHA256SUMS", "appinstall-release.json", "appinstall-release.json.asc"
+          )))
+          tag = "v" + version
+          for name, url in (
+              ("local.json", lambda path: path.as_uri()),
+              ("desktop.json", lambda path: f"{REPOSITORY}/releases/download/{tag}/{path.name}"),
+          ):
+              (root / name).write_text(json.dumps({
+                  "tag_name": tag, "draft": False, "prerelease": False,
+                  "assets": [{"name": path.name, "browser_download_url": url(path)} for path in assets],
+              }))
           PY
-          APPINSTALL_TEST_RELEASES_JSON="$dist/releases.json" \
-            bash ./install.sh --yes --set-defaults --no-optional
+          run_installer() {
+            APPINSTALL_TEST_RELEASES_JSON="$fixture/local.json" \
+              bash "$fixture/signed/install-trust-test.sh" --yes --no-optional "$@"
+          }
+          run_installer --dry-run --no-defaults | tee "$fixture/dry.log"
+          grep -F "Latest stable: v$version" "$fixture/dry.log"
+          test ! -e /usr/bin/abood-appinstall
+          run_installer --set-defaults
           test "$(abood-appinstall --version)" = "appinstall $version"
           xdg-mime query default application/x-deb | grep -q AppInstall
-          latest="$(curl -fsSL https://api.github.com/repos/aboodmohd/-AppInstall/releases/latest \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
-          /usr/lib/abood-appinstall/appinstall-installer --desktop-check | tee /tmp/arm64-update.log
-          grep -F "Latest stable: $latest" /tmp/arm64-update.log
-          ! grep -q '^APPINSTALL_UPDATE=' /tmp/arm64-update.log
-          echo 'PASS: aarch64 install, MIME defaults and live update detection'
+          # Desktop checks reject the file-URL hook. Replay only the exact
+          # GitHub API request to exercise the installed helper's normal path.
+          mkdir "$fixture/bin"
+          cat > "$fixture/bin/curl" <<'SHIM'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ "${@: -1}" == https://api.github.com/repos/aboodmohd/-AppInstall/releases/latest ]]
+          cat "$APPINSTALL_FIXTURE/desktop.json"
+          SHIM
+          chmod 755 "$fixture/bin/curl"
+          PATH="$fixture/bin:$PATH" APPINSTALL_FIXTURE="$fixture" \
+            /usr/lib/abood-appinstall/appinstall-installer --desktop-check | tee "$fixture/update.log"
+          grep -F "Latest stable: v$version" "$fixture/update.log"
+          ! grep -q '^APPINSTALL_UPDATE=' "$fixture/update.log"
+          echo 'PASS: aarch64 install, MIME defaults and desktop update detection'
       - name: Uninstall preserving records
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-          dist="$(realpath dist)"
-          APPINSTALL_TEST_RELEASES_JSON="$dist/releases.json" \
-            bash ./install.sh --yes --uninstall
+          bash ./install.sh --yes --uninstall
           test ! -e /usr/bin/abood-appinstall
           test -d "$HOME/.local/share/appinstall"
           echo 'PASS: aarch64 uninstall preserved application records'

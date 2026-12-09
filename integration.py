@@ -33,14 +33,14 @@ mimes = [
 ]
 modules = (
     'integration.py', 'source_transaction.py', 'confirm.py',
-    'package_meta.py', 'install_mode.py', 'ui_style.py', 'qt_compat.py', 'settings.py', 'appimage_backend.py', 'appimage_updates.py',
+    'package_meta.py', 'install_mode.py', 'ui_style.py', 'qt_compat.py', 'settings.py', 'appimage_backend.py', 'appimage_updates.py', 'fuse_probe.py',
     'native_backend.py', 'container_backend.py', 'container_ui.py',
     'launch_monitor.py', 'manager.py', 'manager_qml.py', 'result_ui.py',
     'runtime_probe.py', 'diagnostics_core.py', 'diagnostics_ui.py',
     'url_install.py', 'url_dialog.py', 'flathub_catalog.py',
     'catalog_metadata.py', 'catalog_artwork.py', 'catalog_browse.py',
     'repository_catalog.py', 'update_engine.py', 'repository_upgrades.py',
-    'portable_update.py',
+    'portable_update.py', 'release_manifest.py',
 )
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 # Flat, makepkg-compatible source basenames; installed to hicolor destinations.
@@ -73,6 +73,7 @@ if not uninstalling:
 # The source installer imports from the checkout; the installed uninstall
 # helper imports from the deployed user directory.
 from source_transaction import SourceTransaction, SourceTransactionError
+import release_manifest
 
 deployment = state / 'deployment.json'
 manager_files = [
@@ -216,10 +217,51 @@ def quoted(p):
         return str(p)
     return '"' + str(p).replace('\\', '\\\\\\\\').replace('"', '\\\\\\"').replace('`', '\\\\\\`').replace('$', '\\\\\\$').replace('%', '%%') + '"'
 
+def bootstrap_portable_replacement():
+    """Capture the old portable identity while the source transaction is locked."""
+    from portable_update import installed_version
+    import release_manifest
+
+    launcher = bindir / 'abood-appinstall'
+    if not os.path.lexists(launcher):
+        return
+    old = installed_version(launcher)
+    incoming = installed_version(root / 'appinstall')
+    if tuple(map(int, incoming.split('.'))) <= tuple(map(int, old.split('.'))):
+        return
+    registry = state / 'launchers.json'
+    evidence = {
+        'installed_version': old, 'transaction_context': 'portable-migration',
+        'launcher': str(launcher), 'registry': str(registry), 'deployment': str(deployment),
+    }
+    release_manifest.validate_legacy_evidence(evidence)
+    recorded = json.loads(deployment.read_text(encoding='utf-8'))
+    if (not isinstance(recorded, dict) or recorded.get('format') != 2
+            or not isinstance(recorded.get('files'), dict)
+            or recorded['files'].get(str(launcher)) != hashlib.sha256(launcher.read_bytes()).hexdigest()):
+        raise release_manifest.TrustStateError('Legacy deployment does not match the installed launcher.')
+    if not isinstance(json.loads(registry.read_text(encoding='utf-8')), dict):
+        raise release_manifest.TrustStateError('Legacy launcher registry is not an object.')
+    if not release_manifest.bootstrap_trust_state(evidence):
+        release_manifest.read_trust_state()
+
+
 # Recovery and publication are serialized across two source installers.
 # The metadata journal is recovered before reading MIME defaults, otherwise
 # we could reuse values from a partially applied previous attempt.
 with registration_transaction() as (transaction, container_guard):
+    if not uninstalling:
+        import release_manifest
+        from portable_update import PortableUpdateError
+        floor = release_manifest.trust_state_path()
+        try:
+            if (release_manifest.read_security_era() is not None
+                    or os.path.lexists(floor)):
+                release_manifest.read_trust_state(floor)
+            else:
+                bootstrap_portable_replacement()
+        except (OSError, ValueError, release_manifest.TrustStateError, PortableUpdateError) as error:
+            raise SystemExit('AppInstall source update stopped: ' + str(error)) from error
     legacy_uninstaller = bindir / 'appinstall-uninstall'
     if not uninstalling and record.is_file() and legacy_uninstaller.is_file():
         legacy_command = ('#!/bin/sh\nexec python3 ' +
@@ -328,6 +370,20 @@ with registration_transaction() as (transaction, container_guard):
         raise SystemExit(
             'AppInstall source registration failed: ' + str(error)
         ) from error
+    if not uninstalling:
+        # A fresh signed install records its trust floor only after the source
+        # transaction committed; it never replaces an existing floor.
+        evidence = release_manifest.authenticated_install_path()
+        if os.path.lexists(evidence):
+            incoming = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                                 (root / 'appinstall').read_bytes())[1].decode()
+            try:
+                release_manifest.initialize_authenticated_trust(evidence, incoming)
+                os.unlink(evidence)
+            except release_manifest.TrustStateError as error:
+                raise SystemExit(
+                    'AppInstall authenticated install could not record its trust floor: '
+                    + str(error)) from error
 
 if uninstalling:
     cleanup_manager_directories()

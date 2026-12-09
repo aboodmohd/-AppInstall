@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,14 @@ import diagnostics_core as core
 import runtime_probe as probe
 
 class MonitorTests(unittest.TestCase):
+    def test_fresh_standalone_migration_leaves_no_container_state(self):
+        apps = self.root/'data/applications'
+        apps.mkdir(parents=True)
+        (apps/'unrelated.desktop').write_text('[Desktop Entry]\nExec=/usr/bin/true\n')
+        result = m.migrate_standalone_launchers()
+        self.assertEqual(result, dict(migrated=[], skipped=[]))
+        self.assertFalse((m.data_root()/'containers').exists())
+
     def test_default_runtime_follows_isolated_data_home(self):
         with patch.dict(os.environ, {'APPINSTALL_APP_RUNTIME': ''}):
             self.assertEqual(m.application_runtime_root(), self.root/'data/appinstall-apps')
@@ -154,6 +163,39 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(result['skipped_modified'], ['second'])
         self.assertEqual(first.read_bytes(), original)
 
+    def test_recovered_appimage_command_is_independent_of_the_manager(self):
+        target = self.root/'app.AppImage'
+        target.write_text('#!/bin/sh\nprintf ran >> "$MARK"\n')
+        target.chmod(0o755)
+        manifest = self.root/'data/appinstall/abc.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'target': str(target), 'generation': '',
+                                        'fallback': '', 'working_directory': ''}))
+        path = self.root/'data/applications/app.desktop'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('[Desktop Entry]\nName=Recovered\n'
+                        'Exec="/usr/bin/python3" "/removed/appimage_backend.py" --run "/removed/abc.json" %U\n'
+                        'X-AppInstall-LaunchID=appimage:abc\n'
+                        'X-AppInstall-Exec='+str(target)+'\n'
+                        'X-AppInstall-Manifest='+str(manifest)+'\n')
+        backup = m.state_root()/'launcher-backups'/hashlib.sha256(b'appimage:abc').hexdigest()
+        backup.parent.mkdir(parents=True)
+        backup.write_text(path.read_text())
+        self.assertEqual(m.recover_registry_from_backups(), 1)
+        spec = m.registry()['appimage:abc']
+        self.assertNotIn('appimage_backend.py', spec['command'])
+        self.assertEqual(spec['runtime']['target'], str(target))
+        m.rewrite_launcher(spec)
+        wrapper = Path(spec['standalone_launcher'])
+        self.assertNotIn('appimage_backend.py', wrapper.read_text())
+        (m.data_root()/'launchers.json').unlink()
+        mark = self.root/'mark'
+        result = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                env=dict(os.environ, MARK=str(mark),
+                                         APPIMAGE_EXTRACT_AND_RUN='1'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(mark.read_text(), 'ran')
+
     def test_missing_registry_recovers_launchers_from_backups(self):
         path = self.root/'data/applications/lost.desktop'
         path.parent.mkdir(parents=True)
@@ -253,6 +295,54 @@ class MonitorTests(unittest.TestCase):
         m.restore_launchers(preserve_records=True)
         after = json.loads((containers/'registry.json').read_text())
         self.assertEqual(after['deb:one']['exports'][1]['sha256'], second_hash)
+
+    def test_nonextracted_wrapper_explains_missing_fuse_after_manager_removal(self):
+        target = self.root/'fuse.AppImage'
+        target.write_text('#!/bin/sh\nexit 0\n')
+        target.chmod(0o755)
+        path = self.root/'fuse.desktop'
+        path.write_text('[Desktop Entry]\nName=Fuse Example\nExec='+m.desktop_quote(target)+'\n')
+        spec = m.wrap_desktop('appimage:fuse-example', path, 'appimage',
+                              command_override=m.desktop_quote(target),
+                              runtime=dict(target=str(target), generation='',
+                                           appdir='', working_directory=''))
+        wrapper = Path(spec['standalone_launcher'])
+        # Remove the registry so the wrapper uses its independent fallback.
+        (m.data_root()/'launchers.json').unlink()
+        blocked = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                 env=dict(os.environ, PATH='/nonexistent'))
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn('FUSE is unavailable', blocked.stderr)
+        self.assertNotIn('Traceback', blocked.stderr)
+        # An explicit override still allows extraction without a second launch.
+        allowed = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                 env=dict(os.environ, PATH='/nonexistent',
+                                          APPIMAGE_EXTRACT_AND_RUN='1'))
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    @unittest.skipUnless(Path('/dev/fuse').exists(), 'FUSE device not available')
+    def test_wrapper_accepts_fusermount3_without_fusermount(self):
+        target = self.root/'fuse3.AppImage'
+        target.write_text('#!/bin/sh\nexit 0\n')
+        target.chmod(0o755)
+        path = self.root/'fuse3.desktop'
+        path.write_text('[Desktop Entry]\nName=Fuse3 Example\nExec='+m.desktop_quote(target)+'\n')
+        spec = m.wrap_desktop('appimage:fuse3-example', path, 'appimage',
+                              command_override=m.desktop_quote(target),
+                              runtime=dict(target=str(target), generation='',
+                                           appdir='', working_directory=''))
+        wrapper = Path(spec['standalone_launcher'])
+        self.assertIn('fusermount3', wrapper.read_text())
+        self.assertIn('[ ! -r /dev/fuse ]', wrapper.read_text())
+        (m.data_root()/'launchers.json').unlink()
+        bindir = self.root/'bin'
+        bindir.mkdir()
+        helper = bindir/'fusermount3'
+        helper.write_text('#!/bin/sh\nexit 0\n')
+        helper.chmod(0o755)
+        result = subprocess.run([str(wrapper)], capture_output=True, text=True,
+                                env=dict(os.environ, PATH=str(bindir)))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_uninstall_detaches_appimage_but_preserves_registry(self):
         target = self.root/'app.AppImage'

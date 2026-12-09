@@ -6,6 +6,7 @@ disposable HOME/XDG trees. No mocked package manager replaces the checked
 behavior. Only container *creation* remains outside local scope.
 """
 import configparser
+import errno
 import hashlib
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -29,13 +31,15 @@ def run(cmd, env=None, timeout=60, check=False):
 
 
 def make_appimage(directory, name, *, desktop_lines, with_apprun=True,
-                  icon=True):
+                  icon=True, extra_files=None):
     """Build a real type-2-style AppImage: shell prefix + SquashFS payload."""
     appdir = directory / (name + '.AppDir')
     appdir.mkdir(parents=True, exist_ok=True)
     (appdir / f'{name}.desktop').write_text('\n'.join(desktop_lines))
     if icon:
         shutil.copyfile(ROOT / 'appinstall-256.png', appdir / f'{name}-icon.png')
+    for extra_name, content in (extra_files or {}).items():
+        (appdir / extra_name).write_bytes(content)
     if with_apprun:
         runner = appdir / 'AppRun'
         runner.write_text(
@@ -102,6 +106,24 @@ class AppImageFixtureTests(unittest.TestCase):
         parser.optionxform = str
         parser.read(entry)
         self.assertEqual(parser['Desktop Entry']['Name'], 'NoSection')
+
+    def test_extraction_space_estimate_blocks_before_any_extraction(self):
+        image = make_appimage(
+            self.root, 'SpaceHog',
+            desktop_lines=['[Desktop Entry]', 'Type=Application',
+                           'Name=Space Hog', 'Exec=AppRun'],
+            extra_files={'large.bin': b'\0' * (2 << 20)})
+        offset = self.backend.squashfs_offset(image)
+        estimate = self.backend.extracted_size(image, offset)
+        self.assertGreaterEqual(estimate, 2 << 20)
+        destination = self.root / 'space-dest'
+        with patch.object(self.backend.shutil, 'disk_usage',
+                          return_value=types.SimpleNamespace(total=0, used=0, free=1024)):
+            with self.assertRaises(OSError) as caught:
+                self.backend.install(str(image), str(destination), fallback=True)
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        self.assertIn('Not enough free space', str(caught.exception))
+        self.assertEqual(list(destination.iterdir()), [])
 
     def test_failed_extracted_install_removes_new_themed_icon(self):
         image = make_appimage(
@@ -472,9 +494,11 @@ class ReleaseMetadataTests(unittest.TestCase):
         appinstall = (ROOT / 'appinstall').read_text()
         pkgbuild = (ROOT / 'PKGBUILD').read_text()
         notes = (ROOT / 'RELEASE_NOTES.md').read_text()
-        self.assertIn('VERSION="1.10.3"', appinstall)
-        self.assertIn('pkgver=1.10.3', pkgbuild)
-        self.assertIn('# AppInstall v1.10.3 — Lifecycle Reliability & Cleanup (published stable release)', notes)
+        import re
+        version = re.search(r'^VERSION="([^"]+)"', appinstall, re.M).group(1)
+        self.assertIn(f'pkgver={version}', pkgbuild)
+        self.assertIn(f'# AppInstall v{version} —', notes)
+        self.assertIn('(published stable release)', notes)
         section = notes.split('## Previous release notes', 1)[0]
         self.assertNotIn('Unpublished development candidate', section.lower())
         self.assertNotIn('release candidate)', section.lower())

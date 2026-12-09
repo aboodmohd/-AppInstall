@@ -133,7 +133,7 @@ class AppImageTests(unittest.TestCase):
                 (appdir/'app.desktop').write_text('[Desktop Entry]\nType=Application\nName=Example App\nExec=AppRun --example %U\nCategories=Entertainment;\nIcon=icon\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 meta = backend.desktop(entry)
@@ -155,6 +155,7 @@ class AppImageTests(unittest.TestCase):
                 self.assertTrue(manifest.is_file())
                 current = json.loads(manifest.read_text())
                 self.assertTrue(Path(current['fallback'], 'AppRun').is_file())
+                self.assertEqual(current['runtime_strategy'], 'extracted')
                 before_entry, before_manifest = entry.read_bytes(), manifest.read_bytes()
                 before_payload = Path(current['target']).read_bytes()
                 generations = set(destination.iterdir())
@@ -173,7 +174,8 @@ class AppImageTests(unittest.TestCase):
                 self.assertEqual(Path(current['target']).read_bytes(), before_payload)
                 self.assertEqual(set(destination.iterdir()), generations)
                 # An extracted launch cannot silently accept unreadable contents.
-                with patch.object(backend.subprocess, 'run', return_value=
+                with patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', return_value=
                                   subprocess.CompletedProcess([], 1, b'broken image')):
                     with self.assertRaisesRegex(RuntimeError, 'Extracted launches require'):
                         backend.install(source, destination, True)
@@ -193,6 +195,7 @@ class AppImageTests(unittest.TestCase):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch.dict(os.environ, env), \
                      patch.object(backend, 'preview_contents', side_effect=error), \
+                     patch.object(backend, 'extracted_size', return_value=None), \
                      patch.object(backend.subprocess, 'run') as run, \
                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                     result = backend.install(source, root / 'Applications')
@@ -204,6 +207,7 @@ class AppImageTests(unittest.TestCase):
                 manifest = Path(backend.desktop(result)['X-AppInstall-Manifest'])
                 info = json.loads(manifest.read_text())
                 self.assertEqual(info['fallback'], '')
+                self.assertEqual(info['runtime_strategy'], 'fuse')
                 self.assertEqual(Path(info['target']).read_bytes(), source.read_bytes())
 
     def test_monitor_registration_failure_rolls_back_publication(self):
@@ -224,6 +228,70 @@ class AppImageTests(unittest.TestCase):
             self.assertFalse(list((root/'data/applications').glob('*.desktop')))
             self.assertFalse(list((root/'data/appinstall').glob('*.json')))
             self.assertEqual(list(dest.iterdir()), [])
+
+    def test_registry_read_failure_rolls_back_publication(self):
+        with tempfile.TemporaryDirectory(prefix='appinstall registry read ') as temp:
+            root = Path(temp)
+            source = root / 'Example.AppImage'
+            source.write_bytes(fixture_appimage())
+            env = {'XDG_DATA_HOME': str(root / 'data'), 'XDG_STATE_HOME': str(root / 'state')}
+            import launch_monitor
+            with patch.dict(os.environ, env), \
+                    patch.object(backend, 'preview_contents',
+                                 side_effect=backend.PreviewUnavailable('fixture')), \
+                    patch.object(backend.shutil, 'which', return_value=None), \
+                    patch.object(launch_monitor, 'registry',
+                                 side_effect=ValueError('corrupt registry')):
+                with self.assertRaisesRegex(ValueError, 'corrupt registry'):
+                    backend.install(source, root / 'Applications')
+            self.assertFalse(list((root / 'data/applications').glob('*.desktop')))
+            self.assertFalse(list((root / 'data/appinstall').glob('*.json')))
+            self.assertEqual(list((root / 'Applications').iterdir()), [])
+
+    def test_missing_probe_does_not_abort_appimage_install(self):
+        script = (Path(backend.__file__).parent / 'appinstall').read_text()
+        def function(name):
+            start = script.index(name + '() {')
+            return script[start:script.index('\n}', start) + 2]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / 'Example.AppImage'
+            source.write_bytes(b'\x7fELF' + b'\0' * 100)
+            env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root / 'data'),
+                       XDG_STATE_HOME=str(root / 'state'), APPS_DIR=str(root / 'data/applications'),
+                       INSTALL_DIR=str(root / 'Applications'))
+            harness = 'set -u\n' + function('desktop_key') + '\n' + function('install_appimage_pkg') + r'''
+validate_appimage() { return 0; }
+ldconfig() { return 1; }
+progress_start() { :; }; progress_close() { :; }
+have() { return 1; }
+dialog_confirm() { return 1; }
+notify_ok() { :; }
+error_dialog() { printf '%s\n' "$1" >&2; }
+install_appimage_pkg "$1"
+echo "rc=$?"
+'''
+            result = subprocess.run(['bash', '-c', harness, str(root / 'appinstall'), str(source)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotIn('unbound variable', result.stderr)
+            self.assertIn('rc=0', result.stdout)
+
+    def test_failed_registration_restores_the_registry(self):
+        with tempfile.TemporaryDirectory(prefix='appinstall registry ') as temp:
+            root = Path(temp)
+            source = root / 'Example App.AppImage'
+            source.write_bytes(fixture_appimage())
+            env = {'XDG_DATA_HOME': str(root / 'data'), 'XDG_STATE_HOME': str(root / 'state')}
+            import launch_monitor
+            with patch.dict(os.environ, env), \
+                    patch.object(backend, 'preview_contents',
+                                 side_effect=backend.PreviewUnavailable('no passive reader')), \
+                    patch.object(launch_monitor, 'rewrite_launcher',
+                                 side_effect=RuntimeError('registration failed')):
+                with self.assertRaisesRegex(RuntimeError, 'registration failed'):
+                    backend.install(source, root / 'Applications')
+                self.assertEqual(launch_monitor.registry(), {})
+                self.assertEqual(list((root / 'Applications').iterdir()), [])
 
     def test_cli_stdout_is_desktop_path_and_open_manifest_is_usable(self):
         with tempfile.TemporaryDirectory(prefix='appinstall cli ') as temp:
@@ -256,7 +324,17 @@ class AppImageTests(unittest.TestCase):
             root = Path(temp)
             source = root / 'Example App.AppImage'
             source.write_bytes(b'\x7fELF' + b'\0' * 100)
-            env = dict(os.environ, HOME=str(root),
+            # Keep the compatibility verdict hermetic: the real probe depends
+            # on this host's FUSE state. This stub answers only probe calls.
+            bindir = root / 'bin'
+            bindir.mkdir()
+            (bindir / 'python3').write_text(
+                '#!/bin/sh\ncase "$*" in\n'
+                '  *fuse_probe.py*) case "$*" in *--strategy*) echo fuse ;; '
+                '*--reason*) echo stubbed ;; esac; exit 0 ;;\n'
+                'esac\nexec ' + sys.executable + ' "$@"\n')
+            (bindir / 'python3').chmod(0o755)
+            env = dict(os.environ, HOME=str(root), PATH=str(bindir) + ':' + os.environ['PATH'],
                        XDG_DATA_HOME=str(root / 'data'), XDG_STATE_HOME=str(root / 'state'),
                        INSTALL_DIR=str(root / 'Applications'), APPS_DIR=str(root / 'data/applications'),
                        OPEN_ARGS=str(root / 'open-args'), NOTICE=str(root / 'notice'),
@@ -321,7 +399,8 @@ exit "$result"
             with patch.dict(os.environ, env), \
                  patch.object(backend.shutil, 'which',
                               lambda name: '/usr/bin/unsquashfs' if name == 'unsquashfs' else None), \
-                 patch.object(backend.subprocess, 'run', side_effect=extract):
+                 patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', side_effect=extract):
                 backend.install(source, destination)
             self.assertTrue(legacy.exists())
             self.assertEqual(old_payload.read_bytes(), b'important previous version')
@@ -354,7 +433,7 @@ exit "$result"
                     'StartupWMClass=example-app\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 meta = backend.desktop(entry)
@@ -387,7 +466,8 @@ exit "$result"
             with patch.dict(os.environ, env), \
                  patch.object(backend.shutil, 'which',
                               lambda name: '/usr/bin/unsquashfs' if name == 'unsquashfs' else None), \
-                 patch.object(backend.subprocess, 'run', side_effect=extract):
+                 patch.object(backend, 'extracted_size', return_value=None), \
+                     patch.object(backend.subprocess, 'run', side_effect=extract):
                 backend.install(source, destination)
             launcher = next((root/'data/applications').glob('*.desktop'))
             text = launcher.read_text()
@@ -440,7 +520,7 @@ exit "$result"
                     'Exec=AppRun --example %U\nCategories=Entertainment;\nIcon=icon\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
-            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend.subprocess,'run',side_effect=extract):
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
                 backend.install(source,destination)
                 entry = next((root/'data/applications').glob('*.desktop'))
                 text = entry.read_text()

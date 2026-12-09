@@ -118,7 +118,7 @@ automatic host-native package manager changes are made by Discover.
 `My Applications` and the accepted View/Tools/Settings/Help layout remain
 unchanged.
 
-v1.7.0, v1.8.0, v1.9.0, v1.9.1 and v1.9.2 are published stable releases. See
+The current release is v1.10.4. See
 [RELEASE_NOTES.md](RELEASE_NOTES.md) for the release history and the current
 supported scope.
 
@@ -139,16 +139,43 @@ enabled. See [Native ARM64 support](docs/ARM64_NATIVE_SUPPORT.md).
 
 If your distro is not in the native list, AppInstall also has a
 **distribution-neutral, non-root source route**, not a falsely renamed
-DEB/RPM. Use the verified, published `appinstall-1.9.2-portable.tar.gz`
-archive for the current stable portable install:
+DEB/RPM. The published portable release is authenticated: install it together
+with the signed release manifest so that your first update has a trust floor.
+
+Download these four files from the latest stable release page
+(`appinstall-1.10.4-portable.tar.gz`, `appinstall-release.json`,
+`appinstall-release.json.asc`, `SHA256SUMS`), then install as your regular
+desktop user:
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf appinstall-1.9.2-portable.tar.gz
-cd appinstall-1.9.2
-bash ./install-user.sh
+# Independently verify the manifest signature BEFORE running any downloaded
+# installer code. Import the public key obtained from the repository or docs
+# (never from the release download) into a throwaway keyring, and confirm the
+# fingerprint out of band.
+export GNUPGHOME="$(mktemp -d)"
+gpg --import /path/to/AppInstall-release-key.asc
+gpg --verify appinstall-release.json.asc appinstall-release.json
+# Verify only the portable artifact you downloaded.
+grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf appinstall-1.10.4-portable.tar.gz
+cd appinstall-1.10.4
+bash ./install-user.sh \
+  --release-manifest ../appinstall-release.json \
+  --release-signature ../appinstall-release.json.asc \
+  --release-archive ../appinstall-1.10.4-portable.tar.gz
 ~/.local/bin/abood-appinstall --manage
 ```
+
+The pinned release public key fingerprint is
+`CD608392ABEF4574601F4F49C0DB2D1FC75C80DE`; confirm it independently.
+
+`install-user.sh` verifies the signature over the exact manifest bytes with
+the pinned release key, checks the archive's name, size and SHA-256, and
+records the verified release sequence only after the source installation
+commits. Updates then work through the normal signed updater. Omitting the
+three `--release-*` options is a **manual source installation**: it is not
+independently authenticated, establishes no trust floor, and cannot
+self-update until you reinstall from a signed release.
 
 Install Python 3, Bash, freedesktop `xdg-utils`, and for the Discover GUI,
 **PySide6 + Qt Quick/QML** from your host's own package manager before running.

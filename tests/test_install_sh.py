@@ -206,6 +206,14 @@ class ReleaseResolutionTests(unittest.TestCase):
              "browser_download_url":
                  "https://github.com/aboodmohd/-AppInstall/releases/download/"
                  "v1.0.0/RELEASE_VERIFICATION.txt"},
+            {"name": "appinstall-release.json",
+             "browser_download_url":
+                 "https://github.com/aboodmohd/-AppInstall/releases/download/"
+                 "v1.0.0/appinstall-release.json"},
+            {"name": "appinstall-release.json.asc",
+             "browser_download_url":
+                 "https://github.com/aboodmohd/-AppInstall/releases/download/"
+                 "v1.0.0/appinstall-release.json.asc"},
         ],
     }
 
@@ -223,11 +231,13 @@ class ReleaseResolutionTests(unittest.TestCase):
     def test_resolves_tag_and_asset_urls(self):
         rc, line, err = self.resolve(self.RELEASE_JSON)
         self.assertEqual(rc, 0)
-        tag, pkg_url, sums_url, pkg_name = line.split("|")
+        tag, pkg_url, sums_url, pkg_name, manifest_url, signature_url, _ = line.split("|")
         self.assertEqual(tag, "v1.0.0")
         self.assertEqual(pkg_name, "abood-appinstall-1.0.0-1-any.pkg.tar.zst")
         self.assertTrue(pkg_url.endswith("abood-appinstall-1.0.0-1-any.pkg.tar.zst"))
         self.assertTrue(sums_url.endswith("SHA256SUMS"))
+        self.assertTrue(manifest_url.endswith("appinstall-release.json"))
+        self.assertTrue(signature_url.endswith("appinstall-release.json.asc"))
 
     def test_selects_only_native_package_from_mixed_release(self):
         data = json.loads(json.dumps(self.RELEASE_JSON))
@@ -241,7 +251,7 @@ class ReleaseResolutionTests(unittest.TestCase):
             with self.subTest(family=family):
                 rc, line, err = self.resolve(data, family)
                 self.assertEqual(rc, 0, err)
-                self.assertEqual(line.split("|")[-1], expected)
+                self.assertEqual(line.split("|")[3], expected)
 
     def test_fedora_selects_only_rpm_from_mixed_release(self):
         data = json.loads(json.dumps(self.RELEASE_JSON))
@@ -254,7 +264,7 @@ class ReleaseResolutionTests(unittest.TestCase):
             })
         rc, line, err = self.resolve(data, "fedora")
         self.assertEqual(rc, 0, err)
-        self.assertTrue(line.endswith("|abood-appinstall-1.0.0-1.noarch.rpm"))
+        self.assertEqual(line.split("|")[3], "abood-appinstall-1.0.0-1.noarch.rpm")
 
     def test_fedora_refuses_release_without_native_rpm(self):
         rc, line, _ = self.resolve(self.RELEASE_JSON, "fedora")

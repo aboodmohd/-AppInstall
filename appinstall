@@ -10,7 +10,7 @@
 set -u
 IFS=$'\n\t'
 
-VERSION="1.10.3"
+VERSION="1.10.4"
 _repair_desktop_launcher() {
   local marker
   marker="$(dirname -- "$(realpath -- "$0")")/install_mode.py"
@@ -50,6 +50,7 @@ Options:
   --container-remove ID  confirm removal of a container package
   --container-launch ID  open a container package
   --dir DIR     AppImage target folder (default: ~/Applications)
+  --fuse-status show AppImage FUSE compatibility (read-only)
   --install-url URL  download and install a package from a direct HTTPS URL
   --yes         bypass installation confirmation (scripts only)
   --nolaunch    suppress the Open prompt after installation
@@ -342,15 +343,37 @@ pick_icon() { # sqroot iconname — echo path of best icon or ""
 }
 
 install_appimage_pkg() {
-  local src=$1 helper entry log
+  local src=$1 helper probe strategy='' reason='' entry log
   local -a options=()
   validate_appimage "$src" || return 1
   helper="$(dirname -- "$(realpath -- "$0")")/appimage_backend.py"
   [ -f "$helper" ] || helper="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/appimage_backend.py"
-  if ! ldconfig -p 2>/dev/null | grep -q 'libfuse.so.2'; then
-    dialog_confirm "FUSE 2 was not detected. Install an extracted launch copy? This needs additional disk space." || return 0
-    options+=(--extract)
+  probe="$(dirname -- "$(realpath -- "$0")")/fuse_probe.py"
+  [ -f "$probe" ] || probe="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/fuse_probe.py"
+  if [ -f "$probe" ]; then
+    strategy=$(python3 "$probe" --strategy "$src" 2>/dev/null) || true
+    reason=$(python3 "$probe" --reason "$src" 2>/dev/null) || true
   fi
+  if [ -z "$strategy" ]; then
+    # A missing or crashed probe must not silently claim FUSE works.
+    if ldconfig -p 2>/dev/null | grep -q 'libfuse.so.2'; then
+      strategy=fuse
+    else
+      strategy=extract
+      reason='FUSE compatibility could not be determined.'
+    fi
+  fi
+  case "${strategy:-fuse}" in
+    extract)
+      dialog_confirm "${reason:-FUSE is unavailable.}
+
+Install an extracted launch copy instead? This uses additional disk space." || return 0
+      options+=(--extract) ;;
+    refuse)
+      error_dialog "This AppImage cannot run here and could not be safely extracted.
+${reason:-Run 'abood-appinstall --fuse-status' for details.}"
+      return 1 ;;
+  esac
   log=$(mktemp) || return 1
   progress_start "Installing $(basename -- "$src") …"
   if ! entry=$(python3 "$helper" "$src" "$INSTALL_DIR" "${options[@]}" 2>"$log"); then
@@ -581,6 +604,12 @@ main() {
         done
         install_url "$url"; exit $? ;;
       --remove)     shift; [ $# -gt 0 ] || { usage >&2; exit 2; }; do_remove "$@"; exit $? ;;
+      --fuse-status)
+        probe="$(dirname -- "$(realpath -- "$0")")/fuse_probe.py"
+        [ -f "$probe" ] || probe="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/fuse_probe.py"
+        [ -f "$probe" ] || { echo 'fuse_probe.py is missing; reinstall AppInstall.' >&2; exit 3; }
+        exec python3 "$probe" --report
+        ;;
       --)           shift; break ;;
       -*)           error_dialog "Unknown option: $1"; exit 2 ;;
       *)            break ;;
