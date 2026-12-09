@@ -114,3 +114,23 @@ existing VM. Until then M1 acceptance is conditional and M4 is blocked.
 - [x] Branch `release/v1.10.4` prepared
 
 No production behavior changes were made in M0.
+
+## Platform policy: CachyOS-first
+
+CachyOS KDE Plasma is the primary development, optimization and
+release-acceptance platform from v1.10.4 onward. Cross-distribution support
+(Debian, Ubuntu, Mint, Fedora, Arch) and native ARM64 remain supported and keep
+their hosted regression gates. Upstream compatibility references and
+requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.md).
+
+## Future release roadmap
+
+- **v1.10.4 (current):** signed releases, trust recovery, production key
+  pinned; final owner acceptance on the physical CachyOS KDE device.
+- **v1.10.5:** performance and footprint pass against the recorded baselines;
+  CachyOS desktop integration polish informed by the owner acceptance results.
+- **Next:** completed desktop acceptance matrix evidence, any Dolphin dispatch
+  root cause confirmed by reproducible evidence, and continued cross-distro and
+  ARM64 gates.
+
+No roadmap item changes v1.10.4 behavior or reopens completed M3 work.
