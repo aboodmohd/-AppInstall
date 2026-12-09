@@ -58,7 +58,7 @@ jobs:
       - name: Install FUSE and SquashFS tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfuse2 squashfs-tools curl file
+          sudo apt-get install -y --no-install-recommends libfuse2 squashfs-tools curl file zsync desktop-file-utils
       - name: Build a trusted type-2 AppImage fixture
         run: |
           set -euo pipefail
@@ -92,6 +92,8 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 ./fixture/FuseFixture.AppImage --flag
           awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
           echo 'PASS: extracted fallback preserved argument and environment'
+      - name: Genuine AppImage update, interruption and failed-update rollback
+        run: bash tools/ci_appimage_update_qualification.sh "$RUNNER_TEMP/appimage-update-lab"
       - name: Independence of FUSE and extracted installations after manager removal
         run: |
           set -euo pipefail
