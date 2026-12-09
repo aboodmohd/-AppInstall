@@ -34,6 +34,76 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
+  owner-fixtures:
+    name: Owner test fixtures (DEB, Flatpak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Build the AppImage and DEB fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools curl dpkg-dev
+          bash tools/owner_test_packages.sh "$RUNNER_TEMP/owner-fixtures"
+      - name: Build a genuine small Flatpak bundle
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+          mkdir -p flatpak
+          printf '#!/bin/sh\nprintf "AppInstall owner probe: %%s\\n" "$*"\n' > flatpak/owner-probe
+          cat > flatpak/io.github.aboodmohd.AppInstallProbe.json <<'JSON'
+          {
+            "id": "io.github.aboodmohd.AppInstallProbe",
+            "runtime": "org.freedesktop.Platform",
+            "runtime-version": "24.08",
+            "sdk": "org.freedesktop.Sdk",
+            "command": "owner-probe",
+            "finish-args": ["--share=network"],
+            "modules": [
+              {
+                "name": "owner-probe",
+                "buildsystem": "simple",
+                "build-commands": ["install -Dm755 owner-probe /app/bin/owner-probe"],
+                "sources": [{"type": "file", "path": "owner-probe"}]
+              }
+            ]
+          }
+          JSON
+          flatpak-builder --user --repo=flatpak/repo --force-clean flatpak/build flatpak/io.github.aboodmohd.AppInstallProbe.json
+          flatpak build-bundle flatpak/repo "$RUNNER_TEMP/owner-fixtures/io.github.aboodmohd.AppInstallProbe.flatpak" io.github.aboodmohd.AppInstallProbe
+          ls -lh "$RUNNER_TEMP/owner-fixtures"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-test-fixtures
+          path: ${{ runner.temp }}/owner-fixtures/
+          if-no-files-found: error
+
+  owner-fixtures-rpm:
+    name: Owner test fixture (RPM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: fedora:44
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Build the RPM fixture
+        run: |
+          set -euo pipefail
+          dnf -y install rpm-build tar gzip
+          bash tools/owner_test_packages.sh /tmp/owner-rpm
+          mkdir -p owner-rpm
+          find /tmp/owner-rpm -name '*.rpm' -exec cp {} owner-rpm/ \;
+          ls -lh owner-rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-test-fixture-rpm
+          path: owner-rpm/*.rpm
+          if-no-files-found: error
+
   fuse-degraded:
     name: FUSE unavailable, inaccessible and FUSE3-only runtime matrix
     runs-on: ubuntu-latest

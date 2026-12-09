@@ -2,7 +2,9 @@
 # Build tiny, inert AppInstall test packages. Installs nothing.
 # Only writes inside the given output directory (default under /tmp).
 set -euo pipefail
-[[ $EUID -ne 0 ]] || { echo 'Run as your regular desktop user, not root.' >&2; exit 2; }
+if [[ $EUID -eq 0 && "${GITHUB_ACTIONS:-}" != true ]]; then
+  echo 'Run as your regular desktop user, not root.' >&2; exit 2
+fi
 out="${1:-/tmp/appinstall-owner-test}"
 mkdir -p -- "$out"
 out="$(realpath -- "$out")"
@@ -13,7 +15,40 @@ esac
 name=appinstall-owner-probe
 version=1.0
 icon="$out/probe.png"
-printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAFElEQVR4nGP8z8Dwn4EIwESMolEDAQBKvwH/8m2zGQAAAABJRU5ErkJggg==' | base64 -d > "$icon"
+printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg==' | base64 -d > "$icon"
+
+# Decode the fixture independently (PNG chunks, CRCs and the IDAT stream)
+# before handing it to AppInstall. A fallback icon must never hide a bad fixture.
+validate_png() { # file
+  python3 - "$1" <<'VALIDATE'
+import struct, sys, zlib
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+if data[:8] != b'\x89PNG\r\n\x1a\n':
+    raise SystemExit('fixture PNG has an invalid signature')
+position, chunks = 8, {}
+while position < len(data):
+    length = struct.unpack('>I', data[position:position + 4])[0]
+    kind = data[position + 4:position + 8]
+    payload = data[position + 8:position + 8 + length]
+    crc = struct.unpack('>I', data[position + 8 + length:position + 12 + length])[0]
+    if zlib.crc32(kind + payload) & 0xffffffff != crc:
+        raise SystemExit('fixture PNG has a bad CRC in ' + kind.decode())
+    chunks[kind] = chunks.get(kind, b'') + payload
+    position += 12 + length
+header = chunks.get(b'IHDR', b'')
+if len(header) != 13:
+    raise SystemExit('fixture PNG has no valid IHDR')
+width, height, depth, color = struct.unpack('>IIBB', header[:10])
+if (width, height, depth, color) != (16, 16, 8, 2):
+    raise SystemExit('fixture PNG has unexpected dimensions or color type')
+raw = zlib.decompress(chunks.get(b'IDAT', b''))
+if len(raw) != height * (width * 3 + 1):
+    raise SystemExit('fixture PNG IDAT does not decode to the declared image')
+print('fixture PNG decoded:', width, 'x', height)
+VALIDATE
+}
+validate_png "$icon"
 report=()
 
 # --- AppImage ---------------------------------------------------------------

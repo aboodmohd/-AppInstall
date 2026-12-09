@@ -30,3 +30,19 @@ M4_OWNER_ACCEPTANCE.md. ARM64 FUSE is qualified on the native ARM64 runner.
 The owner performs the desktop matrix on their own CachyOS KDE device. The exact, approval-gated procedure is in
 [M4_OWNER_ACCEPTANCE.md](M4_OWNER_ACCEPTANCE.md); no virtualization tooling is
 installed. Destructive recovery tests stay in disposable hosted environments.
+
+## Owner physical acceptance results (CachyOS KDE Wayland)
+
+| Item | Result | Detail |
+|---|---|---|
+| GUI launch | PASS | 7/7 checks |
+| AppImage installation | PASS | Installed through the candidate |
+| Application name, destination, metadata | PASS | Correct |
+| Standalone launcher invocation | PASS | Exit code 0 |
+| My Apps inventory recognition | PASS | Recognized |
+| Existing native v1.10.3 installation | PASS | Remains intact |
+| Fixture icon rendering | PASS with fixture defect | The provided test PNG was invalid; AppInstall preserved the bytes and QML showed a fallback without crashing. The fixture is fixed and validated. |
+| DEB, RPM, Flatpak installation | NOT TESTED | Fixtures are built in hosted CI for the owner to download. |
+| Fractional scaling, Breeze Light/Dark, suspend/resume, logout/login, reboot | NOT TESTED | Owner-performed, one at a time. |
+
+Owner-recorded icon SHA-256 (original and installed): `f35700699c46d2c1cd265da9a2b58ca98b93da4f490b8cd8ada7d49696986559` (byte-identical).

@@ -135,7 +135,9 @@ requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.
   owner-operated physical desktop matrix.
 - **v1.10.5:** performance and footprint pass against the recorded baselines
   (CLI 0.006-0.026 s / 12.3 MiB peak; offscreen QML smoke 1.1-2.8 s /
-  145-148 MiB peak, ~146 MiB idle; portable archive ~312 KB).
+  145-148 MiB peak, ~146 MiB idle; portable archive ~312 KB), plus improved
+  malformed application-icon validation: independently decode supplied images,
+  never trust an icon blindly, and keep showing a fallback without crashing.
 - **v1.11.0 (recovery):** recovery and lifecycle hardening across interrupted
   installs, updates and uninstalls, building on the M3 trust recovery work.
 - **v1.12.0 (Universal Format Expansion):** wider package-format support
