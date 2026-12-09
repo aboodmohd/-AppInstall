@@ -36,6 +36,62 @@ jobs:
             tests.test_native.NativeTests \
             tests.test_containers.ContainerTests.test_arm64_host_accepts_only_arm64_packages
 
+  fuse:
+    name: Genuine FUSE execution and extracted fallback on native ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install FUSE and SquashFS tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2t64 squashfs-tools curl file
+      - name: Report FUSE environment
+        run: |
+          set -euo pipefail
+          uname -m
+          ls -l /dev/fuse || echo 'FUSE: /dev/fuse is absent'
+          command -v fusermount || echo 'FUSE: fusermount is absent'
+      - name: Build a trusted type-2 AppImage fixture
+        run: |
+          set -euo pipefail
+          mkdir -p fixture/AppDir
+          printf '[Desktop Entry]\nType=Application\nName=FuseFixture\nExec=AppRun --flag\n' \
+            > fixture/AppDir/fixture.desktop
+          cat > fixture/AppDir/AppRun <<'SH'
+          #!/bin/sh
+          printf '%s|%s|%s|%s\n' "$*" "$PWD" "${APPDIR:-}" "${APPIMAGE:-}" >> "$MARK_LOG"
+          SH
+          chmod +x fixture/AppDir/AppRun
+          mksquashfs fixture/AppDir fixture/payload.squashfs -noappend -no-progress
+          curl -fsSL --retry 3 -o fixture/runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+          echo '9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900  fixture/runtime' | sha256sum -c -
+          cat fixture/runtime fixture/payload.squashfs > fixture/FuseFixture.AppImage
+          chmod +x fixture/FuseFixture.AppImage
+      - name: Qualify mounted execution versus extracted fallback
+        run: |
+          set -euo pipefail
+          export MARK_LOG="$PWD/marker.log"
+          strategy="$(python3 fuse_probe.py --strategy fixture/FuseFixture.AppImage)"
+          echo "probe strategy: $strategy"
+          if [ "$strategy" = fuse ]; then
+            : > "$MARK_LOG"
+            ./fixture/FuseFixture.AppImage --flag
+            awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+            echo 'PASS: genuine mounted FUSE execution on native ARM64'
+          else
+            echo "FUSE UNAVAILABLE on this runner: probe strategy=$strategy"
+            ls -l /dev/fuse || true
+            command -v fusermount || true
+          fi
+          : > "$MARK_LOG"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./fixture/FuseFixture.AppImage --flag
+          awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+          echo 'PASS: extracted fallback preserved argument and environment'
+
   portable:
     name: Portable install, QML, update and uninstall (ARM64)
     runs-on: ubuntu-24.04-arm
