@@ -13,8 +13,37 @@ commit.
 - Disposable signing keys and test trust state are **isolated** from production.
   Never sign a temporary test release with your production key.
 - Never install a portable candidate over an existing native package.
-- Keep at least 3 GiB free; this device has ~9.3 GiB free.
+- Keep at least 3 GiB free at all times.
 - No step runs without your explicit approval.
+
+## Backend isolation reality
+
+Changing `HOME` and `XDG_*` for one process is **not** enough to isolate
+Podman, Distrobox, Flatpak or the KDE session:
+
+- Podman keeps storage in `~/.local/share/containers`, configuration in
+  `~/.config/containers`, sockets in `$XDG_RUNTIME_DIR` and talks to the
+  systemd user manager over the session D-Bus.
+- Distrobox wraps Podman and keeps its own data under `~/.local/share`.
+- Flatpak uses system and user installations and asks over the session D-Bus
+  and portals; `XDG_DATA_HOME` alone does not redirect them.
+- Dolphin, KRunner and the taskbar belong to the running KDE session and read
+  that session's real XDG directories and D-Bus.
+
+So environment-variable isolation covers AppInstall's own file state and
+trust state, but not real container or desktop integration. For those, the
+options are a **separate test user account** (only with your approval) or
+accepting that the integration test touches the real session. Verify what is
+actually in use:
+
+```bash
+podman info --format 'graphRoot={{.Store.GraphRoot}} runRoot={{.Store.RunRoot}}'
+flatpak --installations
+echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+loginctl show-user "$USER" -p State -p Display -p SessionType
+```
+
+Record: graphRoot ______ runRoot ______ flatpak installs ______ session ______
 
 ## Step 0 — Detect the existing installation
 
@@ -27,11 +56,10 @@ command -v rpm >/dev/null && rpm -q abood-appinstall; true
 
 Result: ______________________ (native / portable / none)
 
-- **Native package present:** use the isolated test profile below for the
-  candidate. Do not run `install-user.sh` against your real home.
-- **Portable present:** the candidate must not replace it during testing; use
-  the isolated profile.
-- **None:** the isolated profile is still recommended for the signed tests.
+- **Native package present:** do not run `install-user.sh` against your real
+  home. Use the isolated profile below.
+- **Portable present:** do not replace it during testing; use the isolated profile.
+- **None:** the isolated profile is still recommended for the candidate.
 
 ## Step 1 — Backup with verification
 
@@ -48,8 +76,8 @@ printf 'backing up:\n'; printf '  %s\n' "${paths[@]}"
 tar -C "$HOME" -czf "$backup/user-state.tar.gz" "${paths[@]}"
 ```
 
-The command must exit 0. A missing optional path is skipped explicitly above;
-a tar failure stops the procedure. Verify the archive:
+The command must exit 0. Missing optional paths are skipped explicitly above;
+a tar failure stops the procedure. Verify:
 
 ```bash
 tar -tzf "$backup/user-state.tar.gz" >/dev/null && echo 'archive readable'
@@ -62,23 +90,34 @@ Every listed path must appear; no `MISSING` line is allowed.
 ## Step 2 — Disk, memory and temperature baseline
 
 ```bash
+require_space() { # path
+  local avail
+  avail=$(df --output=avail -k "$1" | tail -1)
+  if (( avail < 3145728 )); then
+    echo "STOP: less than 3 GiB free on $1 ($((avail/1024)) MiB)"
+    return 1
+  fi
+  echo "space ok on $1: $((avail/1024)) MiB free"
+}
+declare -f require_space > /tmp/appinstall-require-space.sh
+require_space "$HOME"; require_space "${TMPDIR:-/tmp}"
 df -h / /home; free -h; podman system df 2>/dev/null; sensors 2>/dev/null | head; uptime
 ```
 
-Record free disk, container storage, idle load and temperature:
+Record: free ______ podman storage ______ load ______ temp ______
 
-```text
-free: ______  podman storage: ______  load: ______  temp: ______
-```
+Run `require_space "$HOME"` before every later operation that writes files.
 
 ## Step 3 — Exact-commit candidate
 
 ```bash
-git clone --branch release/v1.10.4 https://github.com/aboodmohd/-AppInstall /tmp/appinstall-candidate
-cd /tmp/appinstall-candidate
-git rev-parse HEAD                    # must equal the approved commit
-bash tools/build_portable.sh /tmp/appinstall-candidate/dist
-sha256sum /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz
+source /tmp/appinstall-require-space.sh
+require_space "${TMPDIR:-/tmp}"
+candidate=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-candidate.XXXXXX"); chmod 700 "$candidate"
+git clone --branch release/v1.10.4 https://github.com/aboodmohd/-AppInstall "$candidate/repo"
+git -C "$candidate/repo" rev-parse HEAD          # must equal the approved commit
+bash "$candidate/repo/tools/build_portable.sh" "$candidate/dist"
+sha256sum "$candidate"/dist/appinstall-1.10.4-portable.tar.gz
 ```
 
 Approved commit: ______________________  Archive SHA-256: ______________________
@@ -88,24 +127,28 @@ Approved commit: ______________________  Archive SHA-256: ______________________
 ## Step 4 — Isolated candidate profile (no production trust changes)
 
 ```bash
-test_home=/tmp/appinstall-owner-test; rm -rf "$test_home"; mkdir -m700 "$test_home"
-mkdir -p /tmp/appinstall-candidate/extracted
-tar -xzf /tmp/appinstall-candidate/dist/appinstall-1.10.4-portable.tar.gz -C /tmp/appinstall-candidate/extracted
-cd /tmp/appinstall-candidate/extracted/appinstall-1.10.4
+source /tmp/appinstall-require-space.sh
+require_space "${TMPDIR:-/tmp}"
+test_home=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-owner-test.XXXXXX"); chmod 700 "$test_home"
+echo "$test_home" > /tmp/appinstall-test-home.path
+mkdir -p "$candidate/extracted"
+tar -xzf "$candidate/dist/appinstall-1.10.4-portable.tar.gz" -C "$candidate/extracted"
+cd "$candidate/extracted/appinstall-1.10.4"
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state XDG_CACHE_HOME=$test_home/cache \
 bash ./install-user.sh
 ```
 
 The isolated profile cannot shadow your native package: its `~/.local/bin` is
-under `/tmp`, not in your `PATH`. If the installer warns about an existing
-native package, continue only inside this isolated profile.
+under a temporary directory, not in your `PATH`. If the installer warns about
+an existing native package, continue only inside this isolated profile.
 
 This is a manual source install: it is not authenticated and records no trust
 floor. Production state is untouched. Confirm:
 
 ```bash
-ls "$test_home/state/appinstall" 2>/dev/null || echo 'no production trust state touched'
+test_home=$(cat /tmp/appinstall-test-home.path)
+ls "$test_home/state/appinstall" 2>/dev/null || echo 'no trust state created'
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --version
 ```
@@ -115,64 +158,91 @@ Expected: `appinstall 1.10.4`.
 Do **not** test signed updates on this device: the candidate trusts only your
 production key, and you must not sign temporary test releases with it. Signed
 update, interruption and rollback evidence comes from the hosted disposable
-runs (`Genuine FUSE execution and extracted fallback`, `Desktop upgrade`,
-portable lifecycle jobs).
+runs.
 
 ## Step 5 — Tiny trusted test packages
 
 ```bash
-mkdir -p /tmp/appinstall-owner-test
-bash tools/owner_test_packages.sh /tmp/appinstall-owner-test
-du -sh /tmp/appinstall-owner-test
-df -h /tmp
+source /tmp/appinstall-require-space.sh
+require_space "${TMPDIR:-/tmp}"
+packages=$(mktemp -d "${TMPDIR:-/tmp}/appinstall-owner-packages.XXXXXX"); chmod 700 "$packages"
+echo "$packages" > /tmp/appinstall-packages.path
+bash tools/owner_test_packages.sh "$packages"
+du -sh "$packages"; df -h "${TMPDIR:-/tmp}"
 ```
 
-The script installs nothing and reports `NOT TESTED` for any missing host tool
+The script installs nothing and reports `NOT TESTED` for missing host tools
 (for example `rpmbuild`). Test one format per step, verifying name, icon,
-destination, launcher, update check and uninstall before the next. Use the
-isolated profile:
+destination, launcher, update check and uninstall before the next:
 
 ```bash
+test_home=$(cat /tmp/appinstall-test-home.path); packages=$(cat /tmp/appinstall-packages.path)
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
-XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" /tmp/appinstall-owner-test/<package>
+XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" "$packages/<package>"
 ```
 
-For DEB/RPM the container backend needs Podman and storage. Check first:
+Before any DEB/RPM container test:
 
 ```bash
-podman system df 2>/dev/null; df -h /home
+require_space "$HOME"; podman system df 2>/dev/null
 ```
 
-If less than 2 GiB would remain free, skip the container formats and record
-**NOT TESTED (insufficient disk)**. Flatpak real installation is skipped unless
+If less than 3 GiB would remain free, skip the container formats and record
+**NOT TESTED (insufficient disk)**. Real Flatpak installation is skipped unless
 a runtime is already installed; the local `.flatpak` preview is used instead.
 
-## Step 6 — Desktop integration
+## Step 6 — Desktop integration against v1.10.4
 
-Use your existing installation for the session-wide surfaces:
+Integration must run against the candidate, not your existing stable install.
+The candidate lives in the isolated profile, so its desktop entry is not in the
+session's XDG directories. With your explicit approval, register it temporarily:
+
+```bash
+test_home=$(cat /tmp/appinstall-test-home.path)
+apps=~/.local/share/applications; entry=$apps/io.github.aboodmohd.AppInstall.desktop
+mkdir -p ~/appinstall-m4-backup-$(date +%Y%m%d-%H%M)
+backup=$(ls -d ~/appinstall-m4-backup-* | tail -1)
+cp -a "$entry" "$backup/" 2>/dev/null || true
+cp -a ~/.config/mimeapps.list "$backup/" 2>/dev/null || true
+sed "s#^Exec=.*#Exec=$test_home/.local/bin/abood-appinstall %F#" \
+  "$test_home/data/applications/io.github.aboodmohd.AppInstall.desktop" > "$entry"
+update-desktop-database "$apps"; kbuildsycoca6 --noincremental 2>/dev/null || true
+grep -m1 '^Exec=' "$entry"; "$test_home/.local/bin/abood-appinstall" --version
+```
+
+The printed `Exec` must point into the temporary profile and the version must
+be 1.10.4. Then test one surface at a time:
 
 | Surface | One action | Result |
 |---|---|---|
 | Dolphin | Right-click a fixture → Open With → AppInstall | |
-| KRunner | Open KRunner, type AppInstall, launch it | |
-| Taskbar | Open the manager and check window grouping | |
-| Desktop menu | Launch AppInstall from the application menu | |
+| KRunner | Type AppInstall and launch it | |
+| Taskbar | Check window grouping while the manager runs | |
+| Desktop menu | Launch AppInstall from the menu | |
 
-Optionally, with your approval, add the candidate's desktop entry temporarily to
-your real profile, test it, then remove it and restore `mimeapps.list` from the
-backup.
+Restore immediately afterwards:
+
+```bash
+backup=$(ls -d ~/appinstall-m4-backup-* | tail -1)
+cp -a "$backup/io.github.aboodmohd.AppInstall.desktop" ~/.local/share/applications/ 2>/dev/null || \
+  rm -f ~/.local/share/applications/io.github.aboodmohd.AppInstall.desktop
+cp -a "$backup/mimeapps.list" ~/.config/mimeapps.list 2>/dev/null || true
+update-desktop-database ~/.local/share/applications; kbuildsycoca6 --noincremental 2>/dev/null || true
+```
 
 ## Step 7 — Bounded, Wayland-compatible measurements
 
-No `xdotool`: it is X11-only and unbounded. Measure time to a steady RSS state:
+No `xdotool`: it is X11-only and unbounded. Window readiness and RSS
+stabilization are recorded **separately**:
 
 ```bash
-test_home=/tmp/appinstall-owner-test
+test_home=$(cat /tmp/appinstall-test-home.path)
 start=$(date +%s%N)
 HOME=$test_home XDG_DATA_HOME=$test_home/data XDG_CONFIG_HOME=$test_home/config \
 XDG_STATE_HOME=$test_home/state "$test_home/.local/bin/abood-appinstall" --manage \
   >/tmp/owner-manage.log 2>&1 &
 pid=$!
+echo "start watch: $(date +%T)  (note the second the window appears)"
 last=0; stable=0; deadline=$((SECONDS + 60))
 while (( SECONDS < deadline )); do
   rss=$(awk '/VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null) || break
@@ -182,22 +252,36 @@ while (( SECONDS < deadline )); do
   (( stable >= 5 )) && break
   sleep 0.2
 done
-echo "startup to steady state: $(( ($(date +%s%N) - start) / 1000000 )) ms, RSS ${last} kB"
+echo "RSS stabilized: $(( ($(date +%s%N) - start) / 1000000 )) ms, RSS ${last} kB"
+echo "window appeared at (owner-observed): __________"
 sleep 10
 ps -o pid,rss,%cpu,nlwp,cmd -p "$pid"
 sensors 2>/dev/null | grep -iE 'edge|tctl|Tdie'
 kill "$pid"
 ```
 
-Bounded at 60 s, works on Wayland, and reports steady-state RSS. Record
-startup ms, idle RSS, idle CPU %, and peak temperature. Also measure one CLI run:
+- `RSS stabilized` is automated and bounded; it does **not** prove the window
+  is ready.
+- Window readiness is the owner-observed time you write down, which works on
+  Wayland.
+- If `kdotool` is already installed, `kdotool search --name AppInstall` can
+  confirm the window; do not install it for this test.
+
+Scripted QML readiness (offscreen, prints a load marker):
+
+```bash
+cd "$candidate/extracted/appinstall-1.10.4"
+QT_QPA_PLATFORM=offscreen timeout 60s python3 manager_qml.py --smoke
+```
+
+Also measure one CLI run:
 
 ```bash
 time "$test_home/.local/bin/abood-appinstall" --version
 ```
 
 For installation speed, time one tiny-package install from the UI with a
-stopwatch and record it: ______ s.
+stopwatch: ______ s.
 
 ## Step 8 — Owner-only session tests
 
@@ -210,9 +294,17 @@ Perform personally, one at a time, recording each result:
 ## Step 9 — Restoration
 
 ```bash
-rm -rf /tmp/appinstall-owner-test /tmp/appinstall-candidate
+test_home=$(cat /tmp/appinstall-test-home.path 2>/dev/null || true)
+packages=$(cat /tmp/appinstall-packages.path 2>/dev/null || true)
+[ -n "${test_home:-}" ] && HOME=$test_home XDG_DATA_HOME=$test_home/data \
+  XDG_CONFIG_HOME=$test_home/config XDG_STATE_HOME=$test_home/state \
+  "$test_home/.local/bin/abood-appinstall-uninstall"
+for dir in "${test_home:-}" "${packages:-}" "${candidate:-}"; do
+  [ -n "$dir" ] && [ "$dir" != "/" ] && rm -rf -- "$dir"
+done
+rm -f /tmp/appinstall-test-home.path /tmp/appinstall-packages.path /tmp/appinstall-require-space.sh
 # Only if something in your real profile changed:
-tar -C "$HOME" -xzf "$HOME/appinstall-m4-backup-<stamp>/user-state.tar.gz"
+# tar -C "$HOME" -xzf "$HOME/appinstall-m4-backup-<stamp>/user-state.tar.gz"
 ```
 
 Your native package, managed applications, launchers, icons, registries, MIME
@@ -224,6 +316,7 @@ delete files to "reset" an installation.
 | Area | Result | Notes |
 |---|---|---|
 | Existing installation detected | | |
+| Backend isolation verified | | |
 | Backup verified | | |
 | Candidate commit and checksum | | |
 | Isolated profile install and version | | |
@@ -231,8 +324,8 @@ delete files to "reset" an installation.
 | Flatpak preview | | |
 | DEB fixture lifecycle | | |
 | RPM fixture lifecycle | | |
-| Dolphin / KRunner / taskbar / menu | | |
-| Interactive startup / idle RAM / CPU / temperature | | |
+| Dolphin / KRunner / taskbar / menu (v1.10.4) | | |
+| RSS stabilization / window readiness / idle RAM / CPU / temperature | | |
 | Theme and scaling | | |
 | Logout / reboot / suspend | | |
 | Disk usage after testing | | |

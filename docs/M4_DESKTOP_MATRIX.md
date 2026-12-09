@@ -1,7 +1,7 @@
 # M4 desktop compatibility matrix
 
 Status classifications: **PASS** (automated, genuine evidence), **FAIL**, or
-**NOT TESTED** (requires a disposable VM, ARM64 hardware, or owner judgment).
+**NOT TESTED** (requires the owner's physical desktop session or owner judgment).
 Nothing here substitutes mocks for runtime evidence.
 
 | Item | Environment | Status | Evidence |
@@ -14,20 +14,19 @@ Nothing here substitutes mocks for runtime evidence.
 | Genuine FUSE execution and extracted fallback | Hosted x86_64 | PASS | `Genuine FUSE execution and extracted fallback` |
 | FUSE unavailable/inaccessible/FUSE3-only matrix | Hosted x86_64 | PASS | `FUSE unavailable, inaccessible and FUSE3-only runtime matrix` |
 | ARM64 FUSE qualification | Native ARM64 runner | PASS | `Genuine FUSE execution and extracted fallback on native ARM64`: probe strategy `fuse`, mounted execution passed, extracted fallback passed. |
-| Fractional scaling 100/125/150/200 % | Disposable KDE VM | NOT TESTED | Requires a disposable VM; cannot be inferred from headless runs. |
-| Breeze Light and Dark visual matrix | Disposable KDE VM | NOT TESTED | Contrast is unit-tested; the visual matrix requires a VM. |
-| Suspend/resume | Disposable KDE VM | NOT TESTED | Requires a VM with suspend support. |
-| Logout/login | Disposable KDE VM | NOT TESTED | Requires a full session. |
-| Reboot persistence | Disposable KDE VM | NOT TESTED | Requires a VM reboot. |
+| Fractional scaling 100/125/150/200 % | Owner physical desktop | NOT TESTED | Owner-performed; cannot be inferred from headless runs. |
+| Breeze Light and Dark visual matrix | Owner physical desktop | NOT TESTED | Contrast is unit-tested; the visual matrix is owner-performed. |
+| Suspend/resume | Owner physical desktop | NOT TESTED | Owner-performed. |
+| Logout/login | Owner physical desktop | NOT TESTED | Owner-performed. |
+| Reboot persistence | Owner physical desktop | NOT TESTED | Owner-performed. |
 | Destructive transaction recovery and rollback | Hosted x86_64 | PASS | `real-filesystem-recovery`; native upgrade/rollback jobs; portable lifecycle |
 
-The VM-only rows are the mandatory M4 items carried forward from M1 and remain
-blocked until the owner provides a disposable CachyOS KDE VM or approves
-virtualization tooling. ARM64 FUSE is qualified on the native ARM64 runner.
+The owner-performed rows are the mandatory M4 items carried forward from M1.
+They are performed on the physical CachyOS KDE device using the procedure in
+M4_OWNER_ACCEPTANCE.md. ARM64 FUSE is qualified on the native ARM64 runner.
 
 ## Physical CachyOS KDE device acceptance (owner-operated)
 
-The owner performs the desktop matrix on their own CachyOS KDE device instead
-of a VM. The exact, approval-gated procedure is in
+The owner performs the desktop matrix on their own CachyOS KDE device. The exact, approval-gated procedure is in
 [M4_OWNER_ACCEPTANCE.md](M4_OWNER_ACCEPTANCE.md); no virtualization tooling is
 installed. Destructive recovery tests stay in disposable hosted environments.

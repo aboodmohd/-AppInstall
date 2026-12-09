@@ -136,9 +136,14 @@ requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.
 - **v1.10.5:** performance and footprint pass against the recorded baselines
   (CLI 0.006-0.026 s / 12.3 MiB peak; offscreen QML smoke 1.1-2.8 s /
   145-148 MiB peak, ~146 MiB idle; portable archive ~312 KB).
-- **v1.11:** CachyOS-first desktop integration polish (Dolphin, KRunner, menu,
-  taskbar) informed by the owner acceptance results, with CachyOS KDE as the
-  primary acceptance platform.
+- **v1.11.0 (recovery):** recovery and lifecycle hardening across interrupted
+  installs, updates and uninstalls, building on the M3 trust recovery work.
+- **v1.12.0 (Universal Format Expansion):** wider package-format support
+  without weakening the verification or ownership boundaries.
+- **v2.0.0 (Universal Linux Installer):** the distribution-neutral installer
+  vision, with CachyOS KDE as the primary acceptance platform.
+- **Near term:** CachyOS-first desktop integration polish (Dolphin, KRunner,
+  menu, taskbar) informed by the owner acceptance results.
 - **Ongoing gates:** Debian 13, Ubuntu 24.04/26.04, Mint 22, Fedora 44, Arch
   and native ARM64 workflows stay required for every release.
 - **Investigation:** Dolphin MIME dispatch remains intermittent and
