@@ -97,6 +97,7 @@ update old.AppImage
 printf 'after standard update: '; run_image ./old.AppImage
 grep -q '^v2$' <(run_image ./old.AppImage) && echo 'PASS: standard AppImage update applied'
 
+rm -f old.AppImage
 cp v1.AppImage old.AppImage
 echo 'FAILED-UPDATE: stopping the local server'
 kill "$(cat /tmp/appinstall-zsync-server.pid)"; sleep 1
