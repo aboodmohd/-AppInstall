@@ -5,8 +5,24 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 # Signed fresh-install trust. The production public key is installed by the
 # owner after approval; empty means "not configured" and verification refuses.
 # There is no environment or configuration bypass.
-RELEASE_FINGERPRINT=''
-RELEASE_PUBLIC_KEY=''
+RELEASE_FINGERPRINT='CD608392ABEF4574601F4F49C0DB2D1FC75C80DE'
+RELEASE_PUBLIC_KEY='-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxkfaRYJKwYBBAHaRw8BAQdA5KoVfGcG/XnVLPbLiXhxYCxv84d4KJ+Y6EG6
+scMt8AO0JkFwcEluc3RhbGwgUmVsZWFzZSA8cmVsZWFzZUBsb2NhbGhvc3Q+iJAE
+ExYKADgWIQTNYIOSq+9FdGAfT0nA2y0fx1yA3gUCaxkfaQIbAQULCQgHAgYVCgkI
+CwIEFgIDAQIeAQIXgAAKCRDA2y0fx1yA3uj/AQCleAZ/3kXImTPdvM8pO278sPWK
+6/9aQyMiMZL9NgDrVwD+ITAPDOZh9hZFXuyH0heEHJK8kFnyuPMdOCcuIlb7HgW4
+MwRrGSArFgkrBgEEAdpHDwEBB0BaAl8CJ3D/fc0//XQWA81vieXE9xsQ6junaiFJ
+ETv9pYj1BBgWCgAmFiEEzWCDkqvvRXRgH09JwNstH8dcgN4FAmsZICsCGwIFCQPC
+ZwAAgQkQwNstH8dcgN52IAQZFgoAHRYhBIdarCr/q6H97ebNXIrUqrNS43OWBQJr
+GSArAAoJEIrUqrNS43OW4GUBAOtuD1yWt3IEP0Ijhp7MnGhJyTQh1df7/CrqK/8Y
+4OQjAQDNm3xzwRBESrbX3tvfRQocE0E2o7G81GSPdGkLXnarAJJvAQDx4fROLfJS
+WTdjmlDaGIhICUYuLbuvsxoS2xsUBslYBAD/TQ5xMwdHieiVg76wnXs3iLoze+XB
+E/9UidNymCpknQ4=
+=2wRr
+-----END PGP PUBLIC KEY BLOCK-----
+'
 
 manifest='' signature='' archive='' next_signature=''
 while [ $# -gt 0 ]; do

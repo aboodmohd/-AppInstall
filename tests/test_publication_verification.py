@@ -117,8 +117,10 @@ class OwnerTagTests(unittest.TestCase):
                 'v1.0.0', self.repo, self.fingerprint, public), self.fingerprint)
             with self.assertRaisesRegex(ValueError, 'not the authorized owner key'):
                 owner.verify_owner_tag('v1.0.0', self.repo, 'F' * 40, public)
-            with self.assertRaisesRegex(ValueError, 'public key'):
-                owner.verify_owner_tag('v1.0.0', self.repo, self.fingerprint)
+            with patch.object(owner.release_manifest, 'PUBLIC_KEY', ''), \
+                 patch.object(owner.release_manifest, 'KEY_FINGERPRINT', ''):
+                with self.assertRaisesRegex(ValueError, 'public key'):
+                    owner.verify_owner_tag('v1.0.0', self.repo, self.fingerprint)
 
     def test_unsigned_tag_is_refused(self):
         public = subprocess.run(['gpg', '--armor', '--export', self.fingerprint],

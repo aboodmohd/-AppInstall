@@ -89,12 +89,29 @@ def substitute_installer(source, destination, fingerprint, public_key):
     if source.resolve() == destination.resolve():
         raise ValueError('Refusing to substitute the trust anchor in place.')
     text = source.read_text()
-    if "RELEASE_FINGERPRINT=''" not in text or "RELEASE_PUBLIC_KEY=''" not in text:
-        raise ValueError('Installer has no empty trust anchor to substitute.')
     if 'PRIVATE KEY BLOCK' in public_key:
         raise ValueError('Refusing to embed a private key.')
-    text = text.replace("RELEASE_FINGERPRINT=''", "RELEASE_FINGERPRINT='" + fingerprint + "'", 1)
-    text = text.replace("RELEASE_PUBLIC_KEY=''", "RELEASE_PUBLIC_KEY='" + public_key + "'", 1)
+    anchor = re.compile(
+        r"(RELEASE_FINGERPRINT|KEY_FINGERPRINT)\s*=\s*[^\n]*"
+        r"|(RELEASE_PUBLIC_KEY)\s*=\s*'[^']*'"
+        r"|(PUBLIC_KEY)\s*=\s*\"\"\".*?\"\"\"", re.DOTALL)
+    matches = anchor.findall(text)
+    if len(matches) != 2:
+        raise ValueError('Installer has no replaceable trust anchor pair.')
+    text, fingerprint_count = re.subn(
+        r"(RELEASE_FINGERPRINT|KEY_FINGERPRINT)\s*=\s*[^\n]*",
+        lambda match: match.group(1) + "='" + fingerprint + "'", text, count=1)
+    if fingerprint_count != 1:
+        raise ValueError('Could not substitute the fingerprint anchor.')
+    if "RELEASE_PUBLIC_KEY" in text:
+        text = re.sub(r"RELEASE_PUBLIC_KEY\s*=\s*'[^']*'",
+                      lambda _: "RELEASE_PUBLIC_KEY='" + public_key + "'", text, count=1)
+    else:
+        text = re.sub(r'PUBLIC_KEY\s*=\s*\"\"\".*?\"\"\"',
+                      lambda _: 'PUBLIC_KEY = """' + public_key + '"""', text, count=1,
+                      flags=re.DOTALL)
+    if fingerprint not in text or public_key not in text:
+        raise ValueError('Trust anchor substitution did not apply.')
     destination.write_text(text)
     return destination
 

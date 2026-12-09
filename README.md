@@ -166,6 +166,9 @@ bash ./install-user.sh \
 ~/.local/bin/abood-appinstall --manage
 ```
 
+The pinned release public key fingerprint is
+`CD608392ABEF4574601F4F49C0DB2D1FC75C80DE`; confirm it independently.
+
 `install-user.sh` verifies the signature over the exact manifest bytes with
 the pinned release key, checks the archive's name, size and SHA-256, and
 records the verified release sequence only after the source installation

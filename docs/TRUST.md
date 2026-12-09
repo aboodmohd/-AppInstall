@@ -12,9 +12,13 @@ Every signed release publishes four artifacts plus:
 - `SHA256SUMS` — compatibility checksum manifest
 - optional `appinstall-release.json.next.asc` — second signature for a key transition
 
-No production fingerprint is pinned in this source tree yet. Until the owner
-publishes the verified fingerprint and public key, every installer and updater
-refuses to accept a release.
+The production release-key fingerprint is
+
+```text
+CD608392ABEF4574601F4F49C0DB2D1FC75C80DE
+```
+
+Confirm it through an independent channel before trusting any download.
 
 The installer and updater verify the signature before parsing the manifest,
 then verify artifact sizes, hashes, package identity and release sequence. A

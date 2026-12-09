@@ -29,13 +29,9 @@ class EmbeddedVerifierParityTests(unittest.TestCase):
         cls.home = cls.root / 'gnupg'
         cls.fingerprint, cls.public = generate_key(
             cls.home, 'Installer Parity <parity@example.invalid>')
-        cls.script = cls.root / 'install.sh'
-        text = (ROOT / 'install.sh').read_text()
-        text = text.replace("RELEASE_FINGERPRINT=''",
-                            "RELEASE_FINGERPRINT='" + cls.fingerprint + "'", 1)
-        text = text.replace("RELEASE_PUBLIC_KEY=''",
-                            "RELEASE_PUBLIC_KEY='" + cls.public + "'", 1)
-        cls.script.write_text(text)
+        from tools.signed_release_fixture import substitute_installer
+        cls.script = substitute_installer(
+            ROOT / 'install.sh', cls.root / 'install.sh', cls.fingerprint, cls.public)
 
     @classmethod
     def tearDownClass(cls):

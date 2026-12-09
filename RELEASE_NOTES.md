@@ -5,6 +5,10 @@ AppInstall's own installs and updates authenticate a signed release manifest
 before anything is installed, and makes interrupted trust recording recoverable
 without ever weakening the anti-replay floor.
 
+- The production release public key is pinned in every verifier. Its primary
+  fingerprint is `CD608392ABEF4574601F4F49C0DB2D1FC75C80DE` (Ed25519 signing
+  subkey expires 2028-12-08); confirm it independently before trusting a
+  download.
 - Stable releases now publish `appinstall-release.json`, a detached GPG
   signature and `SHA256SUMS`. The installer and updater verify the signature
   over the exact manifest bytes with an isolated, pinned keyring before parsing
