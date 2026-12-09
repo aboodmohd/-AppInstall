@@ -57,7 +57,38 @@ chmod +x v1.AppImage old.AppImage
 make_appdir AppDir-v2 v2
 build_release AppDir-v2 repo
 
-(cd repo && python3 -m http.server 8000 >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
+cat > serve.py <<'PY'
+import http.server, os, re, time
+class Handler(http.server.BaseHTTPRequestHandler):
+    delay = float(os.environ.get('THROTTLE', '0'))
+    def do_GET(self):
+        path = os.path.join(os.getcwd(), self.path.lstrip('/'))
+        if not os.path.isfile(path):
+            self.send_error(404); return
+        with open(path, 'rb') as stream:
+            data = stream.read()
+        start, end = 0, len(data) - 1
+        match = re.match(r'bytes=(\d+)-(\d*)', self.headers.get('Range') or '')
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2) or end)
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {start}-{end}/{len(data)}')
+        else:
+            self.send_response(200)
+        body = data[start:end + 1]
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.end_headers()
+        for offset in range(0, len(body), 4096):
+            self.wfile.write(body[offset:offset + 4096])
+            self.wfile.flush()
+            time.sleep(self.delay)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
+PY
+(cd repo && python3 ../serve.py >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
 trap 'kill "$(cat /tmp/appinstall-zsync-server.pid)" 2>/dev/null || true' EXIT
 sleep 1
 
@@ -76,22 +107,7 @@ test "$status" -ne 0
 grep -q '^v1$' <(run_image ./old.AppImage) && echo 'PASS: failed update left the original AppImage intact'
 
 echo 'INTERRUPTED-UPDATE: throttled local server'
-cat > throttle.py <<'PY'
-import http.server, socketserver, time
-class Handler(http.server.SimpleHTTPRequestHandler):
-    def copyfile(self, source, output):
-        while True:
-            chunk = source.read(4096)
-            if not chunk:
-                break
-            output.write(chunk)
-            output.flush()
-            time.sleep(0.5)
-socketserver.TCPServer.allow_reuse_address = True
-with socketserver.TCPServer(('127.0.0.1', 8000), Handler) as server:
-    server.serve_forever()
-PY
-(cd repo && python3 ../throttle.py >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
+(cd repo && THROTTLE=0.5 python3 ../serve.py >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
 sleep 1
 ./updatetool "${mode[@]}" -O old.AppImage >/tmp/appinstall-interrupted-update.log 2>&1 &
 updater=$!
