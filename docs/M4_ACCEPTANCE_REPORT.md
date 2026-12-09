@@ -14,7 +14,7 @@ counted as runtime evidence.
 | 6 | Application names, icons, locations, launchers, updates, uninstall | PASS (lifecycle) / NOT TESTED (visual) | Genuine third-party ARM64 DEB/RPM lifecycles and native upgrade/rollback jobs pass in hosted CI. Visual icon appearance needs a desktop session. |
 | 7 | Intermittent Dolphin dispatch investigation | PASS (investigated) | Hosted: failures for DEB then Flatpak, passes on rerun. Local: 3/3 runs passed in a disposable Ubuntu 24.04 X11 container. No reproducible defect; recorded intermittent and undiagnosed; workflow unchanged. |
 | 8 | Startup, RAM, CPU and package-size baselines | PASS | See baselines below. |
-| 9 | Production public-key pinning preparation | PASS (prepared) | `tools/pin_release_key.py` validates a supplied key/fingerprint and pins all three verifiers consistently; tested with a disposable key. Current anchors are empty; no production key exists. |
+| 9 | Production public-key pinning | PASS | Owner supplied public key `CD608392ABEF4574601F4F49C0DB2D1FC75C80DE` (Ed25519, signing subkey expires 2028-12-08). Pinned identically in `release_manifest.py`, `install.sh` and `install-user.sh`; published in README.md, docs/TRUST.md and release notes. No private key was accessed. |
 | 10 | Complete local suite and hosted workflows on the final candidate | PASS | Full suite and all hosted checks on the final commit. |
 
 ## Baselines for v1.10.5
@@ -47,6 +47,5 @@ These are baselines for v1.10.5 comparison, not guarantees.
 Remaining blockers: the VM-only M1 matrix rows (owner must provide a
 disposable CachyOS KDE VM or approve virtualization tooling) and the genuine
 AppImage update qualification (needs a FUSE-capable desktop environment or a
-hosted runner with working FUSE for the updater). Production key pinning waits
-for the owner-supplied verified public key and fingerprint. The Dolphin
+hosted runner with working FUSE for the updater). The production public key is now pinned. The Dolphin
 dispatch failure stays intermittent and undiagnosed; passing reruns are not a fix.
