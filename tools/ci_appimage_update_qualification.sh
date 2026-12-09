@@ -88,9 +88,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 http.server.HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
 PY
-(cd repo && python3 ../serve.py >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
-trap 'kill "$(cat /tmp/appinstall-zsync-server.pid)" 2>/dev/null || true' EXIT
-sleep 1
+server=0
+start_server() { # throttle
+  (cd repo && exec env THROTTLE="$1" python3 ../serve.py) >/tmp/appinstall-zsync-server.log 2>&1 &
+  server=$!
+  for _ in $(seq 1 20); do
+    if (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then return 0; fi
+    sleep 0.25
+  done
+  echo 'FAIL: local update server did not start' >&2
+  exit 1
+}
+stop_server() {
+  [[ "$server" -gt 0 ]] || return 0
+  kill "$server" 2>/dev/null || true
+  wait "$server" 2>/dev/null || true
+  server=0
+  for _ in $(seq 1 20); do
+    if ! (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then return 0; fi
+    sleep 0.25
+  done
+  echo 'FAIL: local update server did not stop' >&2
+  exit 1
+}
+trap stop_server EXIT
+start_server 0
 
 printf 'fresh v1: '; run_image ./old.AppImage
 update old.AppImage
@@ -100,7 +122,7 @@ grep -q '^v2$' <(run_image ./old.AppImage) && echo 'PASS: standard AppImage upda
 rm -f old.AppImage
 cp v1.AppImage old.AppImage
 echo 'FAILED-UPDATE: stopping the local server'
-kill "$(cat /tmp/appinstall-zsync-server.pid)"; sleep 1
+stop_server
 status=0
 update old.AppImage || status=$?
 printf 'after failed update: '; run_image ./old.AppImage
@@ -108,8 +130,7 @@ test "$status" -ne 0
 grep -q '^v1$' <(run_image ./old.AppImage) && echo 'PASS: failed update left the original AppImage intact'
 
 echo 'INTERRUPTED-UPDATE: throttled local server'
-(cd repo && THROTTLE=0.5 python3 ../serve.py >/tmp/appinstall-zsync-server.log 2>&1 & echo $! >/tmp/appinstall-zsync-server.pid)
-sleep 1
+start_server 0.5
 ./updatetool "${mode[@]}" -O old.AppImage >/tmp/appinstall-interrupted-update.log 2>&1 &
 updater=$!
 sleep 2
