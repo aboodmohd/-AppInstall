@@ -93,7 +93,7 @@ jobs:
       - name: Build the RPM fixture
         run: |
           set -euo pipefail
-          dnf -y install rpm-build tar gzip
+          dnf -y install rpm-build tar gzip python3
           bash tools/owner_test_packages.sh /tmp/owner-rpm
           mkdir -p owner-rpm
           find /tmp/owner-rpm -name '*.rpm' -exec cp {} owner-rpm/ \;
