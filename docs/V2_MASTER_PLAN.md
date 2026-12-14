@@ -1,0 +1,137 @@
+# AppInstall v2.0.0 master plan
+
+Status: plan only. No implementation starts until the owner approves this document.
+
+## 1. Starting point
+
+Baseline commit `5b838fa` (production public key pinned). The v1.10.5, v1.11.0,
+v1.12.0 and v2.0.0 roadmap entries are consolidated into this one program.
+Nothing in v2 work reopens completed M3 trust work. Baseline evidence is in
+`docs/M4_ACCEPTANCE_REPORT.md` and `docs/UPSTREAM_COMPATIBILITY.md`.
+
+## 2. Performance baseline (measured 2026-12-14, this host, x86_64)
+
+| Metric | v1.10.4 measured | v2.0.0 target | Kind |
+|---|---|---|---|
+| CLI `--version` wall | 0.008-0.012 s | < 0.030 s | warm/cold headless |
+| CLI peak RSS | 12.3 MiB | < 15 MiB | `ru_maxrss` |
+| QML `--smoke` wall | 1.217-2.532 s | interactive < 1 s | offscreen smoke, warm/cold |
+| QML peak RSS | 145.0-147.7 MiB | idle < 100 MiB | `ru_maxrss` |
+| QML idle RSS | 149,908 KiB steady (6 threads) | < 100 MiB | sampled VmRSS |
+| Idle CPU | ~0.0 % (observed) | < 1 % | sampled |
+| Portable archive | 312,423 bytes | <= 250 KiB where practical | artifact bytes |
+| Module imports (median) | manager 0.593 s, repository_catalog 0.598 s, update_engine 0.406 s, launch_monitor 0.317 s, portable_update 0.286 s, release_manifest 0.132 s | halved manager/catalog | cold import |
+
+Offscreen smoke is not interactive readiness. Interactive startup remains
+owner-observed.
+
+## 3. Architecture audit
+
+~15,400 lines across 32 Python modules. Largest: `manager_qml.py` (2,603),
+`manager.py` (2,077), `launch_monitor.py` (1,261), `container_backend.py`
+(1,014), `release_manifest.py` (836), `url_install.py` (785),
+`portable_update.py` (609).
+
+Retain: journaled source transactions; signed release verification and parity
+tests; launch independence (standalone launchers under the app runtime root);
+native upgrade/rollback via pacman/APT/DNF; authenticated portable installs and
+retained-evidence recovery; genuine CI for FUSE (x86_64/ARM64), AppImage
+updates, DEB/RPM/Flatpak fixtures and lifecycles.
+
+Debt to reduce: heavy unconditional imports; two manager implementations
+sharing behavior by convention; duplicated container lifecycle code; icon bytes
+trusted without decoding; RAM-backed `/tmp` and cache retention governed by
+documentation rather than enforced checks.
+
+No rewrite. Python + Qt/QML stays. A Rust helper is allowed only where
+profiling shows a measurable gain, never as a wholesale conversion.
+
+## 4. Architecture
+
+Detection by content (magic bytes and manifests), never filename alone:
+
+```
+Detect -> Validate -> Metadata -> Compatibility -> Plan -> Confirm
+-> Stage (temp, bounded) -> Verify -> Install
+-> Desktop integration -> Verify installed app -> Success
+        ^-- Recovery journal --^
+```
+
+Backend contracts per format own detection, metadata extraction without
+untrusted execution, staging, execution, artifacts, rollback and removal.
+Identity model: stable ID plus display name, icon ID, version, arch, format,
+scope, location, launcher, owner, update source, status, history. Metadata
+authority order: AppStream, desktop entry, native database, package manifest.
+Icons are decoded and validated (PNG/SVG); malformed images get a deterministic
+fallback. Every mutating backend publishes through a journaled transaction.
+
+## 5. Format support matrix
+
+| Format | Detection | Install | Update | Remove | Status |
+|---|---|---|---|---|---|
+| DEB native | content + dpkg metadata | apt transaction | apt | apt | Supported |
+| RPM native | content + rpm metadata | dnf transaction | dnf | dnf | Supported |
+| Arch `.pkg.tar.zst` | content + `.PKGINFO` via bsdtar | pacman -U | pacman | pacman | M6, genuine tests first |
+| Arch `.pkg.tar.xz` | as above | pacman -U | pacman | pacman | M6 |
+| AppImage | ELF + type-2 runtime | FUSE or extraction | upstream appimageupdatetool (zsync) | file removal | Supported, genuine update proven |
+| Flatpak `.flatpak` | bundle magic | `flatpak install --user` | flatpak | flatpak | Supported |
+| Flatpakref/repo | URL + remote metadata | flatpak | flatpak | flatpak | Supported |
+| Portable tar.gz/xz/bz2/zst | archive listing only | SourceTransaction copy | signed updater | user uninstaller | gz shipped; others M6 |
+| ZIP bundles | listing only | staged copy | per-app | per-app | M6 |
+| Snap | metadata only | only via existing Snapd | snapd | snapd | Optional, separately approved |
+| `.run` / `.bin` | magic only | only after explicit consent | vendor path | vendor path | Optional, separately approved |
+| AUR | libalpm metadata | established Arch tooling after PKGBUILD review | paru | pacman | Optional, opt-in |
+
+No format is claimed until genuine installation, execution, update (where
+applicable) and removal tests pass. Native Arch packages use pacman safely and
+never partial upgrades.
+
+## 6. Security and recovery design
+
+Preserved: pinned production key in all three verifiers; signed manifests
+verified before parsing; exact size/SHA-256; monotonic anti-replay floor;
+dual-signed rotation with authority retirement; journaled publication;
+symlink/ownership checks; secure temp directories; subprocess argument arrays;
+no root GUI.
+
+New: a read-only health engine (`doctor`, `doctor --json`, `doctor --app ID`)
+detecting missing files, broken launchers, invalid icons, missing
+dependencies, corrupt metadata, interrupted transactions, incomplete updates,
+stale registry entries, lock presence (reported, never deleted), container
+availability, disk-space and FUSE capability, and architecture mismatches.
+`repair --check` and `--dry-run` publish a plan before any mutation; mutating
+repair is enabled only on the verified transactional foundation. Recovery is
+journaled, fsync'd, ownership-checked and confirmed by the user. Storage
+intelligence: free-space estimation with a configurable reserve, RAM-backed
+`/tmp` detection with disk-backed staging, visible usage, explicit cleanup
+previews, bounded logs and evidence. Nothing unrelated is deleted automatically.
+
+## 7. Milestones and dependencies
+
+| Milestone | Deliverable | Depends on | Acceptance |
+|---|---|---|---|
+| M0 baseline | frozen baseline, profiling, audit | - | this plan approved |
+| M1 performance foundation | lazy imports, async metadata/icons, bounded workers, inventory cache, streaming | M0 | measured improvements, no feature loss |
+| M2 installation engine | unified pipeline, content detection, planning, backend contracts | M1 | genuine hosted installs per backend |
+| M3 identity and integration | unified identity/metadata, icon validation/caching, launcher dedup | M2 | My Apps/menu/Dolphin/KRunner/taskbar evidence |
+| M4 recovery foundation | journals, interruption handling, verified rollback | M2 | failure-injection tests in disposable environments |
+| M5 diagnostics and Repair Center | `doctor`/`repair` CLI plus QML Repair Center | M4 | read-only first; mutating repair after M4 |
+| M6 format expansion | Arch packages, portable xz/bz2/zst, ZIP; optional formats separately approved | M2, M3 | genuine install/update/remove per format |
+| M7 downloads, updates, storage | resume/range, atomic updates, caches, estimation, cleanup previews | M2-M4 | genuine updates per backend |
+| M8 CachyOS hardening | KDE/Wayland/Dolphin/KRunner/taskbar/FUSE/rolling-release fixes | M3-M7 | owner physical acceptance |
+| M9 security audit | adversarial tests, failure injection, independent review | M1-M8 | ACCEPT, no high/medium findings |
+| M10 v2.0.0 qualification | physical CachyOS acceptance, cross-distro + ARM64, measurements, docs | all | owner approval |
+
+Every milestone report includes changed files and decisions, before/after
+measurements, test results, runtime evidence, known defects and untested
+scenarios, security implications, remaining work and the exact commit hash.
+
+## 8. Targets and honesty rules
+
+Targets (not guarantees): interactive startup < 1 s, idle GUI < 100 MiB, CLI
+< 30 ms, CLI < 15 MiB, idle CPU < 1 %, portable <= 250 KiB where practical.
+Startup is reported cold and warm; memory as peak and idle. Offscreen smoke is
+never presented as interactive readiness. Mocks never count as runtime
+evidence, and NOT TESTED stays NOT TESTED with its reason. Destructive testing
+stays in disposable hosted environments; the live CachyOS device is used only
+with explicit owner approval.

@@ -130,6 +130,11 @@ requirements are recorded in [UPSTREAM_COMPATIBILITY.md](UPSTREAM_COMPATIBILITY.
 
 ## Future release roadmap
 
+> The v1.10.5, v1.11.0, v1.12.0 and v2.0.0 plans are consolidated into the
+> AppInstall v2.0.0 program in [V2_MASTER_PLAN.md](V2_MASTER_PLAN.md), pending
+> owner approval. The entries below are retained as the milestone history.
+
+
 - **v1.10.4 (current):** signed releases, trust recovery, production key
   pinned, genuine ARM64 FUSE and AppImage update qualification. Pending: the
   owner-operated physical desktop matrix.
