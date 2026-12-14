@@ -84,3 +84,29 @@ DEB, RPM and Flatpak installs from the CI fixture artifacts, the scaling and
 theme matrix, logout/login, reboot and suspend, and interactive startup/RAM/CPU
 measurements. Destructive tests stay in hosted CI. The production public key
 is pinned; signing, tagging and publication are owner actions only.
+
+## Autonomous session 2026-12-14 (commit 94dc844 candidate)
+
+| Area | Result | Evidence |
+|---|---|---|
+| AppImage payload execution | PASS | Direct extracted run printed `AppInstall owner probe: ` rc=0; standalone launcher returned rc=0 (monitor-mediated launches capture output to the log by design) |
+| AppImage install via backend | PASS | `appimage_backend.install` in isolated profile: generation, icon, desktop entry, My Apps listing `AppInstall Owner Probe` |
+| AppImage uninstall via backend | PASS | `--remove` removed generation, launcher, entry and manifest; original fixture byte-identical (sha256 c0dddf11...) |
+| Preview name/icon observation | PASS (explained) | Preview shows filename/generic icon because backend preview could not extract desktop metadata in that path; installed app shows correct name/icon |
+| Version/date unknown, Launch unverified | PASS (explained) | Short-lived CLI probe records no version/date and monitor reports `detached_or_exited_unverified` by design |
+| DEB payload in disposable container | PASS | `dpkg-deb` metadata + payload run rc=0 in isolated podman storage; production containers untouched |
+| RPM payload | PASS | `bsdtar` extraction, payload run rc=0 |
+| Flatpak genuine bundle | PASS | Isolated `HOME` user installation: install rc=0, `flatpak run` printed probe output rc=0, uninstall via flatpak rc=0. Managed AppInstall install requires GUI confirmation and timed out headless; NOT counted |
+| AppInstall-managed AppImage update | NOT TESTED | Upstream updater qualification passed hosted; managed transaction not driven end-to-end this session |
+| Desktop session tests | BLOCKED | Requires owner; no settings changed, no production entry overwritten |
+| Performance (medians, 5 runs) | PASS | CLI --version median 0.005 s (min 0.005, max 0.007); offscreen QML smoke median 1.123 s (min 1.099, max 1.371); idle RSS 149,848 KiB |
+
+Production integrity after the session: native `abood-appinstall 1.10.3-1`
+with 95 files present, `appinstall-apps` still absent, `debian-apps`,
+`fedora-apps` and `lane3-rpmbuild-fedora` still exited and unmodified.
+Isolated test storage retained in the workspace: podman root 320M,
+isolated flatpak home 1.3G. Nothing was deleted.
+
+Controller note: one managed-install attempt used the owner GUI confirmation
+flow and timed out with no state changed; the backend was then driven
+directly. No production files were modified.
