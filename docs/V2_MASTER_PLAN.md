@@ -4,21 +4,26 @@ Status: plan only. No implementation starts until the owner approves this docume
 
 ## 1. Starting point
 
-**Frozen v2 baseline: the actual final accepted v1.10.4 release** — the
-published release commit, tag and asset hashes, once the owner accepts,
-signs and publishes it. The working tree and the production key pin at
-`5b838fa` are the candidate for that release; `55ebd27` added this plan
-only. No v2 work starts until v1.10.4 physical acceptance and owner-operated
-publication are complete. The v1.10.5, v1.11.0, v1.12.0 and v2.0.0 roadmap
+**Frozen v2 baseline: the actual final accepted v1.10.4 release, published
+2026-12-14** — merge commit `a105063ae07577ddfc8dde4f51231d3e6527d4ca`,
+annotated tag `v1.10.4` (tag object `0d6c5f01dacfa092657c5913f6a63b1ea2ba26b6`,
+Good signature under the pinned production key), release sequence 100, all
+seven asset hashes frozen and re-verified in `docs/V2_M0_BASELINE.md` §1.
+The earlier candidate references (`5b838fa`, `55ebd27`) are superseded by
+that published commit, which is the permanent v2 reference point. No v2
+implementation work starts until M0 (baseline freeze, profiling, audit) is
+accepted by the owner. The v1.10.5, v1.11.0, v1.12.0 and v2.0.0 roadmap
 entries are consolidated into this one program with **no intermediate public
 releases required**; M0–M10 below are internal engineering milestones, not
 release trains. Nothing in v2 work reopens completed M3 trust work. Baseline
 evidence is in `docs/M4_ACCEPTANCE_REPORT.md` and
 `docs/UPSTREAM_COMPATIBILITY.md`.
 
-`55ebd27` is the baseline *candidate*; when v1.10.4 is published, this section
-must be amended to the published merge commit and tag, and that commit becomes
-the permanent v2 reference point.
+This section was amended at M0 (2026-12-14) exactly as the candidate text
+required: the published merge commit and tag above are the frozen baseline.
+M0 evidence, measurements and carry-forward limitations are in
+`docs/V2_M0_BASELINE.md`; the M1 implementation plan is in
+`docs/V2_M1_PLAN.md`.
 
 ## 2. Performance baseline (measured 2026-12-14, this host, x86_64)
 
@@ -38,6 +43,17 @@ the permanent v2 reference point.
 
 Offscreen smoke is not interactive readiness. Interactive startup remains
 owner-observed.
+
+**M0 re-measurement (2026-12-14, isolated profiles; full method and per-run
+data in `docs/V2_M0_BASELINE.md` §2):** CLI `--version` median 0.0049 s cold
+and warm, peak RSS 12,544 KiB median; QML `--smoke` true-cold first run
+1.923 s, warm median 1.151 s, peak RSS median 143,436 KiB; idle RSS
+143,836 KiB steady (offscreen, empty profile, update timer disabled),
+idle CPU 0.1%/10 s; import medians — manager_qml 447 ms, manager 267 ms,
+repository_catalog 117 ms, update_engine 121 ms, launch_monitor 86 ms,
+portable_update 142 ms, release_manifest 74 ms. Installed footprints now
+measured: portable extracted 1,023,968 B, DEB payload 1,083,345 B, RPM
+1,077,435 B, Arch 1,098,653 B. M1 targets are computed from these M0 values.
 
 ## 3. Architecture audit
 
