@@ -168,6 +168,8 @@ runs.
 
 ## Step 4b — Verify legacy directory migration without touching production
 
+> Do not execute this step as written during physical acceptance. It is retained only as a record of the isolated-copy method; the short checklist in M4_OWNER_CHECKLIST.md replaces it.
+
 The candidate migrates launcher data into `appinstall-apps/launchers` on
 registration. Verify it on a **copy**, with every recorded absolute path
 rewritten to the copy, then prove production is byte-identical.
@@ -261,6 +263,8 @@ If less than 3 GiB would remain free, skip the container formats and record
 a runtime is already installed; the local `.flatpak` preview is used instead.
 
 ## Step 6 — Desktop integration against v1.10.4
+
+> Do not execute this step as written during physical acceptance: it temporarily replaces your production desktop entry. Use M4_OWNER_CHECKLIST.md instead.
 
 Integration must run against the candidate, not your existing stable install.
 The candidate lives in the isolated profile, so its desktop entry is not in the

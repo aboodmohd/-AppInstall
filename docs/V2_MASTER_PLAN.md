@@ -168,6 +168,22 @@ Every milestone report includes changed files and decisions, before/after
 measurements, test results, runtime evidence, known defects and untested
 scenarios, security implications, remaining work and the exact commit hash.
 
+## 7b. Known limitations carried into v2 (non-blocking)
+
+- **Preview metadata:** the installation preview can show the filename and a
+  generic icon when backend preview extraction cannot read desktop metadata;
+  the installed application shows the correct name and icon. Milestone M3.
+- **Installation dates and versions in inventory:** short-lived CLI probes can
+  show `unknown`; richer history is an M3 identity-model improvement.
+- **Launch verification:** the monitor deliberately reports
+  `detached_or_exited_unverified` for non-terminal launches; output is captured
+  to logs for privacy. Clearer user-facing wording is an M5 diagnostics item.
+- **Managed Flatpak installs from the CLI** need the graphical confirmation
+  flow; a headless attempt timed out with no state change. M7.
+- **Managed AppImage updates:** upstream updater execution is proven; complete
+  AppInstall-managed update transactions are an M7 deliverable.
+- **Dolphin dispatch:** intermittent and undiagnosed; never closed by a rerun.
+
 ## 8. Targets and honesty rules
 
 Targets (not guarantees): interactive startup < 1 s, idle GUI < 100 MiB, CLI
