@@ -80,6 +80,7 @@ def classify_update_failure(output):
         'http': 'GitHub API error', 'api-limit': 'GitHub rate limit reached',
         'tls': 'Certificate problem', 'dependency': 'Missing update dependency',
         'unsupported': 'Unsupported installation', 'backend': 'Update check failed',
+        'recovery-required': 'AppInstall update recovery required',
     }
     actions = {
         'network': 'Check your internet connection, DNS, firewall and proxy settings, then try again.',
@@ -89,6 +90,11 @@ def classify_update_failure(output):
         'tls': 'Check your system time and CA certificates, then try again.',
         'dependency': 'Install the missing update dependency from your distribution, then try again.',
         'unsupported': 'Use a verified installation path for automatic updates.',
+        'recovery-required': (
+            'Keep the trust state and recovery files. For a portable installation, run '
+            'python3 "${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/portable_update.py" '
+            '--recover-trust. For a native installation, use the official installer or seek support.'
+        ),
         'backend': 'Review the diagnostic details below and try again.',
     }
     return category, titles.get(category, 'Update check failed'), \

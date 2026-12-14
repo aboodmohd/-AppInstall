@@ -4,6 +4,7 @@ These tests use a disposable HOME/XDG tree. No system package or live user
 installation is touched.
 """
 import errno
+import hashlib
 import json
 import os
 import shlex
@@ -20,6 +21,98 @@ MIME = "application/vnd.flatpak"
 
 
 class SourceUpgradeSmokeTests(unittest.TestCase):
+    def prepare_legacy_portable_upgrade(self):
+        self.register()
+        launcher = self.home / ".local/bin/abood-appinstall"
+        current = launcher.read_text().split('VERSION="', 1)[1].split('"', 1)[0]
+        legacy = launcher.read_bytes().replace(
+            ('VERSION="' + current + '"').encode(), b'VERSION="1.10.2"', 1)
+        self.assertNotEqual(legacy, launcher.read_bytes())
+        launcher.write_bytes(legacy)
+        manifest = self.state / "deployment.json"
+        recorded = json.loads(manifest.read_text())
+        recorded["files"][str(launcher)] = hashlib.sha256(legacy).hexdigest()
+        manifest.write_text(json.dumps(recorded))
+        return launcher, legacy
+
+    def test_portable_migration_requires_preexisting_legacy_registry(self):
+        launcher, legacy = self.prepare_legacy_portable_upgrade()
+        result = subprocess.run(
+            [sys.executable, str(REGISTER)], env=self.env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("registry evidence", result.stderr)
+        self.assertEqual(launcher.read_bytes(), legacy)
+        self.assertFalse((self.home / "state/appinstall/trust-state.json").exists())
+
+    def test_portable_migration_bootstraps_only_the_unauthenticated_floor(self):
+        launcher, legacy = self.prepare_legacy_portable_upgrade()
+        (self.state / "launchers.json").write_text("{}")
+        self.register()
+        self.assertNotEqual(launcher.read_bytes(), legacy)
+        trust = json.loads((self.home / "state/appinstall/trust-state.json").read_text())
+        self.assertEqual(trust["sequence"], 0)
+        self.assertFalse(trust["authenticated"])
+        self.assertEqual(trust["legacy_version"], "1.10.2")
+        self.assertEqual(trust["migration_context"], "portable-migration")
+
+    def test_portable_migration_persists_pre_replacement_legacy_evidence(self):
+        launcher, legacy = self.prepare_legacy_portable_upgrade()
+        (self.state / "launchers.json").write_text("{}")
+        evidence = self.home / "state/appinstall/legacy-migration-evidence.json"
+        script = """
+import os, runpy, sys
+from pathlib import Path
+from source_transaction import SourceTransaction
+publish = SourceTransaction._publish
+def interrupt(self, stage, target):
+    assert Path(sys.argv[2]).is_file(), 'legacy evidence not recorded before publication'
+    publish(self, stage, target)
+    os._exit(77)
+SourceTransaction._publish = interrupt
+runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(REGISTER), str(evidence)],
+            cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 77, result.stderr)
+        self.assertTrue((self.state / ".source-update/journal.json").exists())
+        before = evidence.read_bytes()
+        value = json.loads(evidence.read_text())
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(value["authenticated"])
+        self.assertEqual(value["installed_version"], "1.10.2")
+        self.assertEqual(value["files"]["launcher"]["sha256"], hashlib.sha256(legacy).hexdigest())
+        self.register()
+        self.assertFalse((self.state / ".source-update/journal.json").exists())
+        self.assertEqual(evidence.read_bytes(), before)
+        self.assertNotEqual(launcher.read_bytes(), legacy)
+
+    def test_source_replacement_refuses_marker_without_trust_floor(self):
+        self.register()
+        launcher = self.home / ".local/bin/abood-appinstall"
+        current = launcher.read_text().split('VERSION="', 1)[1].split('"', 1)[0]
+        legacy = launcher.read_bytes().replace(
+            ('VERSION="' + current + '"').encode(), b'VERSION="1.10.2"', 1)
+        self.assertNotEqual(legacy, launcher.read_bytes())
+        launcher.write_bytes(legacy)
+        trust = self.home / "state/appinstall"
+        trust.mkdir(parents=True, exist_ok=True)
+        marker = trust / "security-era.json"
+        marker.write_text('{"schema":1,"era":1,"policy":"signed-updates"}')
+        deployment = (self.state / "deployment.json").read_bytes()
+        result = subprocess.run(
+            [sys.executable, str(REGISTER)], env=self.env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("recovery is required", result.stderr)
+        self.assertEqual(launcher.read_bytes(), legacy)
+        self.assertEqual((self.state / "deployment.json").read_bytes(), deployment)
+        self.assertFalse((trust / "trust-state.json").exists())
+
     def test_legacy_portable_uninstaller_blocks_overlay(self):
         # v1.9.0's uninstaller dispatches into the shared AppInstall data
         # directory. Replacing that module would change what the old command removes.

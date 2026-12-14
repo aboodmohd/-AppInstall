@@ -26,7 +26,7 @@ jobs:
           dnf -y install rpm-build rpm tar gzip shadow-utils util-linux sudo \
             python3 python3-pyside6 qt6-qtdeclarative \
             curl coreutils findutils xdg-utils desktop-file-utils \
-            shared-mime-info squashfs-tools libarchive
+            shared-mime-info squashfs-tools libarchive gnupg2
 
       - name: Verify real DNF5 browse output (not just mocked fixtures)
         run: |
@@ -118,22 +118,39 @@ jobs:
           chmod 0440 /etc/sudoers.d/appinstall-ci
           python3 - <<'PY'
           import json
+          import subprocess
           from pathlib import Path
+
+          from tools.signed_release_fixture import NAMES, create_fixture
+
           dist = (Path.cwd() / "dist").resolve()
           pkg = next(dist.glob("abood-appinstall-*.noarch.rpm"))
-          names = (pkg.name, "SHA256SUMS")
-          assets = [{"name": name,
-                     "browser_download_url": (dist / name).as_uri()}
-                    for name in names]
-          (dist / "fedora-release-fixture.json").write_text(json.dumps({
-              "tag_name": "v" + pkg.name.removeprefix("abood-appinstall-").split("-", 1)[0],
+          version = subprocess.check_output(["rpm", "-qp", "--qf", "%{VERSION}", pkg], text=True)
+          fixture = Path("/tmp/signed-release")
+          placeholders = Path("/tmp/unused-release-assets")
+          placeholders.mkdir()
+          artifacts = {"fedora": pkg}
+          for family, name in NAMES.items():
+              if family != "fedora":
+                  path = placeholders / name.format(v=version)
+                  path.write_text(f"Unused {family} test asset\n")
+                  artifacts[family] = path
+          create_fixture(fixture, version, artifacts, installer="install.sh")
+          assets = [
+              {"name": path.name, "browser_download_url": path.as_uri()}
+              for path in (*artifacts.values(), *(fixture / name for name in (
+                  "SHA256SUMS", "appinstall-release.json", "appinstall-release.json.asc"
+              )))
+          ]
+          (fixture / "fedora-release-fixture.json").write_text(json.dumps({
+              "tag_name": "v" + version,
               "draft": False, "prerelease": False, "assets": assets,
           }))
           PY
           runuser -u appinstall-ci -- env \
             APPINSTALL_TEST_OS_RELEASE=/etc/os-release \
-            APPINSTALL_TEST_RELEASES_JSON="$GITHUB_WORKSPACE/dist/fedora-release-fixture.json" \
-            bash "$GITHUB_WORKSPACE/install.sh" --yes --no-defaults --no-optional
+            APPINSTALL_TEST_RELEASES_JSON=/tmp/signed-release/fedora-release-fixture.json \
+            bash /tmp/signed-release/install-trust-test.sh --yes --no-defaults --no-optional
           version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
           test "$(abood-appinstall --version)" = "appinstall $version"
           rpm -V abood-appinstall

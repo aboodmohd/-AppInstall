@@ -29,7 +29,7 @@
 #
 # Exit codes: 0 ok, 1 generic error, 2 unsupported environment or refused
 # conflict, 3 checksum verification failure, 4 network/API failure,
-# 5 package installation failure, 130 interrupted.
+# 5 package installation failure, 6 trust-state could not be recorded, 130 interrupted.
 
 # Propagate strictness when sourced into a test harness too. Function bodies
 # assume errexit/unset-nounset exist (this file is bash >= 4 only).
@@ -43,6 +43,535 @@ DESKTOP_ID="io.github.aboodmohd.AppInstall.desktop"
 APP_BIN="/usr/bin/abood-appinstall"
 PACKAGE_ID="abood-appinstall"
 PROJECT_URL="https://github.com/aboodmohd/-AppInstall"
+
+# Signed release trust. The owner installs the production public key after
+# approval; empty means "not configured" and verification refuses. There is no
+# environment or configuration bypass.
+RELEASE_FINGERPRINT='CD608392ABEF4574601F4F49C0DB2D1FC75C80DE'
+RELEASE_PUBLIC_KEY='-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEaxkfaRYJKwYBBAHaRw8BAQdA5KoVfGcG/XnVLPbLiXhxYCxv84d4KJ+Y6EG6
+scMt8AO0JkFwcEluc3RhbGwgUmVsZWFzZSA8cmVsZWFzZUBsb2NhbGhvc3Q+iJAE
+ExYKADgWIQTNYIOSq+9FdGAfT0nA2y0fx1yA3gUCaxkfaQIbAQULCQgHAgYVCgkI
+CwIEFgIDAQIeAQIXgAAKCRDA2y0fx1yA3uj/AQCleAZ/3kXImTPdvM8pO278sPWK
+6/9aQyMiMZL9NgDrVwD+ITAPDOZh9hZFXuyH0heEHJK8kFnyuPMdOCcuIlb7HgW4
+MwRrGSArFgkrBgEEAdpHDwEBB0BaAl8CJ3D/fc0//XQWA81vieXE9xsQ6junaiFJ
+ETv9pYj1BBgWCgAmFiEEzWCDkqvvRXRgH09JwNstH8dcgN4FAmsZICsCGwIFCQPC
+ZwAAgQkQwNstH8dcgN52IAQZFgoAHRYhBIdarCr/q6H97ebNXIrUqrNS43OWBQJr
+GSArAAoJEIrUqrNS43OW4GUBAOtuD1yWt3IEP0Ijhp7MnGhJyTQh1df7/CrqK/8Y
+4OQjAQDNm3xzwRBESrbX3tvfRQocE0E2o7G81GSPdGkLXnarAJJvAQDx4fROLfJS
+WTdjmlDaGIhICUYuLbuvsxoS2xsUBslYBAD/TQ5xMwdHieiVg76wnXs3iLoze+XB
+E/9UidNymCpknQ4=
+=2wRr
+-----END PGP PUBLIC KEY BLOCK-----
+'
+
+# Self-contained verifier for fresh systems: it must not import AppInstall
+# modules from the release it is checking. Policy parity with
+# release_manifest.py is enforced by tests/test_install_trust_parity.py.
+_trust_python() { # mode dir [pkg tag family]
+  local dir="${2:-}"
+  if [ -n "$dir" ] && [ -n "$RELEASE_PUBLIC_KEY" ]; then
+    printf '%s\n' "$RELEASE_PUBLIC_KEY" > "$dir/release-key.asc" || return 3
+  fi
+  python3 - "$@" "$RELEASE_FINGERPRINT" <<'TRUST'
+import fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+mode, directory = sys.argv[1], Path(sys.argv[2])
+pkg = sys.argv[3] if len(sys.argv) > 3 else ''
+tag = sys.argv[4] if len(sys.argv) > 4 else ''
+family = sys.argv[5] if len(sys.argv) > 5 else ''
+fingerprint = sys.argv[-1]
+native_old = sys.argv[6] if len(sys.argv) > 7 else ''
+MAX_MANIFEST = 64 * 1024
+FAMILIES = {'arch', 'debian', 'fedora', 'portable'}
+
+def fail(message):
+    print('Release verification failed: ' + message, file=sys.stderr)
+    sys.exit(3)
+
+def check(value, message):
+    if not value:
+        fail(message)
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        check(key not in result, 'duplicate manifest key')
+        result[key] = value
+    return result
+
+def read_state(path, legacy=None):
+    if not path.is_file():
+        check(not path.is_symlink(), 'trust state is a symbolic link')
+        data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+        names = ('launchers.json', 'deployment.json', 'containers', 'launchers', 'launcher-backups')
+        check(marker is None,
+              'trust state is missing although the signed-update security era is established')
+        check(legacy is not None or
+              not any((folder / n).exists() for folder in (path.parent, data) for n in names),
+              'trust state is missing although AppInstall state exists; not resetting')
+        return {'sequence': 0, 'manifest_sha256': '', 'release': ''}
+    check(not path.is_symlink(), 'trust state is a symbolic link')
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        fail('trust state is corrupt; it was preserved')
+    allowed = {'schema', 'sequence', 'manifest_sha256', 'release',
+               'bootstrap', 'authenticated', 'legacy_version', 'migration_context',
+               'authorized_fingerprint', 'authorized_public_key'}
+    if value.get('authorized_fingerprint') is not None or value.get('authorized_public_key') is not None:
+        check(isinstance(value.get('authorized_fingerprint'), str)
+              and re.fullmatch(r'[0-9A-F]{40}', value['authorized_fingerprint'])
+              and isinstance(value.get('authorized_public_key'), str)
+              and len(value['authorized_public_key']) <= 32768
+              and 'PRIVATE KEY' not in value['authorized_public_key'],
+              'authorized rotation key in trust state is invalid')
+    check(isinstance(value, dict) and value.get('schema') == 1
+          and type(value.get('sequence')) is int and value['sequence'] >= 0
+          and isinstance(value.get('manifest_sha256'), str)
+          and isinstance(value.get('release'), str)
+          and set(value).issubset(allowed),
+          'trust state is invalid; it was preserved')
+    if value['sequence'] == 0:
+        check(value['manifest_sha256'] == '' and value['release'] == ''
+              and value.get('bootstrap') == 'legacy-unsigned-migration'
+              and value.get('authenticated') is False
+              and isinstance(value.get('legacy_version'), str)
+              and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value['legacy_version'])
+              and tuple(map(int, value['legacy_version'].split('.'))) <= (1, 10, 3)
+              and value.get('migration_context') in ('portable-migration', 'native-migration'),
+              'zero-sequence trust state is not the explicit legacy bootstrap; it was preserved')
+    else:
+        check(re.fullmatch(r'[0-9a-f]{64}', value['manifest_sha256'])
+              and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value['release'])
+              and 'bootstrap' not in value and value.get('authenticated') is not False
+              and 'legacy_version' not in value and 'migration_context' not in value,
+              'authenticated trust state is inconsistent; it was preserved')
+    return value
+
+state_path = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall/trust-state.json'
+era_path = state_path.parent / 'security-era.json'
+pending_native = state_path.parent / 'native-update-pending'
+
+
+def read_era():
+    if not era_path.exists():
+        check(not era_path.is_symlink(), 'security-era marker is a symbolic link')
+        return None
+    check(not era_path.is_symlink() and era_path.is_file(), 'security-era marker is not a regular file')
+    try:
+        value = json.loads(era_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    except (OSError, ValueError):
+        fail('security-era marker is corrupt; it was preserved')
+    check(isinstance(value, dict) and set(value) == {'schema', 'era', 'policy'}
+          and value.get('schema') == 1 and value.get('era') == 1
+          and value.get('policy') == 'signed-updates',
+          'security-era marker is invalid; it was preserved')
+    return value
+
+
+def write_era():
+    value = {'schema': 1, 'era': 1, 'policy': 'signed-updates'}
+    temporary = era_path.with_name('.' + era_path.name + '.' + os.urandom(8).hex() + '.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, era_path)
+
+
+def native_legacy_evidence(installed):
+    version = installed.split('-')[0]
+    check(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*', installed)
+          and tuple(map(int, version.split('.'))) <= (1, 10, 3),
+          'Native migration requires an unsigned-era package version')
+    launcher = Path('/usr/lib/abood-appinstall/appinstall')
+    data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'appinstall'
+    registry = data / 'launchers.json'
+    check(Path('/usr/bin/abood-appinstall').resolve() == launcher,
+          'Legacy native launcher is not the package-owned target')
+    files = {}
+    for name, path in (('launcher', launcher), ('registry', registry)):
+        check(path.is_file() and not path.is_symlink()
+              and all(not parent.is_symlink() for parent in path.parents),
+              'Legacy native ' + name + ' evidence is missing or unsafe')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            owner = 0 if name == 'launcher' else os.geteuid()
+            check(stat.S_ISREG(info.st_mode) and info.st_uid == owner
+                  and info.st_size <= 4 * 1024 * 1024,
+                  'Legacy native ' + name + ' evidence has invalid ownership, type or size')
+            content = stream.read(4 * 1024 * 1024 + 1)
+        if name == 'launcher':
+            check(os.access(path, os.X_OK) and
+                  re.search(rb'(?m)^VERSION="' + re.escape(version.encode()) + rb'"$', content),
+                  'Legacy native launcher does not match the installed package version')
+        else:
+            try:
+                check(isinstance(json.loads(content, object_pairs_hook=pairs), dict),
+                      'Legacy native registry evidence is not an object')
+            except (ValueError, UnicodeError):
+                fail('Legacy native registry evidence is invalid JSON')
+        files[name] = {'path': str(path), 'sha256': hashlib.sha256(content).hexdigest()}
+    return {'schema': 1, 'authenticated': False, 'installed_version': version,
+            'transaction_context': 'native-migration', 'files': {**files, 'deployment': None}}
+
+
+def write_private_record(path, payload):
+    fd, temporary = tempfile.mkstemp(prefix='.native-trust-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def key_fingerprint(key_text):
+    check(isinstance(key_text, str) and key_text and len(key_text) <= 32768
+          and 'PRIVATE KEY' not in key_text
+          and 'BEGIN PGP PUBLIC KEY BLOCK' in key_text,
+          'rotation key is not a valid public key block')
+    with tempfile.TemporaryDirectory(prefix='.appinstall-rotation-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=key_text.encode(), env=env, capture_output=True)
+        check(imported.returncode == 0, 'rotation key could not be imported')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, capture_output=True, text=True).stdout
+    found, current_is_primary = [], False
+    for line in listing.splitlines():
+        if line.startswith('pub:'):
+            current_is_primary = True
+        elif line.startswith('sub:'):
+            current_is_primary = False
+        elif line.startswith('fpr:') and current_is_primary:
+            found.append(line.split(':')[9])
+    check(len(found) == 1 and re.fullmatch(r'[0-9A-F]{40}', found[0]),
+          'rotation key must contain exactly one primary fingerprint')
+    return found[0]
+
+
+def gpg_verify(manifest_file, signature_file, key_text, expected, label):
+    for tool in ('gpg', 'gpgv'):
+        if not shutil.which(tool):
+            raise ValueError(tool + ' is required to verify releases')
+    with tempfile.TemporaryDirectory(prefix='.appinstall-trust-') as folder:
+        home = Path(folder)
+        home.chmod(0o700)
+        env = dict(os.environ, GNUPGHOME=str(home), LC_ALL='C')
+        imported = subprocess.run(['gpg', '--batch', '--quiet', '--import'],
+                                  input=key_text.encode(), env=env, capture_output=True)
+        if imported.returncode:
+            raise ValueError(label + ' public key could not be loaded')
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--fingerprint'],
+                                 env=env, capture_output=True, text=True).stdout
+        if expected not in listing:
+            raise ValueError(label + ' fingerprint does not match')
+        result = subprocess.run(['gpgv', '--status-fd', '1', '--keyring', str(home / 'pubring.kbx'),
+                                 str(signature_file), str(manifest_file)],
+                                env=env, capture_output=True, text=True)
+        status = result.stdout
+        valid = [line.split()[11] for line in status.splitlines()
+                 if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 11]
+        signers = [line.split()[2] for line in status.splitlines()
+                   if line.startswith('[GNUPG:] VALIDSIG') and len(line.split()) > 2]
+        unusable = [line.split()[2] for line in status.splitlines()
+                    if line.startswith(('[GNUPG:] EXPKEYSIG', '[GNUPG:] REVKEYSIG'))
+                    and len(line.split()) > 2]
+        signer_unusable = any(expected.endswith(item)
+                              for item in unusable for expected in signers)
+        key_unusable = '[GNUPG:] KEYEXPIRED' in status or '[GNUPG:] KEYREVOKED' in status
+        if not (result.returncode == 0 and valid == [expected]
+                and not signer_unusable and not key_unusable):
+            raise ValueError(label + ' signature is missing, invalid, expired, revoked or from another key')
+
+
+marker = read_era()
+if mode == 'recorded':
+    manifest_path = directory / 'appinstall-release.json'
+    check(manifest_path.is_file() and not manifest_path.is_symlink(),
+          'Pending native manifest is missing')
+    value = json.loads(manifest_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    current = read_state(state_path)
+    if not (current['sequence'] > 0 and current['manifest_sha256'] == digest):
+        sys.exit(1)
+    sys.exit(0)
+
+if mode == 'native-status':
+    check(not os.path.lexists(pending_native), 'Native update has pending signed recovery evidence')
+    if marker is not None or os.path.lexists(state_path):
+        current = read_state(state_path)
+        installed = native_old.split('-')[0]
+        check(not installed or not current['release'] or current['release'] == installed,
+              'Installed native version and trust floor differ without recovery evidence')
+    sys.exit(0)
+
+if mode == 'stage-native':
+    check(not os.path.lexists(pending_native), 'Native recovery evidence already exists')
+    staging = Path(tempfile.mkdtemp(prefix='.native-update-', dir=pending_native.parent))
+    try:
+        names = ['appinstall-release.json', 'appinstall-release.json.asc', 'SHA256SUMS', pkg]
+        if (directory / 'appinstall-release.json.next.asc').is_file():
+            names.append('appinstall-release.json.next.asc')
+        for name in names:
+            check(name and Path(name).name == name, 'Unsafe native recovery file name')
+            target = staging / name
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as saved, (directory / name).open('rb') as source:
+                shutil.copyfileobj(source, saved)
+                saved.flush()
+                os.fsync(saved.fileno())
+        fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        staging.rename(pending_native)
+        fd = os.open(pending_native.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    sys.exit(0)
+
+if mode == 'retire-native':
+    check(pending_native.is_dir() and not pending_native.is_symlink(),
+          'Native recovery evidence is not a directory')
+    with tempfile.TemporaryDirectory(prefix='.native-retired-', dir=pending_native.parent) as retired:
+        pending_native.rename(Path(retired) / 'evidence')
+        fd = os.open(pending_native.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    sys.exit(0)
+
+if mode == 'bootstrap-native':
+    snapshot = directory / 'legacy-native.json'
+    if not snapshot.exists():
+        sys.exit(0)
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(state_path.parent / '.trust-state.lock',
+                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        check(not os.path.lexists(state_path) and read_era() is None,
+              'Trust state changed during native migration; recheck before installing')
+        evidence = native_legacy_evidence(native_old)
+        payload = json.dumps(evidence, sort_keys=True).encode()
+        check(payload == snapshot.read_bytes(), 'Legacy native evidence changed; nothing was installed')
+        record = state_path.parent / 'legacy-migration-evidence.json'
+        if os.path.lexists(record):
+            check(record.is_file() and not record.is_symlink()
+                  and record.stat().st_uid == os.geteuid()
+                  and stat.S_IMODE(record.stat().st_mode) == 0o600
+                  and record.stat().st_size == len(payload) and record.read_bytes() == payload,
+                  'Recorded legacy evidence changed; recovery is required')
+        else:
+            write_private_record(record, payload)
+        bootstrap = {'schema': 1, 'sequence': 0, 'manifest_sha256': '', 'release': '',
+                     'bootstrap': 'legacy-unsigned-migration', 'authenticated': False,
+                     'legacy_version': evidence['installed_version'], 'migration_context': 'native-migration'}
+        write_private_record(state_path, json.dumps(bootstrap, sort_keys=True).encode())
+        write_era()
+    sys.exit(0)
+
+if mode == 'advance':
+    advance_path = directory / 'trust-advance.json'
+    check(advance_path.is_file() and not advance_path.is_symlink()
+          and stat.S_IMODE(advance_path.stat().st_mode) == 0o600
+          and advance_path.stat().st_uid == os.geteuid()
+          and directory.stat().st_uid == os.geteuid()
+          and not (directory.stat().st_mode & 0o022),
+          'pending trust advance is not a private user-owned file')
+    pending = json.loads(advance_path.read_text(encoding='utf-8'), object_pairs_hook=pairs)
+    allowed_pending = {'schema', 'sequence', 'manifest_sha256', 'release',
+                       'authorized_fingerprint', 'authorized_public_key'}
+    check(isinstance(pending, dict) and pending.get('schema') == 1
+          and set(pending).issubset(allowed_pending)
+          and type(pending.get('sequence')) is int and pending['sequence'] >= 0
+          and isinstance(pending.get('manifest_sha256'), str)
+          and re.fullmatch(r'[0-9a-f]{64}', pending['manifest_sha256'])
+          and isinstance(pending.get('release'), str)
+          and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', pending['release'])
+          and (('authorized_fingerprint' in pending) == ('authorized_public_key' in pending)),
+          'pending trust advance is invalid')
+    if 'authorized_fingerprint' in pending:
+        check(pending['authorized_fingerprint'] == key_fingerprint(pending['authorized_public_key']),
+              'pending rotation key fingerprint does not match its key')
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state_path.parent / '.trust-state.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        current = read_state(state_path)
+        check(pending['sequence'] >= current['sequence'], 'refusing to lower the trust sequence')
+        check(not (pending['sequence'] == current['sequence'] and current['manifest_sha256']
+                   and pending['manifest_sha256'] != current['manifest_sha256']),
+              'refusing a different manifest at the trusted sequence')
+        if pending['sequence'] != current['sequence'] or not current['manifest_sha256']:
+            temporary = state_path.with_name('.' + state_path.name + '.' + os.urandom(8).hex() + '.tmp')
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(pending, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, state_path)
+            if read_era() is None:
+                write_era()
+            directory = os.open(state_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    print('Trust state recorded: v' + pending['release'])
+    sys.exit(0)
+
+check(fingerprint and re.fullmatch(r'[0-9A-F]{40}', fingerprint), 'no pinned release key is configured')
+key_file = directory / 'release-key.asc'
+manifest_path = directory / 'appinstall-release.json'
+signature_path = directory / 'appinstall-release.json.asc'
+sums_path = directory / 'SHA256SUMS'
+for path in (key_file, manifest_path, signature_path, sums_path):
+    check(path.is_file() and not path.is_symlink(), 'signed manifest, signature, key or SHA256SUMS is missing')
+authorized_key, authorized_fingerprint = '', ''
+if os.path.lexists(state_path):
+    trusted = read_state(state_path)
+    authorized_key = trusted.get('authorized_public_key', '')
+    authorized_fingerprint = trusted.get('authorized_fingerprint', '')
+if authorized_key and authorized_fingerprint:
+    # An authorized replacement retires the original pinned key.
+    gpg_verify(manifest_path, signature_path, authorized_key,
+               authorized_fingerprint, 'authorized rotation key')
+else:
+    gpg_verify(manifest_path, signature_path, key_file.read_text(encoding='utf-8'),
+               fingerprint, 'pinned release key')
+raw = manifest_path.read_bytes()
+check(len(raw) <= MAX_MANIFEST, 'manifest exceeds the size limit')
+try:
+    manifest = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs)
+except (ValueError, UnicodeError):
+    fail('manifest is not valid UTF-8 JSON')
+required = {'schema', 'product', 'repository', 'release', 'tag', 'channel', 'sequence',
+            'published_at', 'source_commit', 'next_key', 'artifacts'}
+check(isinstance(manifest, dict) and set(manifest) == required, 'manifest fields are invalid')
+check(type(manifest['schema']) is int and manifest['schema'] == 1, 'unsupported manifest schema')
+check(manifest['product'] == 'abood-appinstall'
+      and manifest['repository'] == 'https://github.com/aboodmohd/-AppInstall'
+      and manifest['channel'] == 'stable', 'manifest is for another product, repository or channel')
+check(isinstance(manifest['release'], str)
+      and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest['release']),
+      'invalid release version')
+check(manifest['tag'] == 'v' + manifest['release'] and manifest['tag'] == tag,
+      'manifest does not match the requested tag')
+check(type(manifest['sequence']) is int and 1 <= manifest['sequence'] <= 10**9,
+      'invalid release sequence')
+check(isinstance(manifest['source_commit'], str)
+      and re.fullmatch(r'[0-9a-f]{40}', manifest['source_commit']), 'invalid source commit')
+check(isinstance(manifest['published_at'], str)
+      and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',
+                       manifest['published_at']), 'invalid publication time')
+check(manifest['next_key'] is None or (isinstance(manifest['next_key'], str)
+      and len(manifest['next_key']) <= 32768
+      and 'PRIVATE KEY' not in manifest['next_key']), 'invalid next key')
+artifacts = manifest['artifacts']
+check(isinstance(artifacts, list) and len(artifacts) == 4, 'manifest must describe four artifacts')
+seen_families, seen_names = set(), set()
+for item in artifacts:
+    check(isinstance(item, dict) and set(item) == {'family', 'name', 'size', 'sha256'},
+          'artifact fields are invalid')
+    check(item['family'] in FAMILIES and item['family'] not in seen_families,
+          'artifact family is repeated or invalid')
+    check(isinstance(item['name'], str)
+          and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~-]{0,199}', item['name'])
+          and item['name'] not in seen_names, 'artifact name is unsafe or duplicated')
+    check(type(item['size']) is int and 0 < item['size'] <= 4 * 1024 ** 3,
+          'artifact size is invalid')
+    check(isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']),
+          'artifact hash is invalid')
+    seen_families.add(item['family'])
+    seen_names.add(item['name'])
+check(seen_families == FAMILIES, 'artifact families are incomplete')
+selected = [item for item in artifacts if item['family'] == family]
+check(len(selected) == 1 and selected[0]['name'] == pkg, 'selected package is not the signed artifact')
+if os.path.lexists(directory / pkg):
+    asset = directory / pkg
+    check(asset.is_file() and not asset.is_symlink() and asset.stat().st_size == selected[0]['size'],
+          'Native recovery package size does not match signed evidence')
+patterns = {
+    'arch': r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)-any\.pkg\.tar\.zst',
+    'debian': r'abood-appinstall_([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)_all\.deb',
+    'fedora': r'abood-appinstall-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.noarch\.rpm',
+    'portable': r'appinstall-([0-9]+\.[0-9]+\.[0-9]+)-portable\.tar\.gz',
+}
+match = re.fullmatch(patterns.get(family, r'(never)'), pkg)
+check(match and match.group(1) == manifest['release'] and int(match.group(2)) >= 1,
+      'package identity does not match the signed manifest')
+check(sums_path.is_file() and not sums_path.is_symlink()
+      and sums_path.stat().st_size <= MAX_MANIFEST, 'SHA256SUMS is missing or too large')
+sums = []
+for line in sums_path.read_text(encoding='utf-8').splitlines():
+    item = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+    check(item, 'SHA256SUMS contains an invalid line')
+    sums.append((item.group(1).lower(), item.group(2)))
+check(sorted(sums) == sorted((a['sha256'], a['name']) for a in artifacts),
+      'SHA256SUMS does not match the signed manifest')
+if manifest['next_key'] is not None:
+    next_signature = Path(sys.argv[7]) if len(sys.argv) > 8 else Path('')
+    check(next_signature.is_file() and not next_signature.is_symlink(),
+          'key rotation requires a second signature')
+    gpg_verify(manifest_path, next_signature, manifest['next_key'],
+               key_fingerprint(manifest['next_key']), 'rotation key')
+legacy = None
+if native_old and not os.path.lexists(state_path) and marker is None:
+    legacy = native_legacy_evidence(native_old)
+    (directory / 'legacy-native.json').write_text(json.dumps(legacy, sort_keys=True), encoding='utf-8')
+current = read_state(state_path, legacy)
+digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+check(manifest['sequence'] >= current['sequence'],
+      'release is older than the trusted sequence (unauthorized downgrade)')
+check(not (manifest['sequence'] == current['sequence'] and current['manifest_sha256']
+           and digest != current['manifest_sha256']),
+      'a different release claims an already trusted sequence')
+pending = {'schema': 1, 'sequence': manifest['sequence'], 'manifest_sha256': digest,
+           'release': manifest['release']}
+if manifest['next_key'] is not None:
+    pending['authorized_fingerprint'] = key_fingerprint(manifest['next_key'])
+    pending['authorized_public_key'] = manifest['next_key']
+elif current.get('authorized_fingerprint'):
+    pending['authorized_fingerprint'] = current['authorized_fingerprint']
+    pending['authorized_public_key'] = current['authorized_public_key']
+advance_fd = os.open(directory / 'trust-advance.json',
+                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(advance_fd, 'w', encoding='utf-8') as stream:
+    json.dump(pending, stream, sort_keys=True)
+    stream.flush()
+    os.fsync(stream.fileno())
+print('Signed release verified: v' + manifest['release'] + ' sequence ' + str(manifest['sequence']))
+TRUST
+}
+verify_signed_release() { _trust_python verify "$@"; }
+advance_signed_release() { _trust_python advance "$@"; }
+bootstrap_native_release() { _trust_python bootstrap-native "$1" "" "" "" "$2"; }
+stage_native_evidence() { _trust_python stage-native "$1" "$2" "" "" ""; }
+retire_native_evidence() { _trust_python retire-native "$1" "" "" "" ""; }
 APP_LOCAL_BIN="$HOME/.local/bin/abood-appinstall"
 
 # Every MIME type advertised in io.github.aboodmohd.AppInstall.desktop (handlers + aliases).
@@ -64,7 +593,7 @@ SUPPORTED_IDS="arch cachyos fedora"
 # Optional backends offered after core installation (pacman package names).
 OPTIONAL_PKGS=(flatpak podman distrobox squashfs-tools fuse2 kdialog zenity libnotify)
 
-INSTALLER_VERSION="1.10.3"
+INSTALLER_VERSION="1.10.4"
 
 # ---------------------------------------------------------------------------
 # Flags / state. Defaults respect pre-existing environment values so the test
@@ -80,6 +609,7 @@ NO_OPTIONAL="${NO_OPTIONAL:-0}"
 ALLOW_ARCH_LIKE="${ALLOW_ARCH_LIKE:-0}"
 REMOVE_SOURCE_INSTALL="${REMOVE_SOURCE_INSTALL:-0}"
 UNINSTALL="${UNINSTALL:-0}"
+RECOVER_TRUST="${RECOVER_TRUST:-0}"
 
 # Test hooks (only used by tests/test_install_sh.py and CI; undocumented on
 # purpose so they don't become false compatibility claims in real usage).
@@ -328,7 +858,7 @@ api_get() { # path -> stdout
   printf '%s\n' "$out"
 }
 
-# resolve_release -> "tag|pkg_url|sums_url|pkg_name"
+# resolve_release -> "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url|next_signature_url"
 resolve_release() {
   local json
   local family="${1:-arch}"
@@ -355,21 +885,27 @@ try:
     found = {}
     for asset in data["assets"]:
         name, url = asset["name"], asset["browser_download_url"]
-        if name == "SHA256SUMS" or re.fullmatch(package_pattern, name):
+        if (name in ("SHA256SUMS", "appinstall-release.json",
+                    "appinstall-release.json.asc", "appinstall-release.json.next.asc")
+                or re.fullmatch(package_pattern, name)):
             expected = "https://github.com/aboodmohd/-AppInstall/releases/download/" + tag + "/" + name
             local_fixture = bool(sys.argv[1]) and urlparse(url).scheme == "file" and url.endswith("/" + name)
             if url != expected and not local_fixture:
                 raise ValueError("unexpected asset URL")
-            key = "sums" if name == "SHA256SUMS" else "pkg"
+            key = {"SHA256SUMS": "sums", "appinstall-release.json": "manifest",
+                   "appinstall-release.json.asc": "signature",
+                   "appinstall-release.json.next.asc": "next_signature"}.get(name, "pkg")
             if key in found:
                 raise ValueError("ambiguous release assets")
             found[key] = (name, url)
     pkg, sums = found["pkg"], found["sums"]
+    manifest_asset, signature = found["manifest"], found["signature"]
     if sys.argv[2] == "debian" and not pkg[0].startswith("abood-appinstall_" + tag[1:] + "-"):
         raise ValueError("Debian package version does not match release")
     if sys.argv[2] == "fedora" and not pkg[0].startswith("abood-appinstall-" + tag[1:] + "-"):
         raise ValueError("Fedora RPM version does not match release")
-    print("|".join((tag, pkg[1], sums[1], pkg[0])))
+    next_signature = found.get("next_signature", ("", ""))[1]
+    print("|".join((tag, pkg[1], sums[1], pkg[0], manifest_asset[1], signature[1], next_signature)))
 except (ValueError, KeyError, TypeError):
     sys.exit(4)
 ' "$TEST_RELEASES_JSON" "$family" <<<"$json" || return 4
@@ -803,13 +1339,97 @@ pkg_installed_state_hint() { # installed_version target_version -> words for dry
   esac
 }
 
+native_artifact_name() { # family version-release
+  case "$1" in
+    debian) printf 'abood-appinstall_%s_all.deb\n' "$2" ;;
+    fedora) printf 'abood-appinstall-%s.noarch.rpm\n' "$2" ;;
+    arch) printf 'abood-appinstall-%s-any.pkg.tar.zst\n' "$2" ;;
+  esac
+}
+
+verify_native_payload() { # compare the installed launcher to the signed package
+  local pkg="$1" family="$2" path=/usr/lib/abood-appinstall/appinstall expected actual
+  [[ -f "$path" && ! -L "$path" && "$(readlink -f "$APP_BIN")" == "$path" ]] || return 1
+  case "$family" in
+    debian) expected="$(dpkg-deb --fsys-tarfile "$pkg" | tar -xOf - ".$path" | sha256sum)" || return 1 ;;
+    arch) expected="$(bsdtar -xOf "$pkg" "${path#/}" | sha256sum)" || return 1 ;;
+    fedora)
+      [[ "$(rpm -qp --qf '%{FILEDIGESTALGO}' "$pkg")" == 8 ]] || return 1
+      expected="$(rpm -qp --qf '[%{FILENAMES}|%{FILEDIGESTS}\n]' "$pkg" |
+        awk -F'|' -v path="$path" '$1 == path {print $2}')" || return 1
+      ;;
+  esac
+  actual="$(sha256sum "$path")" || return 1
+  [[ "${expected%% *}" =~ ^[0-9a-f]{64}$ && "${actual%% *}" == "${expected%% *}" ]]
+}
+
+native_recovery_required() {
+  printf 'APPINSTALL_UPDATE_ERROR=recovery-required: %s\n' "$*" >&2
+  die 6 "$*"
+}
+
+recover_native_update() { # pending-directory family installed-version-release
+  local pending="$1" family="$2" installed="$3" pkg tag name
+  [[ -d "$pending" && ! -L "$pending" && "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]] || return 1
+  pkg="$(native_artifact_name "$family" "$installed")"
+  tag="v${installed%-*}"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
+  local names=(appinstall-release.json appinstall-release.json.asc SHA256SUMS "$pkg")
+  local next_signature=""
+  if [[ -f "$pending/appinstall-release.json.next.asc" && ! -L "$pending/appinstall-release.json.next.asc" ]]; then
+    names+=(appinstall-release.json.next.asc)
+  fi
+  for name in "${names[@]}"; do
+    if [[ ! -f "$pending/$name" || -L "$pending/$name" ]] || ! cp -- "$pending/$name" "$TMP_DIR/$name"; then
+      bad "Native recovery evidence is missing: $name"
+      return 1
+    fi
+  done
+  [[ -f "$TMP_DIR/appinstall-release.json.next.asc" ]] &&
+    next_signature="$TMP_DIR/appinstall-release.json.next.asc"
+  if ! verify_signed_release "$TMP_DIR" "$pkg" "$tag" "$family" "" "$next_signature"; then
+    # The floor may already contain this exact manifest (interrupted after the
+    # advance). Its key is recorded, so the evidence is safe to retire.
+    if _trust_python recorded "$TMP_DIR" "" "" "" ""; then
+      _trust_python retire-native "$TMP_DIR" || { bad "Native recovery evidence could not be cleared"; return 1; }
+      cleanup
+      TMP_DIR=""
+      return 0
+    fi
+    bad "Native recovery signature verification failed"
+    return 1
+  fi
+  verify_checksums "$TMP_DIR" "$pkg" || {
+    bad "Native recovery package checksum failed"
+    return 1
+  }
+  verify_native_payload "$TMP_DIR/$pkg" "$family" || {
+    bad "Installed native payload does not match signed evidence"
+    return 1
+  }
+  [[ "$(installed_version "$family")" == "$installed" ]] || {
+    bad "Installed native version changed during recovery"
+    return 1
+  }
+  advance_signed_release "$TMP_DIR" || {
+    bad "Native trust floor could not be advanced"
+    return 1
+  }
+  _trust_python retire-native "$TMP_DIR" || {
+    bad "Native recovery evidence could not be cleared"
+    return 1
+  }
+  cleanup
+  TMP_DIR=""
+}
+
 install_package_file() { # verified pkg path
   local pkg="$1"
   if [[ "${2:-arch}" == fedora ]]; then
     local flags=()
     [[ $ASSUME_YES -eq 1 ]] && flags+=(-y)
     info "Installing package with Fedora DNF: $(basename "$pkg")"
-    run_root dnf "${flags[@]}" install "$pkg" || die 5 "DNF installation failed. Review its output."
+    run_root dnf "${flags[@]}" install "$pkg" || { bad "DNF installation failed. Review its output."; return 5; }
     [[ -e "$APP_BIN" ]] || die 5 "DNF finished but $APP_BIN is missing."
     return 0
   fi
@@ -817,18 +1437,18 @@ install_package_file() { # verified pkg path
     local flags=(--no-install-recommends)
     [[ $ASSUME_YES -eq 1 ]] && flags+=(-y)
     info "Installing package with APT: $(basename "$pkg")"
-    run_root apt-get "${flags[@]}" install "$pkg" || die 5 "APT installation failed. Review the package manager output."
+    run_root apt-get "${flags[@]}" install "$pkg" || { bad "APT installation failed. Review its output."; return 5; }
     [[ -e "$APP_BIN" ]] || die 5 "APT finished but $APP_BIN is missing."
     return 0
   fi
   info "Installing package: pacman -U $(basename "$pkg")"
   if [[ $TTY_OK -eq 1 && -z "$DESKTOP_UPDATE" ]]; then
-    run_root pacman -U --needed -- "$pkg" || die 5 "pacman reported an error and the package was not installed. Review pacman's message; nothing else was changed by this script."
+    run_root pacman -U --needed -- "$pkg" || { bad "pacman reported an error. Review its output."; return 5; }
   else
     if [[ $ASSUME_YES -ne 1 ]]; then
       die 2 "Package install needs explicit consent in a noninteractive context. Re-run with --yes (or from a terminal)."
     fi
-    run_root pacman -U --needed --noconfirm -- "$pkg" || die 5 "pacman reported an error and the package was not installed."
+    run_root pacman -U --needed --noconfirm -- "$pkg" || { bad "pacman reported an error. Review its output."; return 5; }
   fi
   [[ -e "$APP_BIN" ]] || die 5 "pacman finished but $APP_BIN is missing — treat the install as failed and re-run."
   if [[ -f /usr/lib/abood-appinstall/install_mode.py ]]; then
@@ -912,6 +1532,7 @@ Flags:
   --remove-source-install  consent to removing a conflicting user-local AppInstall (records preserved)
   --allow-arch-like        enable other arch-like distros outside the tested list (use at your own risk)
   --uninstall              remove AppInstall; offers restoring previous associations
+  --recover-trust          reconcile a locally interrupted signed update
   --dry-run                show the plan; change nothing
   --help                   show this help
   --version                print installer version
@@ -941,6 +1562,7 @@ parse_flags() {
       --remove-source-install) REMOVE_SOURCE_INSTALL=1 ;;
       --allow-arch-like) ALLOW_ARCH_LIKE=1 ;;
       --uninstall) UNINSTALL=1 ;;
+      --recover-trust) RECOVER_TRUST=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --help|-h) usage; exit 0 ;;
       --version) printf 'appinstall-installer %s\n' "$INSTALLER_VERSION"; exit 0 ;;
@@ -1067,6 +1689,17 @@ main() {
   prepare_tty
 
   # --- 7. resolve the latest stable release ---------------------------
+  if [[ $DESKTOP_CHECK -eq 0 && $DRY_RUN -eq 0 ]]; then
+    local trust_dir="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall" native_lock_fd
+    have_cmd flock || die 2 "Install util-linux to lock the native update transaction."
+    mkdir -p -- "$trust_dir"
+    [[ ! -L "$trust_dir/.native-update.lock" &&
+       ( ! -e "$trust_dir/.native-update.lock" || -f "$trust_dir/.native-update.lock" ) ]] ||
+      die 6 "Invalid native update lock; recovery is required."
+    (umask 077; : >> "$trust_dir/.native-update.lock")
+    exec {native_lock_fd}>>"$trust_dir/.native-update.lock"
+    flock -n "$native_lock_fd" || die 5 "Another AppInstall native update is active."
+  fi
   local installed_rel="" installed="0"
   installed_rel="$(installed_version "$family")" || true
   if [[ -z "$installed_rel" ]] &&
@@ -1078,11 +1711,40 @@ main() {
   fi
   [[ -n "$installed_rel" ]] && installed=1
 
+  local pending_native="${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/native-update-pending"
+  if [[ -e "$pending_native" || -L "$pending_native" ]]; then
+    if [[ $DESKTOP_CHECK -eq 1 ]]; then
+      native_recovery_required "A signed native update is pending recovery."
+    fi
+    if [[ $RECOVER_TRUST -eq 1 || -n "$DESKTOP_UPDATE" ]]; then
+      if ! recover_native_update "$pending_native" "$family" "$installed_rel"; then
+        native_recovery_required "Local signed evidence could not verify the installed native package."
+      fi
+      if [[ -n "$DESKTOP_UPDATE" ]]; then
+        printf 'APPINSTALL_UPDATED=%s\n' "$DESKTOP_UPDATE"
+      else
+        info "Trust state reconciled from local signed evidence."
+      fi
+      return 0
+    fi
+    native_recovery_required "A signed native update is pending recovery."
+  fi
+  if [[ $RECOVER_TRUST -eq 1 ]]; then
+    if ! _trust_python native-status "" "" "" "" "$installed_rel"; then
+      native_recovery_required "No local signed native recovery evidence is available."
+    fi
+    info "No native trust recovery is pending."
+    return 0
+  fi
+  if ! _trust_python native-status "" "" "" "" "$installed_rel"; then
+    native_recovery_required "Installed native version and trust floor differ without recovery evidence."
+  fi
+
   info "Resolving the latest stable release from GitHub (drafts and prereleases are never used)…"
   local release tag pkg_url sums_url pkg_name
   release="$(resolve_release "$family")" ||
     die 4 "No $PACKAGE_ID asset for $family in the latest stable release, or the release could not be fetched. Legacy appinstall assets are not accepted."
-  IFS='|' read -r tag pkg_url sums_url pkg_name <<<"$release"
+  IFS='|' read -r tag pkg_url sums_url pkg_name manifest_url signature_url next_signature_url <<<"$release"
   local pkg_ver
   pkg_ver="$(package_version_from_asset "$pkg_name")"
   info "Latest stable: ${tag} — asset: ${pkg_name}"
@@ -1116,7 +1778,7 @@ main() {
   fi
 
   # --- 9. install decision -----------------------------------------------
-  local already_current=0
+  local already_current=0 native_evidence_staged=0
   if ((installed == 1)); then
     case "$(version_relation "$installed_rel" "$pkg_ver" "$family")" in
       eq)
@@ -1147,12 +1809,38 @@ main() {
     fi
   fi
 
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
+  info "Downloading the signed release manifest to a private temp directory…"
+  download_to "$manifest_url" "${TMP_DIR}/appinstall-release.json" ||
+    die 4 "Signed release manifest download failed; nothing was installed."
+  download_to "$signature_url" "${TMP_DIR}/appinstall-release.json.asc" ||
+    die 4 "Release signature download failed; nothing was installed."
+  download_to "$sums_url" "${TMP_DIR}/SHA256SUMS" ||
+    die 4 "Checksum manifest download failed; nothing was installed."
+  info "Verifying the signed release manifest…"
+  local legacy_native=""
+  if ((installed == 1 && already_current == 0)); then
+    legacy_native="$installed_rel"
+  fi
+  local next_signature_file=""
+  if [[ -n "$next_signature_url" ]]; then
+    download_to "$next_signature_url" "${TMP_DIR}/appinstall-release.json.next.asc" ||
+      die 4 "Rotation signature download failed; nothing was installed."
+    next_signature_file="${TMP_DIR}/appinstall-release.json.next.asc"
+  fi
+  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family" "$legacy_native" "$next_signature_file"; then
+    bad "Release signature verification FAILED."
+    bad "Nothing was installed. Do not disable verification; check your network or proxy,"
+    bad "or report this at $PROJECT_URL/issues."
+    log_write "signature-failed tag=${tag}"
+    exit 3
+  fi
+  info "Signed release manifest verified."
+
   if ((already_current == 0)); then
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
-    info "Downloading package and checksum manifest to a private temp directory…"
+    info "Downloading package to the private temp directory…"
     download_to "$pkg_url"  "${TMP_DIR}/${pkg_name}"   || die 4 "Package download failed; nothing was installed."
-    download_to "$sums_url" "${TMP_DIR}/SHA256SUMS"    || die 4 "Manifest download failed; nothing was installed."
-    info "Verifying checksum (sha256sum -c SHA256SUMS)…"
+    info "Verifying checksum against the signed manifest (sha256sum -c SHA256SUMS)…"
     if ! verify_checksums "$TMP_DIR" "$pkg_name"; then
       bad "Checksum verification FAILED (or manifest mismatch)."
       bad "The downloaded package has been deleted. Nothing was installed."
@@ -1182,9 +1870,32 @@ main() {
         grep -Fxq -- "$entry" <<<"$metadata" || die 3 "Arch package metadata did not match the selected release."
       done
     fi
-    install_package_file "${TMP_DIR}/${pkg_name}" "$family"
+    [[ "$(installed_version "$family")" == "$installed_rel" ]] ||
+      die 5 "The installed package changed during verification; check again."
+    stage_native_evidence "$TMP_DIR" "$pkg_name" ||
+      die 6 "Local signed native evidence could not be preserved; nothing was installed."
+    native_evidence_staged=1
+    if ! bootstrap_native_release "$TMP_DIR" "$legacy_native"; then
+      retire_native_evidence "$TMP_DIR" || true
+      die 6 "Legacy native trust recovery is required; nothing was installed."
+    fi
+    if ! install_package_file "${TMP_DIR}/${pkg_name}" "$family"; then
+      if [[ "$(installed_version "$family")" == "$installed_rel" &&
+            ! -e "${XDG_STATE_HOME:-$HOME/.local/state}/appinstall/.source-update" ]]; then
+        retire_native_evidence "$TMP_DIR" || true
+      fi
+      die 5 "Native package installation failed; review the package manager output."
+    fi
     [[ "$(installed_version "$family")" == "$pkg_ver" ]] ||
       die 5 "The installed package identity and version could not be verified."
+  fi
+  if ! advance_signed_release "$TMP_DIR"; then
+    printf '%s\n' 'APPINSTALL_UPDATE_ERROR=recovery-required: The package is installed, but the trust-state floor could not be recorded.' >&2
+    die 6 "The package is installed, but the trust-state floor could not be recorded. Re-run the installer to reconcile; the previous floor still blocks older releases."
+  fi
+  if ((native_evidence_staged == 1)); then
+    retire_native_evidence "$TMP_DIR" ||
+      native_recovery_required "The trust floor advanced, but local signed evidence could not be cleared."
   fi
 
   if [[ -n "$DESKTOP_UPDATE" ]]; then

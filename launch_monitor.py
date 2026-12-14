@@ -163,18 +163,9 @@ def registry():
         return {}
 
 
-def recover_registry_from_backups():
-    """Rebuild lost records from preserved launcher metadata and backups.
-
-    Detached launchers keep X-AppInstall-LaunchID and the original text is
-    stored in the private backup at install time, so a missing registry need
-    not abandon them. Only AppInstall-marked launchers are considered.
-    """
+def _marked_standalone_entries():
     root = Path(os.environ.get('XDG_DATA_HOME',
                                Path.home()/'.local/share'))/'applications'
-    if not root.is_dir():
-        return 0
-    recovered = 0
     for path in root.glob('*.desktop'):
         if path.is_symlink():
             continue
@@ -183,8 +174,19 @@ def recover_registry_from_backups():
         except (OSError, UnicodeError, configparser.Error):
             continue
         key = values.get('X-AppInstall-LaunchID', '')
-        if not key or key.startswith(('deb:', 'rpm:')):
-            continue
+        if key and not key.startswith(('deb:', 'rpm:')):
+            yield path, values, key
+
+
+def recover_registry_from_backups():
+    """Rebuild lost records from preserved launcher metadata and backups.
+
+    Detached launchers keep X-AppInstall-LaunchID and the original text is
+    stored in the private backup at install time, so a missing registry need
+    not abandon them. Only AppInstall-marked launchers are considered.
+    """
+    recovered = 0
+    for path, values, key in _marked_standalone_entries():
         backup = state_root()/'launcher-backups'/hashlib.sha256(key.encode()).hexdigest()
         if backup.is_file():
             original = backup.read_text()
@@ -197,12 +199,35 @@ def recover_registry_from_backups():
                 continue
             original = re.sub(r'^Exec=.*$', lambda _: 'Exec='+command,
                               path.read_text(), flags=re.MULTILINE)
+        runtime = None
+        if key.startswith('appimage:'):
+            # The backup's Exec is AppInstall's own monitor command. Rebuild an
+            # independent command from the launcher's verified AppImage fields
+            # so the entry keeps working after the manager is removed.
+            manifest = Path(values.get('X-AppInstall-Manifest', ''))
+            try:
+                if (manifest.is_file() and not manifest.is_symlink()
+                        and manifest.resolve().is_relative_to(data_root().resolve())):
+                    details = json.loads(manifest.read_text(encoding='utf-8'))
+                    if isinstance(details, dict):
+                        runtime = dict(target=str(details.get('target', '')),
+                                       generation=str(details.get('generation', '')),
+                                       appdir=str(details.get('fallback', '')),
+                                       working_directory=str(details.get('working_directory', '')))
+            except (OSError, ValueError, TypeError):
+                runtime = None
+            target = values.get('X-AppInstall-Exec', '')
+            appdir = runtime.get('appdir') if runtime else ''
+            if appdir and not Path(appdir).is_symlink() and (Path(appdir)/'AppRun').is_file():
+                command = desktop_quote(str(Path(appdir)/'AppRun'))
+            elif target and not Path(target).is_symlink() and Path(target).is_file():
+                command = desktop_quote(target)
         spec = dict(key=key, name=values.get('Name', key), format='recovered',
                     desktop=str(path), original_text=original,
                     desktop_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
                     command=command, cwd='',
                     icon=values.get('Icon', ''), terminal=False, actions={},
-                    backup=str(backup))
+                    backup=str(backup), **({'runtime': runtime} if runtime else {}))
         update_registry(key, spec)
         recovered += 1
     return recovered
@@ -447,8 +472,26 @@ def standalone_launcher(spec, action=None):
                          'export APPDIR=' + shlex.quote(str(appdir)),
                          'export APPIMAGE=' + shlex.quote(str(target)),
                          'cd ' + shlex.quote(str(appdir))]
+    fuse_guard = []
+    if (not env_lines and isinstance(runtime, dict) and runtime.get('target')
+            and spec.get('format') in ('appimage', 'recovered')):
+        # Explain an unavailable FUSE instead of failing inside the runtime.
+        # Never retry the application through extraction: that could execute
+        # it twice after an ambiguous failure.
+        fuse_guard = [
+            'fuse_helper=""',
+            'for name in fusermount fusermount3; do',
+            '  if command -v "$name" >/dev/null 2>&1; then fuse_helper=1; break; fi',
+            'done',
+            'if [ -z "${APPIMAGE_EXTRACT_AND_RUN:-}" ] && '
+            '{ [ ! -e /dev/fuse ] || [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ] || [ -z "$fuse_helper" ]; }; then',
+            '  echo "This application was installed for FUSE execution, but FUSE is unavailable." >&2',
+            '  echo "Reinstall it as an extracted copy, or set APPIMAGE_EXTRACT_AND_RUN=1 to try extraction." >&2',
+            '  exit 1',
+            'fi',
+        ]
     monitor = str(Path(__file__).resolve())
-    lines = ['#!/bin/sh'] + env_lines + [
+    lines = ['#!/bin/sh'] + env_lines + fuse_guard + [
              'monitor='+shlex.quote(monitor),
              'registry="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/launchers.json"',
              'if [ -f "$monitor" ] && [ -f "$registry" ] && '
@@ -846,6 +889,12 @@ def migrate_standalone_launchers():
     Only entries whose bytes still match our recorded hash are rewritten;
     user-customized entries are reported and left untouched.
     """
+    # A fresh package install must not create container state just to lock a
+    # no-op. Recheck any migration candidates under the normal operation lock.
+    root = data_root()
+    if (not any(os.path.lexists(root / name) for name in ('containers', 'launchers.json'))
+            and next(_marked_standalone_entries(), None) is None):
+        return dict(migrated=[], skipped=[])
     try:
         with container_operation_lock():
             return _migrate_standalone_launchers()

@@ -205,6 +205,32 @@ def publish_themed_icon(source, target):
         print(f'Shared icon not installed: {error}', file=sys.stderr)
 
 
+def extracted_size(executable, offset):
+    """Conservative uncompressed size from unsquashfs metadata, or None.
+
+    The squashfs superblock does not record a total uncompressed size, so the
+    metadata listing is summed. This never executes code from the image.
+    """
+    try:
+        result = subprocess.run(
+            ['unsquashfs', '-no-progress', '-ll', '-o', str(offset), str(executable)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    total = 0
+    for line in result.stdout.decode(errors='replace').splitlines():
+        parts = line.split()
+        if len(parts) < 3 or not parts[0] or parts[0][0] == 'd':
+            continue
+        try:
+            total += int(parts[2])
+        except (ValueError, IndexError):
+            continue
+    return total or None
+
+
 def install(source, destination, fallback=False):
     from launch_monitor import appimage_operation_lock
     with appimage_operation_lock():
@@ -219,8 +245,20 @@ def _install(source, destination, fallback=False):
     destination.mkdir(parents=True, exist_ok=True)
     apps.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
-    if source.stat().st_size > shutil.disk_usage(destination).free:
-        raise OSError(errno.ENOSPC, 'Not enough free space for the AppImage', str(destination))
+    # The image is stored and its contents are extracted during installation.
+    # Checking only the compressed size cannot detect a highly compressible
+    # (or malicious) image that expands far beyond the free space.
+    required = source.stat().st_size
+    offset = squashfs_offset(source)
+    estimate = (extracted_size(source, offset)
+                if offset is not None and shutil.which('unsquashfs') else None)
+    if estimate is not None:
+        required += estimate + (16 << 20)  # extracted tree, stored image, metadata
+    free = shutil.disk_usage(destination).free
+    if required > free:
+        raise OSError(errno.ENOSPC,
+                      f'Not enough free space: need about {required} bytes, {free} available',
+                      str(destination))
     # Stage one copy on the destination filesystem, not a second full copy in /tmp.
     generation = Path(tempfile.mkdtemp(prefix='.appinstall-', dir=destination))
     ident = uuid.uuid4().hex
@@ -282,7 +320,7 @@ def _install(source, destination, fallback=False):
             if not (Path(extracted)/'AppRun').exists():
                 raise RuntimeError('Extracted AppImage has no AppRun launcher.')
         shutil.rmtree(scratch)
-        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation))
+        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation), runtime_strategy='extracted' if fallback else 'fuse')
         helper = Path(__file__).resolve()
         comment = desktop_text(meta.get('Comment', 'AppImage application' if root else 'AppImage application. Detailed preview unavailable; the image was not executed.'))
         lines = ['[Desktop Entry]', 'Type=Application', 'Name='+name,
@@ -311,7 +349,10 @@ def _install(source, destination, fallback=False):
         staged_manifest.replace(manifest)
         staged_entry.replace(entry)
         import launch_monitor
+        registry_key = 'appimage:' + ident
+        previous_record = None
         try:
+            previous_record = launch_monitor.registry().get(registry_key)
             launch_monitor.wrap_appimage(entry, manifest)
         except Exception:
             if old_entry is None:
@@ -322,6 +363,16 @@ def _install(source, destination, fallback=False):
                 manifest.unlink(missing_ok=True)
             else:
                 manifest.write_bytes(old_manifest)
+            try:
+                try:
+                    current = launch_monitor.registry()
+                except (OSError, ValueError):
+                    current = None
+                if previous_record is not None or (current is not None and registry_key in current):
+                    launch_monitor.update_registry(registry_key, previous_record)
+            except (OSError, ValueError) as registry_error:
+                print('Could not restore the launcher registry: ' +
+                      str(registry_error), file=sys.stderr)
             raise
     except Exception:
         shutil.rmtree(generation, ignore_errors=True)

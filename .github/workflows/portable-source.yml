@@ -42,17 +42,17 @@ jobs:
             debian)
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                bash python3 git tar gzip coreutils xdg-utils util-linux passwd
+                bash python3 git tar gzip coreutils xdg-utils util-linux passwd gnupg gpgv
               ;;
             fedora)
-              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils
+              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils gnupg2
               ;;
             arch)
               pacman -Syu --noconfirm
-              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow
+              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg
               ;;
             alpine)
-              apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow
+              apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow gnupg gpgv
               ;;
           esac
 
@@ -60,18 +60,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash tools/build_portable.sh dist
-          version="$(sed -n 's/^pkgver=//p' PKGBUILD)"
-          archive="dist/appinstall-${version}-portable.tar.gz"
+          meta="$(python3 tools/ci_portable_install.py "$GITHUB_WORKSPACE" /tmp/appinstall-portable-check)"
+          archive="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["archive"])' "$meta")"
+          version="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$meta")"
           test -s "$archive"
           tar -tzf "$archive" | grep -Fx "appinstall-${version}/install-user.sh"
           tar -tzf "$archive" | grep -Fx "appinstall-${version}/manager_ui/main.qml"
           tar -tzf "$archive" | grep -Fx "appinstall-${version}/repository_catalog.py"
-          mkdir -p /tmp/appinstall-portable-check
-          tar -xzf "$archive" -C /tmp/appinstall-portable-check
           printf '%s\n' "$version" >/tmp/appinstall-expected-version
-          test -f "/tmp/appinstall-portable-check/appinstall-${version}/integration.py"
-          sha256sum "$archive" >dist/PORTABLE-SHA256SUMS
+          test -f "/tmp/appinstall-portable-check/extracted/appinstall-${version}/integration.py"
+          mkdir -p dist
+          cp "$archive" dist/
+          sha256sum "dist/$(basename "$archive")" >dist/PORTABLE-SHA256SUMS
           sha256sum -c dist/PORTABLE-SHA256SUMS
 
       - name: Test non-root source install, real update, rollback and uninstall
@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           version="$(cat /tmp/appinstall-expected-version)"
           useradd -m -s /bin/bash appinstall-test
-          cp tools/ci_portable_upgrade.py /tmp/appinstall-portable-check/ci_portable_upgrade.py
+          cp tools/{ci_portable_upgrade,signed_release_fixture}.py /tmp/appinstall-portable-check/extracted/
           chown -R appinstall-test:appinstall-test /tmp/appinstall-portable-check
           runuser -u appinstall-test -- env \
             HOME=/home/appinstall-test \
@@ -89,8 +89,11 @@ jobs:
             QT_QPA_PLATFORM=offscreen \
             bash -c '
               set -e
-              cd /tmp/appinstall-portable-check/appinstall-'"$version"'
-              bash ./install-user.sh
+              cd /tmp/appinstall-portable-check/extracted/appinstall-'"$version"'
+              bash ./install-user.sh \
+                --release-manifest /tmp/appinstall-portable-check/fixture/appinstall-release.json \
+                --release-signature /tmp/appinstall-portable-check/fixture/appinstall-release.json.asc \
+                --release-archive /tmp/appinstall-portable-check/dist/appinstall-'"$version"'-portable.tar.gz
               test -x "$HOME/.local/bin/abood-appinstall"
               test "$("$HOME/.local/bin/abood-appinstall" --version)" = "appinstall '"$version"'"
               test -f "$HOME/.local/share/appinstall/manager_ui/main.qml"

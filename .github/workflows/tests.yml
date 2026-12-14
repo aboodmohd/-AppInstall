@@ -33,3 +33,165 @@ jobs:
         run: bash -n appinstall install-user.sh appinstall.install
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+  owner-fixtures:
+    name: Owner test fixtures (DEB, Flatpak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Build the AppImage and DEB fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools curl dpkg-dev
+          bash tools/owner_test_packages.sh "$RUNNER_TEMP/owner-fixtures"
+      - name: Build a genuine small Flatpak bundle
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+          mkdir -p flatpak
+          printf '#!/bin/sh\nprintf "AppInstall owner probe: %%s\\n" "$*"\n' > flatpak/owner-probe
+          cat > flatpak/io.github.aboodmohd.AppInstallProbe.json <<'JSON'
+          {
+            "id": "io.github.aboodmohd.AppInstallProbe",
+            "runtime": "org.freedesktop.Platform",
+            "runtime-version": "24.08",
+            "sdk": "org.freedesktop.Sdk",
+            "command": "owner-probe",
+            "finish-args": ["--share=network"],
+            "modules": [
+              {
+                "name": "owner-probe",
+                "buildsystem": "simple",
+                "build-commands": ["install -Dm755 owner-probe /app/bin/owner-probe"],
+                "sources": [{"type": "file", "path": "owner-probe"}]
+              }
+            ]
+          }
+          JSON
+          flatpak-builder --user --repo=flatpak/repo --force-clean flatpak/build flatpak/io.github.aboodmohd.AppInstallProbe.json
+          flatpak build-bundle flatpak/repo "$RUNNER_TEMP/owner-fixtures/io.github.aboodmohd.AppInstallProbe.flatpak" io.github.aboodmohd.AppInstallProbe
+          ls -lh "$RUNNER_TEMP/owner-fixtures"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-test-fixtures
+          path: ${{ runner.temp }}/owner-fixtures/
+          if-no-files-found: error
+
+  owner-fixtures-rpm:
+    name: Owner test fixture (RPM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: fedora:44
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Build the RPM fixture
+        run: |
+          set -euo pipefail
+          dnf -y install rpm-build tar gzip python3
+          bash tools/owner_test_packages.sh /tmp/owner-rpm
+          mkdir -p owner-rpm
+          find /tmp/owner-rpm -name '*.rpm' -exec cp {} owner-rpm/ \;
+          ls -lh owner-rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-test-fixture-rpm
+          path: owner-rpm/*.rpm
+          if-no-files-found: error
+
+  fuse-degraded:
+    name: FUSE unavailable, inaccessible and FUSE3-only runtime matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Install fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools curl
+      - name: Run disposable-container matrix
+        run: bash tools/ci_fuse_degraded.sh
+
+  fuse-runtime:
+    name: Genuine FUSE execution and extracted fallback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+      - name: Install FUSE and SquashFS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2 squashfs-tools curl file zsync desktop-file-utils
+      - name: Build a trusted type-2 AppImage fixture
+        run: |
+          set -euo pipefail
+          mkdir -p fixture/AppDir
+          printf '[Desktop Entry]\nType=Application\nName=FuseFixture\nExec=AppRun --flag\n' \
+            > fixture/AppDir/fixture.desktop
+          cat > fixture/AppDir/AppRun <<'SH'
+          #!/bin/sh
+          printf '%s|%s|%s|%s\n' "$*" "$PWD" "${APPDIR:-}" "${APPIMAGE:-}" >> "$MARK_LOG"
+          SH
+          chmod +x fixture/AppDir/AppRun
+          mksquashfs fixture/AppDir fixture/payload.squashfs -noappend -no-progress
+          curl -fsSL --retry 3 -o fixture/runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          echo '617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  fixture/runtime' | sha256sum -c -
+          cat fixture/runtime fixture/payload.squashfs > fixture/FuseFixture.AppImage
+          chmod +x fixture/FuseFixture.AppImage
+      - name: Verify passive verdict and genuine execution
+        run: |
+          set -euo pipefail
+          export MARK_LOG="$PWD/marker.log"
+          ls -l /dev/fuse
+          strategy="$(python3 fuse_probe.py --strategy fixture/FuseFixture.AppImage)"
+          echo "probe strategy: $strategy"
+          test "$strategy" = fuse
+          : > "$MARK_LOG"
+          ./fixture/FuseFixture.AppImage --flag
+          awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+          echo 'PASS: genuine FUSE execution preserved argument, APPDIR and APPIMAGE'
+          : > "$MARK_LOG"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./fixture/FuseFixture.AppImage --flag
+          awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+          echo 'PASS: extracted fallback preserved argument and environment'
+      - name: Genuine AppImage update, interruption and failed-update rollback
+        run: bash tools/ci_appimage_update_qualification.sh "$RUNNER_TEMP/appimage-update-lab"
+      - name: Independence of FUSE and extracted installations after manager removal
+        run: |
+          set -euo pipefail
+          export HOME="$PWD/fixture/home"
+          export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config"
+          export XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache"
+          export APPINSTALL_APP_RUNTIME="$HOME/runtime"
+          export MARK_LOG="$PWD/marker.log"
+          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+          python3 integration.py
+          helper="$XDG_DATA_HOME/appinstall/appimage_backend.py"
+          python3 "$helper" fixture/FuseFixture.AppImage "$HOME/Applications-fuse"
+          python3 "$helper" fixture/FuseFixture.AppImage "$HOME/Applications-extracted" --extract
+          run_entries() {
+            for entry in "$XDG_DATA_HOME"/applications/appinstall-*.desktop; do
+              command="$(sed -n 's/^Exec=//p' "$entry" | sed 's/ *%[fFuU]*$//')"
+              : > "$MARK_LOG"
+              sh -c "$command"
+              awk -F'|' 'NF == 4 && $1 ~ /--flag/ && $3 != "" && $4 ~ /FuseFixture.AppImage/ { found = 1 } END { exit !found }' "$MARK_LOG"
+            done
+          }
+          run_entries
+          echo 'PASS: both strategies run before manager removal'
+          "$HOME/.local/bin/abood-appinstall-uninstall"
+          test ! -e "$XDG_DATA_HOME/appinstall/launch_monitor.py"
+          run_entries
+          echo 'PASS: both strategies run after manager removal'
+          python3 integration.py
+          PYTHONPATH="$XDG_DATA_HOME/appinstall" python3 -c 'import launch_monitor, pathlib; records = launch_monitor.registry(); assert len(records) == 2, records; assert all(pathlib.Path(r["standalone_launcher"]).is_file() for r in records.values()); print("PASS: manager rediscovered", sorted(records))'
+          run_entries
+          echo 'PASS: both strategies run after reinstallation and rediscovery'

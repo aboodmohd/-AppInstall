@@ -1210,6 +1210,17 @@ class BridgeUpdateTests(QmlManagerBase):
         self.assertIn('internet', detailed.lower())
         self.assertIn('curl: (7)', detailed)
 
+    def test_self_update_recovery_is_not_a_retryable_install_failure(self):
+        self.bridge._update_tag = 'v1.4.1'
+        self.bridge.installUpdate()
+        self.process.readAll.return_value = QtCore.QByteArray(
+            b'APPINSTALL_UPDATE_ERROR=recovery-required: Signed recovery evidence is pending.\n')
+        with patch.object(self.bridge, '_show_update_details') as details:
+            self.bridge._update_finished(6, QtCore.QProcess.ExitStatus.NormalExit)
+        self.assertEqual(self.bridge._update_status, 'AppInstall update recovery required')
+        self.assertEqual(self.bridge._update_tag, '')
+        self.assertIn('--recover-trust', details.call_args.args[1])
+
     def test_timeout_kills_the_helper_process_group(self):
         fake = MagicMock()
         fake.processId.return_value = 4242

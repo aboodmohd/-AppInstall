@@ -31,7 +31,7 @@ jobs:
       EXPECTED_TREE: 26f4b01b34c5f337a01272c4ec0395cc8b246b5e
       BUILD_RUN_ID: "44307640711"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
 

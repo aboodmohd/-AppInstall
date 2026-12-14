@@ -51,6 +51,20 @@ def enriched_metadata(file, ref):
     return ref
 
 
+def appimage_strategy_text(file):
+    """Plain-language execution strategy; detection never runs the image."""
+    try:
+        import fuse_probe
+        result = fuse_probe.assess(file)
+    except Exception:
+        return 'Compatibility could not be determined.'
+    if result['strategy'] == 'fuse':
+        return 'Direct FUSE launch (prerequisites detected).'
+    if result['strategy'] == 'extract':
+        return 'Extracted launch copy: ' + result['reason']
+    return 'Not available: ' + result['reason']
+
+
 def main():
     if sys.argv[1] in ('--question', '--error'):
         from qt_compat import QtCore, QtWidgets
@@ -192,6 +206,8 @@ def review_window(file, kind, ref, name, description, icon, details):
     facts.setContentsMargins(0, 4, 0, 0)
     rows = [('Format', kind), ('Size', size_text or '—'),
             ('Destination', 'System-wide — administrator required' if kind in ('deb', 'rpm') else 'Install for your account')]
+    if kind == 'appimage':
+        rows.append(('Execution', appimage_strategy_text(file)))
     for row, (label, value) in enumerate(rows):
         key = QLabel(label)
         key.setStyleSheet('color: palette(window-text);')

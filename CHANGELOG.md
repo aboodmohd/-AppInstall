@@ -1,5 +1,22 @@
 # AppInstall Changelog
 
+## 1.10.4 — Signed Releases & Trust Recovery (published 2026-12-08)
+
+- Release manifests are GPG-signed and verified before parsing; artifacts are
+  checked for exact name, size and SHA-256 against the authenticated manifest.
+- A monotonic anti-replay sequence floor and a security-era marker are stored
+  privately and never reset silently.
+- Legacy unsigned-era migrations use an explicit unauthenticated zero floor;
+  signed-era installations with missing state require recovery.
+- Fresh portable installs are authenticated before installation and record
+  their verified sequence after the source transaction commits.
+- Interrupted native and portable updates recover from retained signed
+  evidence, with distinct `recovery-required` reporting.
+- Key rotation is dual-signed, stores the authorized replacement key and
+  retires the original signing authority.
+- Build attestations and an owner-only publication gate verify the exact
+  repository, workflow, source ref, digest, signed tag owner and artifacts.
+
 ## 1.10.3 — Lifecycle Reliability & Cleanup (published 2026-12-06)
 
 - Application runtime assets now live outside the AppInstall manager data tree.

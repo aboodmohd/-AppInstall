@@ -41,20 +41,31 @@ else
     installer=/usr/lib/abood-appinstall/appinstall-installer
 fi
 rm -- "$old"
-sha256sum "$new" > SHA256SUMS
-cp SHA256SUMS correct-sums
-python3 - "$new" <<'PY'
+PYTHONPATH="$fixture/source" python3 - "$FAMILY" "$new" "$installer" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-prefix = "https://github.com/aboodmohd/-AppInstall/releases/download/v1.2.3/"
+from tools.signed_release_fixture import NAMES, create_fixture
+
+family, package, installer = sys.argv[1:]
+version = "1.2.3"
+assets = {family: Path(package)}
+for other, name in NAMES.items():
+    if other != family:
+        path = Path(name.format(v=version))
+        path.write_text(f"Unused {other} test asset\n")
+        assets[other] = path
+create_fixture("signed", version, assets, installer=installer)
+prefix = f"https://github.com/aboodmohd/-AppInstall/releases/download/v{version}/"
 Path("release.json").write_text(json.dumps({
-    "tag_name": "v1.2.3", "draft": False, "prerelease": False,
+    "tag_name": "v" + version, "draft": False, "prerelease": False,
     "assets": [{"name": name, "browser_download_url": prefix + name}
-               for name in (sys.argv[1], "SHA256SUMS")],
+               for name in (package, "SHA256SUMS", "appinstall-release.json",
+                            "appinstall-release.json.asc")],
 }))
 PY
+cp signed/SHA256SUMS signed/correct-sums
 
 # Redirect only the updater's expected HTTPS URLs to known local files.
 cat > "$fixture/bin/curl" <<'SHIM'
@@ -71,7 +82,9 @@ case "${args[-1]}" in
     https://github.com/aboodmohd/-AppInstall/releases/download/v1.2.3/*)
         name="${args[-1]##*/}"
         case "$name" in
-            SHA256SUMS|abood-appinstall-1.2.3-1-any.pkg.tar.zst|abood-appinstall_1.2.3-1_all.deb)
+            SHA256SUMS|appinstall-release.json|appinstall-release.json.asc)
+                cp "$APPINSTALL_FIXTURE/signed/$name" "$output" ;;
+            abood-appinstall-1.2.3-1-any.pkg.tar.zst|abood-appinstall_1.2.3-1_all.deb)
                 cp "$APPINSTALL_FIXTURE/$name" "$output" ;;
             *) exit 22 ;;
         esac ;;
@@ -87,8 +100,14 @@ set -euo pipefail
 [[ "$1" == --disable-internal-agent ]]
 shift
 [[ "$1" == /usr/bin/pacman || "$1" == /usr/bin/apt-get ]]
-[[ "$APPINSTALL_AUTHORIZATION" == allow ]] || exit 126
-exec sudo -n -- "$@"
+case "$APPINSTALL_AUTHORIZATION" in
+    allow) exec sudo -n -- "$@" ;;
+    interrupt)
+        sudo -n -- "$@"
+        kill -KILL "$PPID"
+        ;;
+    *) exit 126 ;;
+esac
 SHIM
 chmod 755 /usr/bin/pkexec
 printf '%s\n' 'appinstall-ci ALL=(root) NOPASSWD: /usr/bin/pacman, /usr/bin/apt-get' > /etc/sudoers.d/appinstall-ci
@@ -99,23 +118,76 @@ run_update() {
     shift
     runuser -u appinstall-ci -- env PATH="$fixture/bin:$PATH" \
         APPINSTALL_FIXTURE="$fixture/feed" APPINSTALL_AUTHORIZATION="$decision" \
-        "$installer" "$@"
+        bash "$fixture/feed/signed/install-trust-test.sh" "$@"
 }
 
 run_update deny --desktop-check | grep -Fx 'APPINSTALL_UPDATE=v1.2.3'
-if run_update deny --desktop-update v1.2.3; then exit 1; fi
-test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
-
-printf '%064d  %s\n' 0 "$new" > SHA256SUMS
 status=0
-run_update allow --desktop-update v1.2.3 || status=$?
-test "$status" -eq 3
+run_update allow --desktop-update v1.2.3 > missing-evidence.log 2>&1 || status=$?
+if [[ "$status" -eq 0 ]] || ! grep -F 'Legacy native registry evidence' missing-evidence.log; then
+    cat missing-evidence.log >&2
+    exit 1
+fi
 test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
-mv correct-sums SHA256SUMS
+runuser -u appinstall-ci -- bash -c \
+    'mkdir -p "$HOME/.local/share/appinstall"; printf "{}\n" > "$HOME/.local/share/appinstall/launchers.json"'
 
-output="$(run_update allow --desktop-update v1.2.3)" || { printf "%s\n" "$output"; exit 1; }
+status=0
+run_update deny --desktop-update v1.2.3 > denied.log 2>&1 || status=$?
+if [[ "$status" -eq 0 ]] || ! grep -F 'Signed release manifest verified.' denied.log; then
+    cat denied.log >&2
+    exit 1
+fi
+test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
+
+sed -E "s/^[0-9a-f]{64}(  $new)$/$(printf '%064d' 0)\1/" signed/correct-sums > signed/SHA256SUMS
+status=0
+run_update allow --desktop-update v1.2.3 > tampered.log 2>&1 || status=$?
+if [[ "$status" -ne 3 ]] || ! grep -F 'SHA256SUMS does not match the signed manifest' tampered.log; then
+    cat tampered.log >&2
+    exit 1
+fi
+test "$(abood-appinstall --version)" = 'appinstall 1.2.2'
+mv signed/correct-sums signed/SHA256SUMS
+
+status=0
+run_update interrupt --desktop-update v1.2.3 > interrupted.log 2>&1 || status=$?
+test "$status" -ne 0
+test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
+trust=/home/appinstall-ci/.local/state/appinstall
+test -s "$trust/native-update-pending/appinstall-release.json.asc"
+python3 - "$trust" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+floor = json.loads((Path(sys.argv[1]) / "trust-state.json").read_text())
+assert floor["sequence"] == 0 and floor["authenticated"] is False
+PY
+mv release.json offline-release.json
+status=0
+run_update deny --desktop-check > recovery-check.log 2>&1 || status=$?
+test "$status" -eq 6
+grep -F 'APPINSTALL_UPDATE_ERROR=recovery-required:' recovery-check.log
+output="$(run_update deny --desktop-update v1.2.3)" || { printf "%s\n" "$output"; exit 1; }
 printf "%s\n" "$output" | grep -Fx 'APPINSTALL_UPDATED=v1.2.3'
+test ! -e "$trust/native-update-pending"
+mv offline-release.json release.json
 test "$(abood-appinstall --version)" = 'appinstall 1.2.3'
 grep -Fx '# AppInstall 1.2.3' /usr/share/abood-appinstall/RELEASE_NOTES.md
-output="$(run_update deny --desktop-check)"
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+root = Path("/home/appinstall-ci/.local/state/appinstall")
+evidence = root / "legacy-migration-evidence.json"
+metadata = json.loads(evidence.read_text())
+assert evidence.stat().st_mode & 0o777 == 0o600
+assert metadata["installed_version"] == "1.2.2"
+assert metadata["transaction_context"] == "native-migration"
+assert metadata["authenticated"] is False
+assert json.loads((root / "trust-state.json").read_text())["release"] == "1.2.3"
+PY
+output="$(runuser -u appinstall-ci -- env PATH="$fixture/bin:$PATH" \
+    APPINSTALL_FIXTURE="$fixture/feed" "$installer" --desktop-check)"
 ! grep -q '^APPINSTALL_UPDATE=' <<<"$output"

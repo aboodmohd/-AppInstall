@@ -1,0 +1,125 @@
+name: Publication gate v1.10.4 (verification only)
+
+# Manual owner gate. This workflow NEVER creates a tag, release or upload.
+# It only proves that an already-signed tag and exact build artifacts satisfy
+# the published trust policy. Actual publication remains an owner action.
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: "Enter VERIFY_PUBLICATION_V1_10_4 after reviewing final checks"
+        type: string
+        required: true
+      source_digest:
+        description: "40-character approved merge commit"
+        type: string
+        required: true
+      build_run_id:
+        description: "Successful release-candidate run for that commit"
+        type: string
+        required: true
+      manifest_path:
+        description: "Owner-reviewed signed manifest path in this checkout"
+        type: string
+        required: true
+      signature_path:
+        description: "Owner-reviewed detached signature path in this checkout"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: appinstall-v1.10.4-publication-gate
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Verify signed tag, exact artifacts and attestations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPROVAL: ${{ inputs.approval }}
+      TARGET_SHA: ${{ inputs.source_digest }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      MANIFEST_PATH: ${{ inputs.manifest_path }}
+      SIGNATURE_PATH: ${{ inputs.signature_path }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+
+      - name: Verify explicit approval and signed tag identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$APPROVAL" = VERIFY_PUBLICATION_V1_10_4
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Invalid source digest" >&2; exit 1;
+          }
+          git fetch --force --tags origin
+          git cat-file -e "$TARGET_SHA^{commit}"
+          # Any valid signer is not enough: the tag must belong to the
+          # owner key pinned in release_manifest.py (or an authorized
+          # replacement recorded in trust state).
+          python3 tools/verify_owner_tag.py --tag v1.10.4 --repository .
+          test "$(git rev-parse v1.10.4^{commit})" = "$TARGET_SHA"
+          if gh release view v1.10.4 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release v1.10.4 already exists; verification is complete." >&2
+          fi
+
+      - name: Verify exact successful build run and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")"
+          jq -e --arg sha "$TARGET_SHA" '
+              .head_sha == $sha and .event == "push" and .head_branch == "main" and
+              .status == "completed" and .conclusion == "success"
+          ' <<<"$run"
+
+      - name: Resolve the candidate artifact name from the approved commit
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git show "$TARGET_SHA:PKGBUILD" | sed -n 's/^pkgver=//p')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "name=appinstall-v${version}-release-candidate" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ steps.candidate.outputs.name }}
+          path: release
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+
+      - name: Verify every artifact attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/verify_attestation.py \
+            --artifact release/abood-appinstall-*.pkg.tar.zst \
+            --artifact release/abood-appinstall_*_all.deb \
+            --artifact release/abood-appinstall-*.noarch.rpm \
+            --artifact release/appinstall-*-portable.tar.gz \
+            --source-digest "$TARGET_SHA"
+
+      - name: Verify signed release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$(realpath -- "$MANIFEST_PATH")"
+          signature="$(realpath -- "$SIGNATURE_PATH")"
+          case "$manifest" in "$GITHUB_WORKSPACE"/*) : ;; *) exit 1 ;; esac
+          case "$signature" in "$GITHUB_WORKSPACE"/*) : ;; *) exit 1 ;; esac
+          test -f "$manifest" && test ! -L "$manifest"
+          test -f "$signature" && test ! -L "$signature"
+          test -s release/SHA256SUMS
+          python3 tools/verify_release_assets.py \
+            --directory release --manifest "$manifest" --signature "$signature" \
+            --tag v1.10.4 --source-commit "$TARGET_SHA"
