@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      PYTHONPATH: ${{ github.workspace }}
       GH_TOKEN: ${{ github.token }}
       APPROVAL: ${{ inputs.approval }}
       TARGET_SHA: ${{ inputs.source_digest }}
