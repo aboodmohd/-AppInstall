@@ -4,10 +4,21 @@ Status: plan only. No implementation starts until the owner approves this docume
 
 ## 1. Starting point
 
-Baseline commit `5b838fa` (production public key pinned). The v1.10.5, v1.11.0,
-v1.12.0 and v2.0.0 roadmap entries are consolidated into this one program.
-Nothing in v2 work reopens completed M3 trust work. Baseline evidence is in
-`docs/M4_ACCEPTANCE_REPORT.md` and `docs/UPSTREAM_COMPATIBILITY.md`.
+**Frozen v2 baseline: the actual final accepted v1.10.4 release** — the
+published release commit, tag and asset hashes, once the owner accepts,
+signs and publishes it. The working tree and the production key pin at
+`5b838fa` are the candidate for that release; `55ebd27` added this plan
+only. No v2 work starts until v1.10.4 physical acceptance and owner-operated
+publication are complete. The v1.10.5, v1.11.0, v1.12.0 and v2.0.0 roadmap
+entries are consolidated into this one program with **no intermediate public
+releases required**; M0–M10 below are internal engineering milestones, not
+release trains. Nothing in v2 work reopens completed M3 trust work. Baseline
+evidence is in `docs/M4_ACCEPTANCE_REPORT.md` and
+`docs/UPSTREAM_COMPATIBILITY.md`.
+
+`55ebd27` is the baseline *candidate*; when v1.10.4 is published, this section
+must be amended to the published merge commit and tag, and that commit becomes
+the permanent v2 reference point.
 
 ## 2. Performance baseline (measured 2026-12-14, this host, x86_64)
 
@@ -19,7 +30,10 @@ Nothing in v2 work reopens completed M3 trust work. Baseline evidence is in
 | QML peak RSS | 145.0-147.7 MiB | idle < 100 MiB | `ru_maxrss` |
 | QML idle RSS | 149,908 KiB steady (6 threads) | < 100 MiB | sampled VmRSS |
 | Idle CPU | ~0.0 % (observed) | < 1 % | sampled |
-| Portable archive | 312,423 bytes | <= 250 KiB where practical | artifact bytes |
+| Portable archive (compressed) | 312,423 bytes | <= 250 KiB where practical | artifact bytes |
+| Installed footprint (portable) | NOT MEASURED | report with installed size | extracted tree bytes |
+| Runtime dependency footprint | NOT MEASURED | report per distribution | system packages the portable route requires (python3, PySide6/Qt, xdg-utils, gnupg) plus bytes already present |
+| Container storage | existing homes 1.6 GiB observed on the owner device | report, never auto-prune | `podman system df` |
 | Module imports (median) | manager 0.593 s, repository_catalog 0.598 s, update_engine 0.406 s, launch_monitor 0.317 s, portable_update 0.286 s, release_manifest 0.132 s | halved manager/catalog | cold import |
 
 Offscreen smoke is not interactive readiness. Interactive startup remains
@@ -37,6 +51,17 @@ tests; launch independence (standalone launchers under the app runtime root);
 native upgrade/rollback via pacman/APT/DNF; authenticated portable installs and
 retained-evidence recovery; genuine CI for FUSE (x86_64/ARM64), AppImage
 updates, DEB/RPM/Flatpak fixtures and lifecycles.
+
+**Two different DEB/RPM paths exist and must not be conflated:**
+- *Native transactions:* AppInstall's own package and native `.deb`/`.rpm`
+  third-party installs use the host package manager (`apt-get install`,
+  `dnf install`, `pacman -U`) inside one managed transaction, with package
+  ownership checked before and after.
+- *Managed containers:* third-party DEB/RPM applications on non-native hosts
+  run inside rootless Podman/Distrobox containers owned by AppInstall; the
+  host package manager is never involved, and exports are AppInstall-managed
+  launchers. Their rollback, storage and identity semantics differ, and each
+  path is tested separately.
 
 Debt to reduce: heavy unconditional imports; two manager implementations
 sharing behavior by convention; duplicated container lifecycle code; icon bytes
@@ -60,10 +85,23 @@ Detect -> Validate -> Metadata -> Compatibility -> Plan -> Confirm
 Backend contracts per format own detection, metadata extraction without
 untrusted execution, staging, execution, artifacts, rollback and removal.
 Identity model: stable ID plus display name, icon ID, version, arch, format,
-scope, location, launcher, owner, update source, status, history. Metadata
-authority order: AppStream, desktop entry, native database, package manifest.
+scope, location, launcher, owner, update source, status, history.
+
+Metadata authority is per-field, not one global order:
+
+| Field | Authority (first match wins) |
+|---|---|
+| Display name | AppStream `name`, then desktop entry `Name`, then package database |
+| Icon | AppStream icon, then desktop entry `Icon` resolved in the icon theme, then the packaged icon file, then a deterministic generated fallback |
+| Version | native package database / package manifest, then AppStream `releases`, then desktop entry |
+| Architecture | package metadata (DEB control, RPM header, `.PKGINFO`, AppImage ELF header) |
+| Ownership | the package manager database that owns the files (never inferred from paths) |
+| Installation path | the backend registry record, cross-checked against the files actually present |
+
 Icons are decoded and validated (PNG/SVG); malformed images get a deterministic
-fallback. Every mutating backend publishes through a journaled transaction.
+fallback. Every mutating backend publishes through a journaled transaction, and
+**no new-format backend may mutate state until the M4 transactional recovery
+foundation is accepted**.
 
 ## 5. Format support matrix
 
@@ -73,14 +111,15 @@ fallback. Every mutating backend publishes through a journaled transaction.
 | RPM native | content + rpm metadata | dnf transaction | dnf | dnf | Supported |
 | Arch `.pkg.tar.zst` | content + `.PKGINFO` via bsdtar | pacman -U | pacman | pacman | M6, genuine tests first |
 | Arch `.pkg.tar.xz` | as above | pacman -U | pacman | pacman | M6 |
-| AppImage | ELF + type-2 runtime | FUSE or extraction | upstream appimageupdatetool (zsync) | file removal | Supported, genuine update proven |
+| AppImage | ELF + type-2 runtime | FUSE or extraction | upstream appimageupdatetool (zsync) proven; **AppInstall-managed** update transactions (identity, launcher, rollback) are a separate M7 deliverable | file removal | Supported; managed updates not yet claimed |
 | Flatpak `.flatpak` | bundle magic | `flatpak install --user` | flatpak | flatpak | Supported |
 | Flatpakref/repo | URL + remote metadata | flatpak | flatpak | flatpak | Supported |
-| Portable tar.gz/xz/bz2/zst | archive listing only | SourceTransaction copy | signed updater | user uninstaller | gz shipped; others M6 |
+| AppInstall portable tar.gz (own distribution) | listing only | authenticated SourceTransaction install | signed portable updater | user uninstaller | **Not** general third-party archive support; it is AppInstall's own release vehicle |
+| Portable third-party tar.gz/xz/bz2/zst | archive listing only, never executed for inspection | staged user-space copy | per-app source | per-app removal | M6, genuine tests required |
 | ZIP bundles | listing only | staged copy | per-app | per-app | M6 |
-| Snap | metadata only | only via existing Snapd | snapd | snapd | Optional, separately approved |
-| `.run` / `.bin` | magic only | only after explicit consent | vendor path | vendor path | Optional, separately approved |
-| AUR | libalpm metadata | established Arch tooling after PKGBUILD review | paru | pacman | Optional, opt-in |
+| Snap | metadata only | only via existing Snapd | snapd | snapd | Optional, separately approved; same inspection-only boundary as every other backend |
+| `.run` / `.bin` | magic only | only after explicit informed consent naming the exact file | vendor path | vendor path | Optional, separately approved; metadata inspection never executes the installer |
+| AUR | libalpm metadata | established Arch tooling after PKGBUILD review of the exact checkout that is built | paru | pacman | Optional, opt-in, separately approved; no partial upgrades, no silent PKGBUILD changes |
 
 No format is claimed until genuine installation, execution, update (where
 applicable) and removal tests pass. Native Arch packages use pacman safely and
@@ -92,7 +131,10 @@ Preserved: pinned production key in all three verifiers; signed manifests
 verified before parsing; exact size/SHA-256; monotonic anti-replay floor;
 dual-signed rotation with authority retirement; journaled publication;
 symlink/ownership checks; secure temp directories; subprocess argument arrays;
-no root GUI.
+no root GUI. Optional integrations (Snap, AUR, executable installers) inherit
+these boundaries unchanged: inspection never executes untrusted code, consent
+names the exact file, and failure of any security check refuses the whole
+operation rather than degrading to a weaker path.
 
 New: a read-only health engine (`doctor`, `doctor --json`, `doctor --app ID`)
 detecting missing files, broken launchers, invalid icons, missing
@@ -116,7 +158,7 @@ previews, bounded logs and evidence. Nothing unrelated is deleted automatically.
 | M3 identity and integration | unified identity/metadata, icon validation/caching, launcher dedup | M2 | My Apps/menu/Dolphin/KRunner/taskbar evidence |
 | M4 recovery foundation | journals, interruption handling, verified rollback | M2 | failure-injection tests in disposable environments |
 | M5 diagnostics and Repair Center | `doctor`/`repair` CLI plus QML Repair Center | M4 | read-only first; mutating repair after M4 |
-| M6 format expansion | Arch packages, portable xz/bz2/zst, ZIP; optional formats separately approved | M2, M3 | genuine install/update/remove per format |
+| M6 format expansion | Arch packages, portable xz/bz2/zst, ZIP; optional formats separately approved | M2, M3, **M4** | genuine install/update/remove per format; no mutating backend before M4 acceptance |
 | M7 downloads, updates, storage | resume/range, atomic updates, caches, estimation, cleanup previews | M2-M4 | genuine updates per backend |
 | M8 CachyOS hardening | KDE/Wayland/Dolphin/KRunner/taskbar/FUSE/rolling-release fixes | M3-M7 | owner physical acceptance |
 | M9 security audit | adversarial tests, failure injection, independent review | M1-M8 | ACCEPT, no high/medium findings |
