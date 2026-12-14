@@ -1,8 +1,16 @@
 # M4 final release acceptance report
 
 Candidate: `release/v1.10.4`, version 1.10.4. Classifications are **PASS**
-(genuine evidence), **FAIL**, or **NOT TESTED** (reason given). Mocks are never
-counted as runtime evidence.
+(genuine evidence), **FAIL**, **NOT TESTED** or **BLOCKED** (a named owner
+action is required). Mocks are never counted as runtime evidence.
+
+Phase A candidate evidence at `ac05c2d`: dispatched run 49286651070 built all
+four formats and verified every attestation in-workflow with the actual ref
+`refs/heads/release/v1.10.4`. External verification against the production ref
+`refs/heads/main` fails closed until the owner merges and the production build
+runs on `main`; that separation is intentional. Downloaded artifact sizes:
+Arch 342,162 bytes, DEB 281,840 bytes, RPM 302,137 bytes, portable 312,423
+bytes; `sha256sum -c SHA256SUMS` passed for all four.
 
 | # | Requirement | Status | Evidence |
 |---|---|---|---|
@@ -11,7 +19,8 @@ counted as runtime evidence.
 | 3 | M1 desktop compatibility matrix | PARTIAL (owner results recorded) | Automated rows PASS (KWin Wayland, Wayland, X11 i3/XFCE, Dolphin, FUSE, ARM64 FUSE). Owner on physical CachyOS KDE Wayland: GUI 7/7 PASS, AppImage installation PASS, name/destination/metadata PASS, standalone launcher exit 0, My Apps inventory PASS, existing native v1.10.3 intact. DEB/RPM/Flatpak installs and the scaling/theme/session rows remain **NOT TESTED**; procedure in docs/M4_OWNER_ACCEPTANCE.md. |
 | 3b | Malformed icon fixture | PASS (defect found in the fixture, not the app) | The fixture PNG had invalid compressed data. AppInstall preserved the byte-identical icon and QML showed a fallback without crashing. The fixture is replaced with an independently decoded PNG and validated by tests/test_owner_fixtures.py. |
 | 4 | M2 genuine AppImage update and failed-update rollback | PASS | Hosted FUSE runner, genuine upstream `appimagetool`/`appimageupdatetool` and a local range-capable zsync server: standard update applied, failed update left the original intact, interrupted update left the original intact, retry completed. No mocks. |
-| 5 | ARM64 FUSE qualification | PASS | Native ARM64 runner: `/dev/fuse` and `fusermount` present, probe strategy `fuse`, mounted execution and extracted fallback both passed. |
+| 5 | ARM64 FUSE qualification | PASS | Native ARM64 runner: `/dev/fuse` and `fusermount` present, probe strategy `fuse`, mounted execution and extracted fallback both passed on the final candidate. |
+| 5b | Candidate attestation evidence | PASS (evidence) / BLOCKED (production ref) | Run 49286651070 at `ac05c2d` attested all four artifacts and verified them in-workflow against `refs/heads/release/v1.10.4`. Production verification against `refs/heads/main` can only pass after the owner's merge and a `main` build. |
 | 6 | Application names, icons, locations, launchers, updates, uninstall | PASS (lifecycle) / NOT TESTED (visual) | Genuine third-party ARM64 DEB/RPM lifecycles and native upgrade/rollback jobs pass in hosted CI. Visual icon appearance needs a desktop session. |
 | 7 | Intermittent Dolphin dispatch investigation | PASS (investigated) | Hosted: failures for DEB then Flatpak, passes on rerun. Local: 3/3 runs passed in a disposable Ubuntu 24.04 X11 container. No reproducible defect; recorded intermittent and undiagnosed; workflow unchanged. |
 | 8 | Startup, RAM, CPU and package-size baselines | PASS | See baselines below. |
@@ -34,18 +43,44 @@ Measured on this host (x86_64, Python 3.14, offscreen Qt):
 The offscreen smoke is a scripted startup, not an interactive session.
 `ru_maxrss` is the largest child RSS, while the idle figure is a sampled
 steady-state value; they are close here but measure different things.
-| Portable archive (1.10.4 final) | 312,423 bytes |
-| DEB package (1.10.3 candidate) | 283,324 bytes |
-| RPM package (1.10.3 candidate) | 303,539 bytes |
-| Arch package (1.10.3 candidate) | 343,793 bytes |
+| Portable archive (1.10.4) | 312,423 bytes |
+| DEB package (1.10.4) | 281,840 bytes |
+| RPM package (1.10.4) | 302,137 bytes |
+| Arch package (1.10.4) | 342,162 bytes |
 
-Package sizes from the v1.10.3 candidate build run are the last complete
-four-format baseline; the 1.10.4 portable archive was measured directly.
-These are baselines for v1.10.5 comparison, not guarantees.
+Artifact bytes are the compressed artifact sizes in run 49286651070
+(artifact API sizes differ slightly; file sizes above are the downloaded
+files). These are baselines for v1.10.5 comparison, not guarantees.
+
+## Final release evidence and publication procedure
+
+Hosted qualification on `ac05c2d`: all 45 registered checks PASS, including
+genuine FUSE (x86_64 and ARM64), AppImage update/rollback, native and portable
+lifecycles, DEB/RPM/Flatpak fixtures, signed installer fixtures, and Dolphin
+dispatch. Windows of `dolphin-mime` were intermittent historically and remain
+undiagnosed; reruns are not a fix.
+
+Owner-operated publication, in order (see docs/OWNER_KEY_SETUP.md):
+
+1. Approve this exact commit and merge `release/v1.10.4` to `main`.
+2. Run `release-candidate.yml` on `main`; verify every artifact attestation
+   against `refs/heads/main` and the merge commit with
+   `tools/verify_attestation.py`.
+3. Create the signed tag `v1.10.4` with the production signing subkey and
+   confirm its primary fingerprint with `tools/verify_owner_tag.py`.
+4. Generate `appinstall-release.json`, `SHA256SUMS`, build the four artifacts,
+   sign the manifest offline, and upload the manifest, `.asc`, optional
+   `.next.asc`, `SHA256SUMS` and artifacts.
+5. Run `tools/verify_release_assets.py` against the downloaded release and
+   confirm every size and hash.
+6. Run the verification-only publication gate; it never creates tags or
+   releases.
 
 ## Blocked before release
 
-Remaining blocker: the owner-performed desktop matrix rows. The owner will run
-docs/M4_OWNER_ACCEPTANCE.md on the physical CachyOS KDE device; nothing there
-runs without their approval, and destructive tests stay in hosted CI. The production public key is now pinned. The Dolphin
-dispatch failure stays intermittent and undiagnosed; passing reruns are not a fix.
+**BLOCKED — owner physical acceptance.** The owner performs the remaining
+desktop rows on the physical CachyOS KDE device (`docs/M4_OWNER_ACCEPTANCE.md`):
+DEB, RPM and Flatpak installs from the CI fixture artifacts, the scaling and
+theme matrix, logout/login, reboot and suspend, and interactive startup/RAM/CPU
+measurements. Destructive tests stay in hosted CI. The production public key
+is pinned; signing, tagging and publication are owner actions only.
