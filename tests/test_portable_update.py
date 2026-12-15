@@ -131,6 +131,10 @@ class PortableInstallTests(unittest.TestCase):
         self.nativePatch = patch.object(portable, "native_package_present", return_value=False)
         self.nativePatch.start()
         self.addCleanup(self.nativePatch.stop)
+        # The per-test HOME is on tmpfs here; staging must still be exercised.
+        self.stagingPatch = patch('staging.filesystem_type', return_value='btrfs')
+        self.stagingPatch.start()
+        self.addCleanup(self.stagingPatch.stop)
 
     def test_installed_source_is_verified_read_only(self):
         self.assertEqual(portable.require_user_install(

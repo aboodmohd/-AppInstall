@@ -110,13 +110,36 @@ def cache_dir():
     return path
 
 
+def _decode_valid(data):
+    """Fully decode image bytes with Qt; False for malformed/truncated data."""
+    if not _format(data):
+        return False
+    try:
+        from qt_compat import QtCore, QtGui
+        buffer = QtCore.QBuffer()
+        buffer.setData(QtCore.QByteArray(data))
+        if not buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
+            return False
+        reader = QtGui.QImageReader(buffer)
+        reader.setAutoDetectImageFormat(True)
+        if not reader.canRead():
+            return False
+        size = reader.size()
+        if not size.isValid() or size.width() > MAX_ICON_SIDE or size.height() > MAX_ICON_SIDE:
+            return False
+        return not reader.read().isNull()
+    except (ImportError, RuntimeError, AttributeError):
+        return False
+
+
 def _load(path):
+    """Cached files are fully decode-validated before they are returned."""
     if not path.is_file() or path.is_symlink():
         return False
     try:
         if path.stat().st_uid != os.getuid() or path.stat().st_size > MAX_IMAGE_BYTES:
             return False
-        return bool(_format(path.read_bytes()))
+        return _decode_valid(path.read_bytes())
     except OSError:
         return False
 
@@ -160,24 +183,7 @@ def _download(url, *, opener=None):
     suffix = _format(data)
     if suffix != content_type.removeprefix("image/"):
         return b""
-    # Qt validates the full data stream before it can appear in QML.
-    try:
-        from qt_compat import QtCore, QtGui
-        buffer = QtCore.QBuffer()
-        buffer.setData(QtCore.QByteArray(data))
-        if not buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
-            return b""
-        reader = QtGui.QImageReader(buffer)
-        reader.setAutoDetectImageFormat(True)
-        if not reader.canRead():
-            return b""
-        size = reader.size()
-        if not size.isValid() or size.width() > MAX_ICON_SIDE or size.height() > MAX_ICON_SIDE:
-            return b""
-        image = reader.read()
-        if image.isNull():
-            return b""
-    except (ImportError, RuntimeError, AttributeError):
+    if not _decode_valid(data):
         return b""
     return data
 

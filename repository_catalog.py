@@ -15,6 +15,7 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -412,20 +413,23 @@ def icons_for_results(rows):
     icons = {}
     from workers import BoundedExecutor
     executor = BoundedExecutor(max_workers=4)
+    deadline = time.monotonic() + 120
     try:
         tasks = {}
         for name in candidates:
             try:
-                tasks[executor.submit(_debian_appstream_icon, name)] = name
+                tasks[executor.submit(_debian_appstream_icon, name, key=name)] = name
             except (RuntimeError, OSError):
                 pass
-        for future in as_completed(tasks):
+        for future in as_completed(tasks, timeout=max(0.0, deadline - time.monotonic())):
             try:
-                url = future.result(timeout=120)
+                url = future.result(timeout=max(0.0, deadline - time.monotonic()))
                 if url:
                     icons[tasks[future]] = url
             except Exception:
-                pass
+                executor.cancel_key(tasks[future])
+    except Exception:
+        pass
     finally:
-        executor.shutdown(wait=True)
+        executor.shutdown(wait=False)
     return icons

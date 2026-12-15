@@ -1,14 +1,19 @@
 """Disk-backed staging selection for large downloads and archives.
 
-When the system temporary directory is RAM-backed (tmpfs), staging large
-downloads there consumes RAM. `staging_root()` prefers a disk-backed directory
-under the user's state home in that case, and verifies free space against a
-configurable reserve before returning it.
+Rules:
+- Mount matching respects directory boundaries (`/tmp` does not cover `/tmp2`).
+- RAM-backed candidates (tmpfs/ramfs) are rejected, including an explicitly
+  preferred one; unknown filesystem types are a last resort only when no
+  known disk-backed candidate exists.
+- Candidates must be real directories (no symlinks), user-owned, and private
+  (mode & 0o077 == 0 after creation/chmod).
+- Free space must cover the caller's expected bytes **plus** the reserve.
 """
 import os
 from pathlib import Path
 
 MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
+_RAM_TYPES = ('tmpfs', 'ramfs')
 
 
 def _mounts():
@@ -29,13 +34,17 @@ def filesystem_type(path):
     resolved = str(Path(path).resolve())
     best, resolved_type = '', ''
     for mountpoint, kind in _mounts():
-        if resolved.startswith(mountpoint) and len(mountpoint) > len(best):
+        if mountpoint == '/':
+            covered = True
+        else:
+            covered = resolved == mountpoint or resolved.startswith(mountpoint + '/')
+        if covered and len(mountpoint) > len(best):
             best, resolved_type = mountpoint, kind
     return resolved_type
 
 
 def is_ram_backed(path):
-    return filesystem_type(path) in ('tmpfs', 'ramfs')
+    return filesystem_type(path) in _RAM_TYPES
 
 
 def free_bytes(path):
@@ -43,26 +52,51 @@ def free_bytes(path):
     return stat.f_bavail * stat.f_frsize
 
 
-def staging_root(preferred=None, *, minimum_free=MIN_FREE_BYTES):
-    """Choose a staging directory, preferring disk-backed storage.
+def _validate_candidate(candidate):
+    if candidate.is_symlink():
+        raise OSError(f'Staging path is a symbolic link: {candidate}')
+    candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise OSError(f'Staging path is not a directory: {candidate}')
+    stat = candidate.stat()
+    if stat.st_uid != os.geteuid():
+        raise OSError(f'Staging directory is not user-owned: {candidate}')
+    if stat.st_mode & 0o077:
+        candidate.chmod(0o700)
+        if candidate.stat().st_mode & 0o077:
+            raise OSError(f'Staging directory is not private: {candidate}')
 
-    Order: explicit preferred root (when disk-backed), the state-home staging
-    directory, then the system temporary directory. Raises OSError when the
-    chosen root has less than `minimum_free` bytes available.
+
+def staging_root(preferred=None, *, minimum_free=MIN_FREE_BYTES, expected_bytes=0):
+    """Pick a disk-backed staging directory with `expected_bytes` + reserve free.
+
+    Raises OSError when no candidate qualifies. RAM-backed candidates are
+    skipped entirely; unknown filesystem types are used only if no candidate
+    reports a known disk filesystem.
     """
+    if expected_bytes < 0 or minimum_free < 0:
+        raise ValueError('sizes must be non-negative')
+    needed = minimum_free + expected_bytes
     candidates = []
     if preferred is not None:
         candidates.append(Path(preferred))
-    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'appinstall' / 'staging'
-    candidates.append(state)
+    candidates.append(Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+                      / 'appinstall' / 'staging')
     candidates.append(Path(os.environ.get('TMPDIR', '/tmp')))
+    unknown = []
     for candidate in candidates:
-        candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if is_ram_backed(candidate) and candidate != candidates[0]:
+        kind = filesystem_type(candidate)
+        if kind in _RAM_TYPES:
             continue
-        if free_bytes(candidate) < minimum_free:
-            raise OSError(f'Not enough free space for staging in {candidate}: '
-                          f'{free_bytes(candidate)} bytes available, '
-                          f'{minimum_free} required')
-        return candidate
-    raise OSError('No disk-backed staging directory is available')
+        try:
+            _validate_candidate(candidate)
+        except OSError:
+            continue
+        if free_bytes(candidate) < needed:
+            continue
+        if kind:
+            return candidate
+        unknown.append(candidate)
+    if unknown:
+        return unknown[0]
+    raise OSError('No disk-backed staging directory with enough free space is available')

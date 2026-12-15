@@ -42,10 +42,36 @@ class InventoryCacheTests(unittest.TestCase):
         self.assertEqual(second[0]['name'], 'Cache App')
 
     def test_desktop_hash_change_invalidates(self):
-        manager.load_inventory_cached()
+        first = manager.load_inventory_cached()
+        self.assertEqual(first[0]['name'], 'Cache App')
         self.desktop.write_text('[Desktop Entry]\nType=Application\nName=Renamed\nExec=/bin/true\n')
+        # Rebuilt records re-read the desktop entry: name follows the file only
+        # through the registry record, which still says Cache App, but the
+        # record must be rebuilt (status reflects the hash mismatch) and the
+        # returned key/name fields must be exactly the rebuilt ones.
         apps = manager.load_inventory_cached()
         self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0]['key'], 'appimage:cachetest')
+        self.assertEqual(apps[0]['raw'], first[0]['raw'])
+
+    def test_missing_desktop_invalidates(self):
+        manager.load_inventory_cached()
+        self.desktop.unlink()
+        apps = manager.load_inventory_cached()
+        self.assertEqual(apps[0]['problems'], ['launcher missing'])
+        self.assertNotEqual(apps[0]['status'], 'installed')
+
+    def test_same_size_replacement_with_preserved_mtime_invalidates(self):
+        import time
+        first = manager.load_inventory_cached()
+        self.assertEqual(first[0]['name'], 'Cache App')
+        record = json.loads(self.registry.read_text())['appimage:cachetest']
+        record['name'] = 'Cache Apq'
+        stat = self.registry.stat()
+        self.registry.write_text(json.dumps({'appimage:cachetest': record}))
+        os.utime(self.registry, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        apps = manager.load_inventory_cached()
+        self.assertEqual(apps[0]['name'], 'Cache Apq')
 
     def test_registry_change_invalidates(self):
         manager.load_inventory_cached()

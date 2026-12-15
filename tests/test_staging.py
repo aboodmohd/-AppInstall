@@ -22,6 +22,15 @@ class StagingTests(unittest.TestCase):
         with patch.object(staging, '_mounts', return_value=mounts):
             self.assertTrue(staging.is_ram_backed('/tmp/x'))
             self.assertFalse(staging.is_ram_backed('/home/x'))
+            self.assertFalse(staging.is_ram_backed('/tmp2/x'))
+
+    def test_ram_backed_preferred_candidate_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(staging, '_mounts',
+                               return_value=[(str(Path(tmp)), 'tmpfs'), ('/', 'btrfs')]),                  patch.dict(os.environ, {'XDG_STATE_HOME': str(Path(tmp) / 'state')}):
+                with patch.object(staging, 'filesystem_type', return_value='tmpfs'):
+                    with self.assertRaises(OSError):
+                        staging.staging_root(Path(tmp) / 'ram', minimum_free=0)
 
     def test_staging_root_respects_free_space_reserve(self):
         with tempfile.TemporaryDirectory() as tmp:

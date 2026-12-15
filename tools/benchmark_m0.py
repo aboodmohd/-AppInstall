@@ -11,6 +11,7 @@ cache eviction) is never claimed. All runs use isolated HOME/XDG directories
 under a disk-backed temporary directory and never touch production data.
 """
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+VALID_PNG = ('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg==')
 
 
 def profile_env(root):
@@ -67,6 +69,9 @@ def populated_profile(root):
             'standalone_launcher': str(data / f'{ident}.sh'),
         }
         (data / f'{ident}.json').write_text(json.dumps({'name': f'app{index}.json'}))
+        icon_dir = root / 'data/icons/hicolor/16x16/apps'
+        icon_dir.mkdir(parents=True, exist_ok=True)
+        (icon_dir / f'app{index}.png').write_bytes(base64.b64decode(VALID_PNG))
     (data / 'launchers.json').write_text(json.dumps(entries))
     catalog = data / 'catalog-cache.json'
     catalog.write_text(json.dumps({'apps': [{'name': f'Catalog App {i}'} for i in range(200)]}))
@@ -151,7 +156,7 @@ def main(argv=None):
     def series(command, extra_env, populated=False):
         samples = []
         for _ in range(options.runs):
-            with tempfile.TemporaryDirectory(prefix='appinstall-bench-') as tmp:
+            with tempfile.TemporaryDirectory(prefix='.bench-', dir=ROOT) as tmp:
                 root = Path(tmp)
                 if populated:
                     populated_profile(root)
@@ -168,6 +173,79 @@ def main(argv=None):
     for module in MODULES:
         results['imports'][module] = import_median(module, max(3, min(options.runs, 5)))
 
+    # Idle RSS/CPU with the normal update timer enabled (populated profile).
+    import subprocess as _sp
+    with tempfile.TemporaryDirectory(prefix='.bench-idle-', dir=ROOT) as tmp:
+        root = Path(tmp)
+        if options.populated:
+            populated_profile(root)
+        env = {**profile_env(root), 'QT_QPA_PLATFORM': 'offscreen'}
+        env.pop('APPINSTALL_DISABLE_UPDATE_TIMER', None)
+        proc = _sp.Popen([sys.executable, str(ROOT / 'manager_qml.py')], env=env,
+                         stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, cwd=str(ROOT))
+        try:
+            time.sleep(4)
+            def sample():
+                stat = Path(f'/proc/{proc.pid}/stat').read_text().split()
+                status = dict(line.split(':', 1) for line in
+                              Path(f'/proc/{proc.pid}/status').read_text().splitlines() if ':' in line)
+                return int(stat[13]) + int(stat[14]), int(status['VmRSS'].split()[0])
+            ticks1, rss1 = sample()
+            time.sleep(10)
+            ticks2, rss2 = sample()
+            hz = os.sysconf('SC_CLK_TCK')
+            results['idle'] = {
+                'timer_enabled': True,
+                'cpu_percent': round((ticks2 - ticks1) / hz / 10 * 100, 3),
+                'rss_kib': rss2, 'rss_kib_start': rss1,
+            }
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+    # First-use latency: first inventory load vs repeat in a populated profile.
+    with tempfile.TemporaryDirectory(prefix='.bench-first-', dir=ROOT) as tmp:
+        root = Path(tmp)
+        populated_profile(root)
+        env = profile_env(root)
+        code = (
+            'import time, manager\n'
+            'start = time.perf_counter(); first = manager.load_inventory_cached(); '
+            'first_s = time.perf_counter() - start\n'
+            'start = time.perf_counter(); second = manager.load_inventory_cached(); '
+            'second_s = time.perf_counter() - start\n'
+            'print(first_s, second_s, len(first), len(second))\n'
+        )
+        proc = subprocess.run([sys.executable, '-c', code.replace('\\n', '\n')],
+                              env=env, cwd=str(ROOT), capture_output=True, text=True, timeout=300)
+        if proc.returncode:
+            raise RuntimeError('first-use probe failed: ' + proc.stderr[-2000:])
+        first_s, second_s, count1, count2 = proc.stdout.split()
+        results['first_use'] = {
+            'first_inventory_s': float(first_s), 'repeat_inventory_s': float(second_s),
+            'apps_first': int(count1), 'apps_repeat': int(count2),
+        }
+    # Minimal Qt process baseline (interpreter + QtWidgets only).
+    results['qt_baseline'] = {}
+    for label, code in (
+            ('interpreter', 'print(1)'),
+            ('qt_widgets', 'import qt_compat; print(1)')):
+        samples = []
+        for _ in range(3):
+            samples.append(measure([sys.executable, '-c', code], profile_env(Path(tmp))))
+        results['qt_baseline'][label] = {
+            'wall_median_s': round(statistics.median(s['wall_s'] for s in samples), 4),
+            'peak_rss_median_kib': int(statistics.median(s['peak_rss_kib'] for s in samples)),
+        }
+    # Footprints: shipped module bytes and compressed portable estimate.
+    shipped = [p for p in ROOT.glob('*.py')]
+    results['footprints'] = {
+        'module_bytes': sum(p.stat().st_size for p in shipped),
+        'module_count': len(shipped),
+        'largest': sorted(
+            ({'name': p.name, 'bytes': p.stat().st_size} for p in shipped),
+            key=lambda item: -item['bytes'])[:8],
+    }
+
     def median(samples):
         walls = [sample['wall_s'] for sample in samples]
         rss = [sample['peak_rss_kib'] for sample in samples]
@@ -179,7 +257,7 @@ def main(argv=None):
     summary = {}
     for phase in ('cold', 'warm'):
         summary[phase] = {name: median(samples) for name, samples in results[phase].items()}
-    print(json.dumps({'summary': summary, 'imports': results['imports']}, indent=2))
+    print(json.dumps({'summary': summary, 'imports': results['imports'], 'idle': results.get('idle'), 'first_use': results.get('first_use'), 'qt_baseline': results.get('qt_baseline'), 'footprints': results.get('footprints')}, indent=2))
     if options.json:
         Path(options.json).write_text(json.dumps({**results, 'summary': summary}, indent=2) + '\n')
     return 0

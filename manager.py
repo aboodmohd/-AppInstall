@@ -424,24 +424,38 @@ _registry_cache = {}
 _inventory_cache = {}
 
 
-def _read_registry_cached(path):
-    """Parsed registry JSON keyed by (path, mtime_ns, size).
-
-    Only the parsed document is cached. Application records are rebuilt (and
-    their on-disk ownership/hash checks re-run) on every load_inventory call,
-    so a cache hit can never authorize a mutation.
-    """
+def _file_identity(path):
+    """(dev, ino, mtime_ns, size) or None. Detects replacement even when a
+    same-size file preserves its timestamp only if the inode also changes;
+    a same-inode in-place rewrite with preserved mtime is caught by the
+    desktop_hash re-verification in load_inventory_cached()."""
     try:
         stat = path.stat()
+        import hashlib as _hashlib
+        digest = _hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size, digest)
+
+
+_CACHE_LIMIT = 128
+
+
+def _read_registry_cached(path):
+    """Parsed registry JSON keyed by full file identity. Parsed documents
+    only: application records are rebuilt on every load_inventory call, so a
+    cache hit can never authorize a mutation."""
+    identity = _file_identity(path)
+    if identity is None:
         _registry_cache.pop(path, None)
         return _read_json(path)
-    key = (stat.st_mtime_ns, stat.st_size)
     cached = _registry_cache.get(path)
-    if cached is not None and cached[0] == key:
+    if cached is not None and cached[0] == identity:
         return cached[1]
     value = _read_json(path)
-    _registry_cache[path] = (key, value)
+    if len(_registry_cache) >= _CACHE_LIMIT:
+        _registry_cache.clear()
+    _registry_cache[path] = (identity, value)
     return value
 
 
@@ -489,27 +503,31 @@ def load_inventory_cached():
     import copy as _copy
     import hashlib as _hashlib
 
-    def stamp(path):
-        try:
-            stat = path.stat()
-            return (stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            return None
-
-    key = (stamp(container_registry_path()), stamp(launch_registry_path()))
+    key = (_file_identity(container_registry_path()),
+           _file_identity(launch_registry_path()))
     cached = _inventory_cache.get('apps')
     if cached is not None and cached[0] == key:
         apps = cached[1]
+        valid = True
         for app in apps:
             raw = app.get('raw') or {}
             expected = raw.get('desktop_hash')
             desktop = app.get('desktop')
-            if expected and desktop and Path(desktop).is_file():
-                actual = _hashlib.sha256(Path(desktop).read_bytes()).hexdigest()
-                if actual != expected:
+            if expected:
+                if not desktop or not Path(desktop).is_file():
+                    valid = False
                     break
-        else:
+                try:
+                    actual = _hashlib.sha256(Path(desktop).read_bytes()).hexdigest()
+                except OSError:
+                    valid = False
+                    break
+                if actual != expected:
+                    valid = False
+                    break
+        if valid:
             return _copy.deepcopy(apps)
+        _inventory_cache.pop('apps', None)
     apps = load_inventory()
     _inventory_cache['apps'] = (key, _copy.deepcopy(apps))
     return apps
