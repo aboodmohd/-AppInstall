@@ -420,6 +420,31 @@ def build_app_record(key, raw, source):
     }
 
 
+_registry_cache = {}
+_inventory_cache = {}
+
+
+def _read_registry_cached(path):
+    """Parsed registry JSON keyed by (path, mtime_ns, size).
+
+    Only the parsed document is cached. Application records are rebuilt (and
+    their on-disk ownership/hash checks re-run) on every load_inventory call,
+    so a cache hit can never authorize a mutation.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        _registry_cache.pop(path, None)
+        return _read_json(path)
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = _registry_cache.get(path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    value = _read_json(path)
+    _registry_cache[path] = (key, value)
+    return value
+
+
 def load_inventory():
     """Build a unified inventory of AppInstall-managed applications.
 
@@ -430,7 +455,7 @@ def load_inventory():
     apps = []
     seen_keys = set()
 
-    container_records = _read_json(container_registry_path()) or {}
+    container_records = _read_registry_cached(container_registry_path()) or {}
     if not isinstance(container_records, dict):
         container_records = {}
     for key, raw in container_records.items():
@@ -439,7 +464,7 @@ def load_inventory():
         apps.append(build_app_record(key, raw, 'container-registry'))
         seen_keys.add(key)
 
-    launch_records = _read_json(launch_registry_path()) or {}
+    launch_records = _read_registry_cached(launch_registry_path()) or {}
     if not isinstance(launch_records, dict):
         launch_records = {}
     for key, raw in launch_records.items():
@@ -450,6 +475,43 @@ def load_inventory():
         apps.append(build_app_record(key, raw, 'launch-monitor'))
 
     apps.sort(key=lambda app: app['name'].casefold())
+    return apps
+
+
+def load_inventory_cached():
+    """Inventory with an in-process cache keyed by registry file identity.
+
+    The cached records are deep-copied on return. Launch-monitor records are
+    re-verified against their recorded `desktop_hash` on every hit, and a
+    changed registry file (mtime/size) misses entirely. Callers must still
+    re-read ownership state before mutating; this cache is presentational.
+    """
+    import copy as _copy
+    import hashlib as _hashlib
+
+    def stamp(path):
+        try:
+            stat = path.stat()
+            return (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+
+    key = (stamp(container_registry_path()), stamp(launch_registry_path()))
+    cached = _inventory_cache.get('apps')
+    if cached is not None and cached[0] == key:
+        apps = cached[1]
+        for app in apps:
+            raw = app.get('raw') or {}
+            expected = raw.get('desktop_hash')
+            desktop = app.get('desktop')
+            if expected and desktop and Path(desktop).is_file():
+                actual = _hashlib.sha256(Path(desktop).read_bytes()).hexdigest()
+                if actual != expected:
+                    break
+        else:
+            return _copy.deepcopy(apps)
+    apps = load_inventory()
+    _inventory_cache['apps'] = (key, _copy.deepcopy(apps))
     return apps
 
 
@@ -675,7 +737,7 @@ class InventoryLoader(QThread):
 
     def run(self):
         try:
-            self.done.emit(load_inventory())
+            self.done.emit(load_inventory_cached())
         except Exception as error:  # pragma: no cover - defensive UI guard
             self.failed.emit(str(error))
 
