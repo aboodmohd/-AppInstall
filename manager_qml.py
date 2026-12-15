@@ -35,15 +35,19 @@ except ModuleNotFoundError as error:
 
 import manager
 import settings
-import flathub_catalog
-import repository_catalog
-import catalog_metadata
-import catalog_artwork
-import catalog_browse
-import update_engine
 import install_mode
-import repository_upgrades
-import appimage_updates
+from lazy_imports import lazy as _lazy
+
+# Deferred until first catalog/update use: keeps --smoke and early-exit paths
+# from paying the full backend import chain.
+flathub_catalog = _lazy('flathub_catalog', globals())
+repository_catalog = _lazy('repository_catalog', globals())
+catalog_metadata = _lazy('catalog_metadata', globals())
+catalog_artwork = _lazy('catalog_artwork', globals())
+catalog_browse = _lazy('catalog_browse', globals())
+update_engine = _lazy('update_engine', globals())
+repository_upgrades = _lazy('repository_upgrades', globals())
+appimage_updates = _lazy('appimage_updates', globals())
 
 QML_DIR = Path(__file__).resolve().with_name('manager_ui')
 

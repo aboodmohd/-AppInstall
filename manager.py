@@ -22,9 +22,11 @@ import time
 import uuid
 from pathlib import Path
 
-import container_backend as container_backend_mod
 import launch_monitor as monitor
-import diagnostics_core as core
+from lazy_imports import lazy as _lazy
+
+container_backend_mod = _lazy('container_backend', globals(), alias='container_backend_mod')
+core = _lazy('diagnostics_core', globals(), alias='core')
 
 FORMATS = ('appimage', 'flatpak', 'deb', 'rpm')
 FORMAT_LABELS = {'appimage': 'AppImage', 'flatpak': 'Flatpak', 'deb': 'DEB', 'rpm': 'RPM'}

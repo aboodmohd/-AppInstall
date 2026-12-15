@@ -19,7 +19,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import container_backend as backend
+from lazy_imports import lazy as _lazy
+
+backend = _lazy('container_backend', globals(), alias='backend')
 
 SEARCH_LIMIT = 240
 PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.-]{0,127}\Z")
