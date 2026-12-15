@@ -448,7 +448,11 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         total_header = response.headers.get("Content-Length")
         total_size = int(total_header) if total_header and total_header.isdigit() else None
 
-        temp_dir = Path(tempfile.mkdtemp(prefix="appinstall-url-", dir=temp_root))
+        root_hint = temp_root
+        if root_hint is None:
+            import staging as _staging
+            root_hint = _staging.staging_root()
+        temp_dir = Path(tempfile.mkdtemp(prefix="appinstall-url-", dir=root_hint))
         temp_dir.chmod(TEMP_DIR_MODE)
         target = temp_dir / filename
 
