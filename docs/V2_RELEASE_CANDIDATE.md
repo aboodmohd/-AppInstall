@@ -44,12 +44,15 @@ measurement set in `docs/V2_M1_CLOSEOUT.md`, not a halving.
 
 ## Distribution/architecture evidence
 
-- Hosted at the candidate commit (run IDs in `docs/V2_PROGRESS.md` M10):
-  `tests.yml`, `portable-source.yml`, `debian-package.yml`,
-  `fedora-rpm.yml`, `release-candidate.yml`, `arch-package.yml` (disposable
-  Arch container), `arm64-native.yml`, `pyqt6-probe.yml` (PyQt6-only
-  fallback + QML smoke), `dolphin-mime-smoke.yml`, `wayland-smoke.yml`,
-  `x11-gui-smoke.yml`, `real-filesystem-recovery.yml`.
+- Hosted matrix at candidate commit `2aa87fb` — all 13 workflows success
+  (run IDs in `docs/V2_PROGRESS.md` M10): `tests.yml`,
+  `portable-source.yml`, `debian-package.yml`, `fedora-rpm.yml`,
+  `release-candidate.yml`, `stable-readiness.yml`, `arch-package.yml`
+  (disposable Arch container), `arm64-native.yml`, `pyqt6-probe.yml`
+  (PyQt6-only fallback + QML smoke), `dolphin-mime-smoke.yml`,
+  `wayland-smoke.yml`, `x11-gui-smoke.yml`, `real-filesystem-recovery.yml`.
+  Release-candidate artifact sizes (GitHub artifact archives): Arch
+  377,481 B, portable 348,767 B, RPM 317,936 B, DEB 309,220 B.
 - PySide6 exercised throughout locally; PyQt6 fallback proven only by the
   hosted probe. Physical CachyOS/KDE rows remain NOT TESTED
   (`docs/V2_M8_OWNER_CHECKLIST.md`); Dolphin dispatch remains

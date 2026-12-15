@@ -291,8 +291,18 @@ milestone commit cited above).
 - Publication-gate scripts (`verify_owner_tag.py`,
   `verify_release_assets.py`) made directly executable from the repo root
   (no PYTHONPATH), verified by `--help` probes and the release test suite.
-- Hosted matrix at the candidate commit: recorded in the follow-up
-  docs-only commit on this branch (run IDs per workflow); code-identical
-  except documentation/benchmark evidence.
+- Hosted matrix at candidate commit `2aa87fb` — all success:
+  arch-package 49564412248, pyqt6-probe 49564412242, tests 49564483452,
+  release-candidate 49564490253, stable-readiness 49564497287,
+  portable-source 49564505296, debian-package 49567733797,
+  fedora-rpm 49567739155, arm64-native 49567747871, dolphin-mime-smoke
+  49567756083, wayland-smoke 49567761827, x11-gui-smoke 49567767840,
+  real-filesystem-recovery 49567772792. (An earlier matrix at `023c87f`
+  exposed stale PKGBUILD sums for the edited README/CHANGELOG; fixed in
+  `2aa87fb` and the full matrix rerun at that exact commit.)
+  Release-candidate artifact sizes (GitHub artifact archives):
+  arch 377,481 B, portable 348,767 B, rpm 317,936 B, deb 309,220 B.
+  This closing docs commit follows `2aa87fb` and changes documentation
+  and benchmark evidence only.
 - No signing, tagging, merging, or publishing performed. v2.0.0 is a
   candidate for owner review and owner-operated publication only.
