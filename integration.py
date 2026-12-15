@@ -30,6 +30,9 @@ mimes = [
     'application/vnd.flatpak.ref', 'application/vnd.flatpak.repo',
     'application/vnd.appimage', 'application/x-iso9660-appimage',
     'application/x-quickdrop-appimage',
+    'application/x-compressed-tar', 'application/x-xz-compressed-tar',
+    'application/x-bzip2-compressed-tar', 'application/x-zstd-compressed-tar',
+    'application/zip',
 ]
 modules = (
     'integration.py', 'source_transaction.py', 'confirm.py',

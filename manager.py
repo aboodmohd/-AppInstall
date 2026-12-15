@@ -259,6 +259,13 @@ PACKAGE_MIMES = {
     '.flatpak': 'application/vnd.flatpak',
     '.flatpakref': 'application/vnd.flatpak.ref',
     '.flatpakrepo': 'application/vnd.flatpak.repo',
+    # Archive containers (matched by content in classify_package; these
+    # extension keys document the declared desktop MIME associations).
+    '.zip': 'application/zip',
+    '.tar.gz': 'application/x-compressed-tar',
+    '.tar.xz': 'application/x-xz-compressed-tar',
+    '.tar.bz2': 'application/x-bzip2-compressed-tar',
+    '.tar.zst': 'application/x-zstd-compressed-tar',
 }
 
 
@@ -288,7 +295,21 @@ def classify_package(path):
     try:
         import install_engine
         detected = install_engine.detect(target)
-        mime = _KIND_MIMES.get(detected['kind'])
+        kind = detected['kind']
+        if kind in ('arch-package', 'portable-archive'):
+            # Content already proved the container by listing; the suffix
+            # only selects which archive MIME family to report.
+            lowered = target.name.lower()
+            if lowered.endswith('.zip'):
+                return 'application/zip'
+            if lowered.endswith('.tar.xz') or lowered.endswith('.pkg.tar.xz'):
+                return 'application/x-xz-compressed-tar'
+            if lowered.endswith('.tar.bz2'):
+                return 'application/x-bzip2-compressed-tar'
+            if lowered.endswith('.tar.zst') or lowered.endswith('.pkg.tar.zst'):
+                return 'application/x-zstd-compressed-tar'
+            return 'application/x-compressed-tar'
+        mime = _KIND_MIMES.get(kind)
         if mime:
             return mime
     except Exception:

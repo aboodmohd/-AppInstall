@@ -118,7 +118,7 @@ automatic host-native package manager changes are made by Discover.
 `My Applications` and the accepted View/Tools/Settings/Help layout remain
 unchanged.
 
-The current release is v1.10.4. See
+The current release is v2.0.0. See
 [RELEASE_NOTES.md](RELEASE_NOTES.md) for the release history and the current
 supported scope.
 
@@ -143,7 +143,7 @@ DEB/RPM. The published portable release is authenticated: install it together
 with the signed release manifest so that your first update has a trust floor.
 
 Download these four files from the latest stable release page
-(`appinstall-1.10.4-portable.tar.gz`, `appinstall-release.json`,
+(`appinstall-2.0.0-portable.tar.gz`, `appinstall-release.json`,
 `appinstall-release.json.asc`, `SHA256SUMS`), then install as your regular
 desktop user:
 
@@ -156,13 +156,13 @@ export GNUPGHOME="$(mktemp -d)"
 gpg --import /path/to/AppInstall-release-key.asc
 gpg --verify appinstall-release.json.asc appinstall-release.json
 # Verify only the portable artifact you downloaded.
-grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf appinstall-1.10.4-portable.tar.gz
-cd appinstall-1.10.4
+grep '  appinstall-2.0.0-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf appinstall-2.0.0-portable.tar.gz
+cd appinstall-2.0.0
 bash ./install-user.sh \
   --release-manifest ../appinstall-release.json \
   --release-signature ../appinstall-release.json.asc \
-  --release-archive ../appinstall-1.10.4-portable.tar.gz
+  --release-archive ../appinstall-2.0.0-portable.tar.gz
 ~/.local/bin/abood-appinstall --manage
 ```
 

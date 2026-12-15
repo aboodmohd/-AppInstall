@@ -821,6 +821,17 @@ class AppImageApplyWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+def _app_version():
+    """AppInstall version from the sibling `appinstall` CLI declaration —
+    the single source of truth also enforced against PKGBUILD by tests."""
+    try:
+        text = (Path(__file__).resolve().parent / 'appinstall').read_text(errors='replace')
+        match = re.search(r'^VERSION="([^"]+)"$', text, re.M)
+        return match.group(1) if match else 'unknown'
+    except OSError:
+        return 'unknown'
+
+
 class Bridge(QtCore.QObject):
     """Actions and state the QML screen reads; every action calls the
     existing manager backend through its normal entry point."""
@@ -841,6 +852,10 @@ class Bridge(QtCore.QObject):
     appUpdateStatusChanged = QtCore.Signal(str)
     appUpdateProgressChanged = QtCore.Signal(str)
     appUpdateRunningChanged = QtCore.Signal(bool)
+
+    @QtCore.Property(str, constant=True)
+    def appVersion(self):
+        return _app_version()
 
     @QtCore.Property(bool, notify=updateActionVisibleChanged)
     def actionVisible(self):

@@ -184,7 +184,7 @@ runpy.run_path(sys.argv[1], run_name='__main__')
         advertised = next(line.removeprefix("MimeType=").strip(";").split(";")
                           for line in (self.data / "applications/io.github.aboodmohd.AppInstall.desktop")
                           .read_text().splitlines() if line.startswith("MimeType="))
-        self.assertEqual(len(advertised), 9)
+        self.assertEqual(len(advertised), 14)
         for mime in advertised:
             self.assertIn(mime + "=io.github.aboodmohd.AppInstall.desktop;", self.defaults_file.read_text())
 

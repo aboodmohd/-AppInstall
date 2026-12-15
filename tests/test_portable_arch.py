@@ -99,6 +99,33 @@ class PortableLifecycleTests(PortableEnvironment, unittest.TestCase):
         self.assertFalse(Path(outcome['desktop']).exists())
         self.assertEqual(manager.load_inventory(), [])
 
+    def test_bash_double_click_route_installs_portable_archive(self):
+        # The bash dispatcher (Dolphin Open With / GUI batch both land here)
+        # must route portable archives through confirmation into the engine.
+        archive = self.demo_archive()
+        result = subprocess.run(
+            ['bash', str(ROOT / 'appinstall'), '--yes', str(archive)],
+            capture_output=True, text=True, timeout=300,
+            env={**os.environ, 'XDG_DATA_HOME': str(self.data),
+                 'XDG_STATE_HOME': str(self.state),
+                 'APPINSTALL_APP_RUNTIME': str(self.runtime),
+                 'QT_QPA_PLATFORM': 'offscreen'})
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:])
+        manager._registry_cache.clear(); manager._inventory_cache.clear()
+        inventory = manager.load_inventory()
+        self.assertTrue(any(a['format'] == 'portable-archive' and a['name'] == 'Demo Portable'
+                            for a in inventory), inventory)
+
+    def test_classify_arch_and_portable_content_mimes(self):
+        import tarfile as _tf, io as _io
+        arch = self.root / 'cool-1.2-1-x86_64.pkg.tar.xz'
+        with _tf.open(arch, 'w:xz') as bundle:
+            _add(bundle, '.PKGINFO', 'pkgname = cool\npkgver = 1.2-1\narch = x86_64\n')
+        self.assertEqual(manager.classify_package(arch),
+                         'application/x-xz-compressed-tar')
+        self.assertEqual(manager.classify_package(self.demo_archive()),
+                         'application/x-compressed-tar')
+
     def test_traversal_member_is_refused_and_cleaned(self):
         archive = self.root / 'evil.tar.gz'
         with tarfile.open(archive, 'w:gz') as bundle:

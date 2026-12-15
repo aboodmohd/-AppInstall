@@ -37,6 +37,11 @@ MIME_TYPES = (
     'application/vnd.flatpak.ref', 'application/vnd.flatpak.repo',
     'application/vnd.appimage', 'application/x-iso9660-appimage',
     'application/x-quickdrop-appimage',
+    'application/x-compressed-tar',
+    'application/x-xz-compressed-tar',
+    'application/x-bzip2-compressed-tar',
+    'application/x-zstd-compressed-tar',
+    'application/zip',
 )
 OWNER_CHECKS = (
     'KRunner shows each managed app and opens it',

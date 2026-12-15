@@ -585,6 +585,11 @@ MIME_TYPES=(
   "application/vnd.appimage"
   "application/x-iso9660-appimage"
   "application/x-quickdrop-appimage"
+  "application/x-compressed-tar"
+  "application/x-xz-compressed-tar"
+  "application/x-bzip2-compressed-tar"
+  "application/x-zstd-compressed-tar"
+  "application/zip"
 )
 
 # Distribution IDs enabled without extra consent (tested systems only).
@@ -593,7 +598,7 @@ SUPPORTED_IDS="arch cachyos fedora"
 # Optional backends offered after core installation (pacman package names).
 OPTIONAL_PKGS=(flatpak podman distrobox squashfs-tools fuse2 kdialog zenity libnotify)
 
-INSTALLER_VERSION="1.10.4"
+INSTALLER_VERSION="2.0.0"
 
 # ---------------------------------------------------------------------------
 # Flags / state. Defaults respect pre-existing environment values so the test

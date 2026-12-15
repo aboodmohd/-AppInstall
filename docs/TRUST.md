@@ -39,18 +39,18 @@ export GNUPGHOME="$(mktemp -d)"
 gpg --import /path/to/AppInstall-release-key.asc
 gpg --verify appinstall-release.json.asc appinstall-release.json
 # Confirm the fingerprint shown matches the one published in this document.
-grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+grep '  appinstall-2.0.0-portable.tar.gz$' SHA256SUMS | sha256sum -c -
 ```
 
 Then install:
 
 ```bash
-tar -xzf appinstall-1.10.4-portable.tar.gz
-cd appinstall-1.10.4
+tar -xzf appinstall-2.0.0-portable.tar.gz
+cd appinstall-2.0.0
 bash ./install-user.sh \
   --release-manifest ../appinstall-release.json \
   --release-signature ../appinstall-release.json.asc \
-  --release-archive ../appinstall-1.10.4-portable.tar.gz
+  --release-archive ../appinstall-2.0.0-portable.tar.gz
 ```
 
 `install-user.sh` carries the same pinned key policy as the native installer.
