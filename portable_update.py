@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 import release_manifest
+import staging as _staging
 from source_transaction import file_digest, sync_dir
 
 REPO = "aboodmohd/-AppInstall"
@@ -298,6 +299,14 @@ def _portable_update_lock():
         yield root / "portable-update-pending"
 
 
+def _staging_root_or_error(expected_bytes=0):
+    """Staging selection as a clean PortableUpdateError (never a traceback)."""
+    try:
+        return _staging.staging_root(expected_bytes=expected_bytes)
+    except OSError as error:
+        raise PortableUpdateError(str(error)) from error
+
+
 def _publish_verified_update(installation, version, folder, evidence, authenticated, digest,
                              next_fingerprint=None):
     current, launcher, state = installation
@@ -344,7 +353,8 @@ def apply_update(tag, installation, release, downloader=_fetch):
     if _version(version) <= _version(current):
         raise PortableUpdateError("Refusing to reinstall or downgrade an existing version.")
     reconcile_trust(installation)
-    with tempfile.TemporaryDirectory(prefix="appinstall-portable-update-") as temp:
+    with tempfile.TemporaryDirectory(prefix="appinstall-portable-update-",
+                                     dir=_staging_root_or_error(expected_bytes=MAX_ARCHIVE)) as temp:
         directory = Path(temp)
         checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
         if checksum_size != manifest["size"]:
@@ -512,7 +522,8 @@ def _verify_pending_update(pending, installation):
     # Only the installed release must match the payload. Evidence for a newer
     # release whose source transaction rolled back is retired by the caller.
     if authenticated["release"] == installation[0]:
-        with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-") as temp:
+        with tempfile.TemporaryDirectory(prefix="appinstall-trust-reconcile-",
+                                         dir=_staging_root_or_error()) as temp:
             folder = unpack_archive(archive, Path(temp), pending_version)
             _check_installed_payload(folder, launcher, state)
     return authenticated

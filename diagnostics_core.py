@@ -206,11 +206,12 @@ def uninstall(key, cleanup=()):
         try:engine.uninstall(key, cleanup=cleanup)
         finally:engine.close()
     elif spec['format']=='flatpak':
+        # Launcher ownership first: an edited launcher aborts the uninstall
+        # untouched (payload, launcher and registry all stay consistent).
+        if Path(spec.get('desktop', '')).is_file() and not remove_owned_launcher(spec):
+            return 'Application kept for review: its edited desktop launcher was left untouched.'
         monitor.checked(['flatpak','uninstall','--user','--noninteractive','--assumeyes',spec['appid']],300)
-        launcher_removed = remove_owned_launcher(spec)
         _remove_cleanup(spec, cleanup, key)
-        if not launcher_removed:
-            return 'Application removed, but its edited desktop launcher was kept for review.'
     elif spec['format']=='appimage':
         import shutil
         manifest=Path(spec['manifest']);info=json.loads(manifest.read_text())
@@ -220,11 +221,30 @@ def uninstall(key, cleanup=()):
         if (not generation.name.startswith('.appinstall-') or generation.is_symlink()
                 or generation.parent.resolve()!=install_root):
             raise RuntimeError('The recorded AppImage directory is not safe to remove.')
-        shutil.rmtree(generation);manifest.unlink()
-        launcher_removed = remove_owned_launcher(spec)
+        if Path(spec.get('desktop', '')).is_file() and not remove_owned_launcher(spec):
+            return 'Application kept for review: its edited desktop launcher was left untouched.'
+        if generation.is_dir():
+            shutil.rmtree(generation)
+        manifest.unlink(missing_ok=True)
         _remove_cleanup(spec, cleanup, key)
-        if not launcher_removed:
-            return 'Application removed, but its edited desktop launcher was kept for review.'
+    elif spec['format']=='portable-archive':
+        import shutil
+        generation_raw = spec.get('generation') or ''
+        generation = Path(generation_raw) if generation_raw else None
+        base=(Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'appinstall'/'portable-apps').resolve()
+        # Confinement is verified before anything is mutated. A generation
+        # that is already gone (interrupted earlier uninstall) is treated
+        # as removed so the record can still be cleared below.
+        if generation is not None and generation.exists():
+            if (generation.is_symlink() or not generation.is_dir()
+                    or generation.resolve() == base
+                    or base not in generation.resolve().parents):
+                raise RuntimeError('The recorded portable application directory is not safe to remove.')
+        if Path(spec.get('desktop', '')).is_file() and not remove_owned_launcher(spec):
+            return 'Application kept for review: its edited desktop launcher was left untouched.'
+        if generation is not None and generation.is_dir():
+            shutil.rmtree(generation)
+        _remove_cleanup(spec, cleanup, key)
     else:raise RuntimeError('Uninstall is not supported for this entry.')
     monitor.update_registry(key,None)
     return 'Application removed. Personal application data and diagnostic history were kept.'

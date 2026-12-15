@@ -58,7 +58,34 @@ def command(args, **kwargs):
 
 
 def archive(data, option, member=None):
-    args = ['bsdtar', option, '-'] + ([member] if member else [])
+    # Member names come from untrusted packages: a leading-dash name would
+    # be parsed by bsdtar as an option (e.g. --use-compress-program=...
+    # executes a command during passive inspection). Reject those and
+    # terminate option parsing with -- regardless.
+    if member is not None and member.startswith('-'):
+        raise ValueError(f'Unsafe archive member name: {member!r}')
+    args = ['bsdtar', option, '-'] + (['--', member] if member else [])
+    if option == '-tf':
+        # Stream the listing with a hard entry cap instead of buffering an
+        # attacker-sized listing in RAM.
+        process = subprocess.Popen(args, env=ENV, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            process.stdin.write(data)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        lines = []
+        for line in process.stdout:
+            lines.append(line)
+            if len(lines) > 100000:
+                process.kill()
+                process.wait()
+                raise ValueError('Archive listing exceeds 100000 entries')
+        status = process.wait()
+        if status:
+            raise RuntimeError(b''.join(lines).decode(errors='replace')[-12000:])
+        return b''.join(lines)
     return command(args, input=data)
 
 
@@ -169,13 +196,37 @@ def inspect_package(file):
     icons = [f for f in files if re.search(r'/(?:icons|pixmaps)/.*\.(?:png|svg|xpm)$','/'+f)]
     packages = state_dir()/'packages'; packages.mkdir(parents=True,exist_ok=True)
     staged = packages/(info['sha256']+'.'+kind)
-    if not staged.exists():
+    # Existence alone is not proof: a killed earlier write can leave a
+    # partial file, and a same-user planter can pre-place foreign bytes
+    # under the computable sha256 name. Reuse only after re-hashing the
+    # existing file against the inspected digest; otherwise publish
+    # atomically (temp + fsync + replace + dir sync).
+    def _staged_valid():
         try:
-            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            if staged.is_symlink() or not staged.is_file() or staged.stat().st_size != len(data):
+                return False
+            digest = hashlib.sha256()
+            with open(staged, 'rb') as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            return digest.hexdigest() == info['sha256']
         except OSError:
-            raise RuntimeError('A staged package with this name already exists.')
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(data)
+            return False
+    if not _staged_valid():
+        import tempfile as _tf
+        fd, tmpname = _tf.mkstemp(prefix='.stage-', dir=str(packages))
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(data)
+                handle.flush(); os.fsync(handle.fileno())
+            os.replace(tmpname, staged)
+            dir_fd = os.open(str(packages), os.O_RDONLY)
+            try: os.fsync(dir_fd)
+            finally: os.close(dir_fd)
+        except BaseException:
+            try: os.unlink(tmpname)
+            except OSError: pass
+            raise
     info['source'] = str(path); info['file'] = str(staged)
     info['icon'] = ''
     info['icon_name'] = icon_name
@@ -183,13 +234,22 @@ def inspect_package(file):
         cache = state_dir()/'previews'; cache.mkdir(parents=True,exist_ok=True)
         icon = cache/(info['sha256']+Path(icons[0]).suffix)
         imagebytes = archive(payload,'-xOf',icons[0])
-        if len(imagebytes) < 8*1024*1024:
+        import catalog_artwork
+        if len(imagebytes) < 8*1024*1024 and catalog_artwork.valid_icon_bytes(imagebytes):
             if icon.is_symlink():
                 pass  # never follow a planted link in the shared cache
-            elif not icon.exists():
-                fd = os.open(icon, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-                with os.fdopen(fd, 'wb') as handle:
-                    handle.write(imagebytes)
+            elif not icon.exists() or not catalog_artwork.valid_icon_file(icon):
+                import tempfile as _tf
+                fd, tmpname = _tf.mkstemp(prefix='.icon-', dir=str(cache))
+                try:
+                    with os.fdopen(fd, 'wb') as handle:
+                        handle.write(imagebytes)
+                        handle.flush(); os.fsync(handle.fileno())
+                    os.replace(tmpname, icon)
+                except BaseException:
+                    try: os.unlink(tmpname)
+                    except OSError: pass
+                    raise
             if icon.is_file() and not icon.is_symlink():
                 info['icon'] = str(icon)
     return info

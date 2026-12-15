@@ -35,15 +35,19 @@ except ModuleNotFoundError as error:
 
 import manager
 import settings
-import flathub_catalog
-import repository_catalog
-import catalog_metadata
-import catalog_artwork
-import catalog_browse
-import update_engine
 import install_mode
-import repository_upgrades
-import appimage_updates
+from lazy_imports import lazy as _lazy
+
+# Deferred until first catalog/update use: keeps --smoke and early-exit paths
+# from paying the full backend import chain.
+flathub_catalog = _lazy('flathub_catalog', globals())
+repository_catalog = _lazy('repository_catalog', globals())
+catalog_metadata = _lazy('catalog_metadata', globals())
+catalog_artwork = _lazy('catalog_artwork', globals())
+catalog_browse = _lazy('catalog_browse', globals())
+update_engine = _lazy('update_engine', globals())
+repository_upgrades = _lazy('repository_upgrades', globals())
+appimage_updates = _lazy('appimage_updates', globals())
 
 QML_DIR = Path(__file__).resolve().with_name('manager_ui')
 
@@ -817,6 +821,17 @@ class AppImageApplyWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+def _app_version():
+    """AppInstall version from the sibling `appinstall` CLI declaration —
+    the single source of truth also enforced against PKGBUILD by tests."""
+    try:
+        text = (Path(__file__).resolve().parent / 'appinstall').read_text(errors='replace')
+        match = re.search(r'^VERSION="([^"]+)"$', text, re.M)
+        return match.group(1) if match else 'unknown'
+    except OSError:
+        return 'unknown'
+
+
 class Bridge(QtCore.QObject):
     """Actions and state the QML screen reads; every action calls the
     existing manager backend through its normal entry point."""
@@ -837,6 +852,10 @@ class Bridge(QtCore.QObject):
     appUpdateStatusChanged = QtCore.Signal(str)
     appUpdateProgressChanged = QtCore.Signal(str)
     appUpdateRunningChanged = QtCore.Signal(bool)
+
+    @QtCore.Property(str, constant=True)
+    def appVersion(self):
+        return _app_version()
 
     @QtCore.Property(bool, notify=updateActionVisibleChanged)
     def actionVisible(self):

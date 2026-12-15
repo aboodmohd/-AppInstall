@@ -6,7 +6,7 @@ No container is created merely by browsing. First-time preparation requires
 an explicit confirmation in the UI, and all install operations have their
 own transaction-review step in container_ui.Workflow.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from functools import lru_cache
 from html.parser import HTMLParser
 import json
@@ -15,11 +15,15 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-import container_backend as backend
+from lazy_imports import lazy as _lazy
+
+backend = _lazy('container_backend', globals(), alias='backend')
 
 SEARCH_LIMIT = 240
 PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_.-]{0,127}\Z")
@@ -364,24 +368,32 @@ class _AppStreamIconHTML(HTMLParser):
             self.icons.append(url)
 
 
-@lru_cache(maxsize=768)
-def _debian_appstream_icon(name):
-    """Official Debian AppStream metadata for an *exact* package name.
-
-    Fail closed and silently keep the letter if the metadata/icon is missing.
-    No response can redirect to a different host or exceed the size cap.
-    """
+def _debian_appstream_icon_fetch(name, deadline):
+    """Deadline-aware fetch: a slow-drip server cannot park a worker
+    forever (the overall deadline is checked between every chunk)."""
     if not _is_visual_package(name):
+        return ""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
         return ""
     url = APPSTREAM_BASE + "/trixie/main/metainfo/" + urllib.parse.quote(name, safe="") + ".html"
     request = urllib.request.Request(
         url, headers={"Accept": "text/html", "User-Agent": "AppInstall/1.7 Discover icons"})
     try:
         opener = urllib.request.build_opener(_NoRedirects)
-        with opener.open(request, timeout=ICON_REQUEST_TIMEOUT) as response:
+        with opener.open(request, timeout=min(ICON_REQUEST_TIMEOUT, remaining)) as response:
             if response.geturl() != url:
                 return ""
-            data = response.read(MAX_METADATA_BYTES + 1)
+            chunks, total = [], 0
+            while total <= MAX_METADATA_BYTES:
+                if time.monotonic() >= deadline:
+                    return ""
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
         if len(data) > MAX_METADATA_BYTES:
             return ""
         parser = _AppStreamIconHTML()
@@ -390,6 +402,31 @@ def _debian_appstream_icon(name):
         return ""
     # 128x128 first if the service supplies it; PNG reliably works in Qt.
     return sorted(parser.icons, key=lambda x: ("128x128" not in x, "64x64" not in x))[0] if parser.icons else ""
+
+
+@lru_cache(maxsize=768)
+def _debian_appstream_icon(name):
+    """Official Debian AppStream metadata for an *exact* package name.
+
+    Fail closed and silently keep the letter if the metadata/icon is missing.
+    No response can redirect to a different host or exceed the size cap.
+    """
+    return _debian_appstream_icon_fetch(name, time.monotonic() + 30)
+
+
+_ICON_EXECUTOR = None
+_ICON_EXECUTOR_LOCK = threading.Lock()
+
+
+def _shared_icon_executor():
+    """One bounded pool for the process: abandoned slow work is bounded by
+    pool size instead of accumulating a fresh thread set per call."""
+    global _ICON_EXECUTOR
+    with _ICON_EXECUTOR_LOCK:
+        if _ICON_EXECUTOR is None:
+            from workers import BoundedExecutor
+            _ICON_EXECUTOR = BoundedExecutor(max_workers=4, max_pending=64)
+        return _ICON_EXECUTOR
 
 
 def icons_for_results(rows):
@@ -408,14 +445,23 @@ def icons_for_results(rows):
     if not candidates:
         return {}
     icons = {}
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        tasks = {executor.submit(_debian_appstream_icon, name): name
-                 for name in candidates}
-        for future in as_completed(tasks):
+    executor = _shared_icon_executor()
+    deadline = time.monotonic() + 120
+    try:
+        tasks = {}
+        for name in candidates:
             try:
-                url = future.result()
+                tasks[executor.submit(_debian_appstream_icon_fetch, name, deadline,
+                                      key=name, timeout=max(0.0, deadline - time.monotonic()))] = name
+            except (RuntimeError, OSError):
+                pass
+        for future in as_completed(tasks, timeout=max(0.0, deadline - time.monotonic())):
+            try:
+                url = future.result(timeout=max(0.0, deadline - time.monotonic()))
                 if url:
                     icons[tasks[future]] = url
             except Exception:
-                pass
+                executor.cancel_key(tasks[future])
+    except Exception:
+        pass
     return icons

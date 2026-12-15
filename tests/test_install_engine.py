@@ -1,0 +1,230 @@
+"""Unified install engine: content detection, passive inspection, planning,
+and genuine AppImage/DEB lifecycles where host tools exist (M2)."""
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import install_engine as engine
+
+
+def _tar(path, files, mode='w:gz'):
+    with tarfile.open(path, mode) as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            payload = data if isinstance(data, bytes) else data.encode()
+            info.size = len(payload)
+            info.mode = 0o755 if name.endswith('run.sh') else 0o644
+            archive.addfile(info, io.BytesIO(payload))
+
+
+class DetectionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-engine-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def write(self, name, data):
+        target = self.root / name
+        target.write_bytes(data)
+        return target
+
+    def test_magic_wins_over_misleading_extension(self):
+        rpm_named_deb = self.write('lying.deb', b'\xed\xab\xee\xdb' + b'\x00' * 200)
+        self.assertEqual(engine.detect(rpm_named_deb)['kind'], 'rpm')
+        deb_named_rpm = self.write('lying.rpm', b'!<arch>\ndebian-binary/   1234567890  \x60\x0a2.0\n\x00')
+        result = engine.detect(deb_named_rpm)
+        self.assertEqual(result['kind'], 'deb')
+        self.assertEqual(result['evidence'], 'ar-debian-binary')
+
+    def test_flatpak_ref_detected_by_content_not_name(self):
+        ref = self.write('notes.bin', b'[Flatpak Ref]\nName=org.example.App\nBranch=stable\n')
+        self.assertEqual(engine.detect(ref)['kind'], 'flatpakref')
+
+    def test_unknown_and_empty_are_rejected(self):
+        with self.assertRaises(engine.UnknownFormatError):
+            engine.detect(self.write('mystery.dat', b'\x01\x02\x03random'))
+        with self.assertRaises(engine.UnknownFormatError):
+            engine.detect(self.write('empty', b''))
+
+    def test_portable_archive_detected_and_inspected_by_listing(self):
+        archive = self.root / 'CoolApp.tar.gz'
+        _tar(archive, {
+            'coolapp/run.sh': '#!/bin/sh\necho hi\n',
+            'coolapp/share/applications/coolapp.desktop':
+                '[Desktop Entry]\nType=Application\nName=Cool App\nExec=run.sh\nIcon=coolapp\n',
+            'coolapp/share/icons/hicolor/256x256/apps/coolapp.png': b'\x89PNG\r\n\x1a\n',
+        })
+        detection = engine.detect(archive)
+        self.assertEqual(detection['kind'], 'portable-archive')
+        info = engine.inspect(archive)
+        self.assertEqual(info['name'], 'Cool App')
+        self.assertIn('coolapp/run.sh', info['executables'])
+        planned = engine.plan(archive)
+        self.assertEqual(planned['backend'], 'portable-userspace')
+        self.assertTrue(planned['mutating_supported'])
+        self.assertIsNone(planned['blocked_until'])
+
+    def test_arch_package_detected_by_pkginfo_listing(self):
+        archive = self.root / 'cool-1.2-1-x86_64.pkg.tar.xz'
+        _tar(archive, {
+            '.PKGINFO': 'pkgname = cool\npkgver = 1.2\npkgrel = 1\narch = x86_64\ninstallsize = 4096\n',
+            'usr/bin/cool': '#!/bin/sh\necho cool\n',
+        }, mode='w:xz')
+        self.assertEqual(engine.detect(archive)['kind'], 'arch-package')
+        info = engine.inspect(archive)
+        self.assertEqual(info['name'], 'cool')
+        self.assertEqual(info['version'], '1.2-1')
+        self.assertEqual(info['architecture'], 'x86_64')
+        planned = engine.plan(archive)
+        self.assertEqual(planned['backend'], 'native-arch-pacman')
+        self.assertTrue(planned['mutating_supported'])
+        self.assertIsNone(planned['blocked_until'])
+
+    def test_own_portable_distribution_is_distinguished(self):
+        archive = self.root / 'appinstall-9.9-portable.tar.gz'
+        _tar(archive, {'appinstall': '#!/bin/sh\n', 'install-user.sh': '#!/bin/sh\n',
+                       'manager_qml.py': '# code\n'})
+        self.assertEqual(engine.detect(archive)['kind'], 'appinstall-portable')
+
+    def test_zip_symlink_member_is_flagged_not_followed(self):
+        archive = self.root / 'linked.zip'
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            link = zipfile.ZipInfo('coolapp/link')
+            link.external_attr = 0o120777 << 16
+            bundle.writestr(link, '/etc/passwd')
+            bundle.writestr('coolapp/run.sh', '#!/bin/sh\n')
+        info = engine.inspect(archive)
+        self.assertTrue(any('Link member' in w for w in info['warnings']))
+
+    def test_snap_and_script_are_inspection_only(self):
+        snap = self.write('tool.snap', b'hsqs' + b'\x00' * 100)
+        self.assertEqual(engine.detect(snap)['kind'], 'snap')
+        planned = engine.plan(snap)
+        self.assertFalse(planned['mutating_supported'])
+        with self.assertRaises(RuntimeError):
+            engine.install_file(snap, confirmer=lambda p: True)
+
+
+class GenuineAppImageTests(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which('mksquashfs') or not shutil.which('unsquashfs'):
+            self.skipTest('squashfs-tools not available')
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-engine-img-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / 'home'
+        for part in ('.local/share', '.local/state', '.config'):
+            (self.home / part).mkdir(parents=True, exist_ok=True)
+        env = patch.dict(os.environ, {
+            'HOME': str(self.home),
+            'XDG_DATA_HOME': str(self.home / '.local/share'),
+            'XDG_STATE_HOME': str(self.home / '.local/state'),
+            'XDG_CONFIG_HOME': str(self.home / '.config'),
+            'QT_QPA_PLATFORM': 'offscreen',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def make_appimage(self):
+        appdir = self.root / 'Demo.AppDir'
+        appdir.mkdir()
+        (appdir / 'demo.desktop').write_text(
+            '[Desktop Entry]\nType=Application\nName=Demo App\nExec=AppRun\nIcon=demo\n')
+        shutil.copyfile(ROOT / 'appinstall-256.png', appdir / 'demo.png')
+        runner = appdir / 'AppRun'
+        runner.write_text('#!/bin/sh\nexit 0\n')
+        runner.chmod(0o755)
+        squashfs = self.root / 'demo.squashfs'
+        subprocess.run(['mksquashfs', str(appdir), str(squashfs), '-no-progress',
+                        '-all-time', '0', '-mkfs-time', '0'],
+                       capture_output=True, check=True)
+        image = self.root / 'Demo.AppImage'
+        # Real AppImage type-2 prefix: ELF magic + 'AI' marker + type byte.
+        with image.open('wb') as out:
+            out.write(b'\x7fELF\x02\x01\x01\x00AI\x02' + b'\x00' * 504)
+            out.write(squashfs.read_bytes())
+        image.chmod(0o755)
+        return image
+
+    def test_detect_inspect_and_genuine_install_verify(self):
+        image = self.make_appimage()
+        self.assertEqual(engine.detect(image)['kind'], 'appimage')
+        info = engine.inspect(image, preview=True)
+        self.assertEqual(info['name'], 'Demo App')
+        destination = self.root / 'Applications'
+        outcome = engine.install_file(image, extract=True, install_dir=destination,
+                                      confirmer=lambda planned: True)
+        self.assertTrue(Path(outcome['desktop']).is_file())
+        planned = engine.plan(image)
+        self.assertEqual(planned['backend'], 'appimage')
+        self.assertTrue(planned['mutating_supported'])
+
+    def test_declined_confirmation_installs_nothing(self):
+        image = self.make_appimage()
+        destination = self.root / 'Applications'
+        with self.assertRaises(engine.InstallationCancelled):
+            engine.install_file(image, install_dir=destination,
+                                confirmer=lambda planned: False)
+        self.assertFalse(destination.exists() and any(destination.iterdir()))
+
+
+class GenuineDebTests(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which('dpkg-deb') or not shutil.which('bsdtar'):
+            self.skipTest('dpkg-deb/bsdtar not available')
+        self.temp = tempfile.TemporaryDirectory(prefix='appinstall-engine-deb-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        home = self.root / 'home'
+        for part in ('.local/share', '.local/state', '.config'):
+            (home / part).mkdir(parents=True, exist_ok=True)
+        env = patch.dict(os.environ, {
+            'HOME': str(home),
+            'XDG_DATA_HOME': str(home / '.local/share'),
+            'XDG_STATE_HOME': str(home / '.local/state'),
+            'XDG_CONFIG_HOME': str(home / '.config'),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_genuine_deb_inspection_and_plan(self):
+        package = self.root / 'pkg'
+        (package / 'DEBIAN').mkdir(parents=True)
+        (package / 'usr/share/applications').mkdir(parents=True)
+        (package / 'usr/bin').mkdir(parents=True)
+        (package / 'DEBIAN/control').write_text(
+            'Package: demoapp\nVersion: 1.2.3\nArchitecture: all\n'
+            'Maintainer: Test\nDescription: Demo application\n')
+        (package / 'usr/share/applications/demoapp.desktop').write_text(
+            '[Desktop Entry]\nType=Application\nName=Demo App\nExec=demo\n')
+        (package / 'usr/bin/demo').write_text('#!/bin/sh\necho demo\n')
+        (package / 'usr/bin/demo').chmod(0o755)
+        deb = self.root / 'demoapp_1.2.3_all.deb'
+        subprocess.run(['dpkg-deb', '--build', str(package), str(deb)],
+                       capture_output=True, check=True)
+        # Misleading name must not matter: content decides.
+        renamed = self.root / 'demoapp.rpm'
+        shutil.copyfile(deb, renamed)
+        self.assertEqual(engine.detect(renamed)['kind'], 'deb')
+        info = engine.inspect(deb)
+        self.assertEqual(info['name'], 'demoapp')
+        self.assertEqual(info['application_name'], 'Demo App')
+        self.assertEqual(info['version'], '1.2.3')
+        self.assertEqual(info['package_id'], 'deb:demoapp')
+        planned = engine.plan(deb)
+        self.assertIn(planned['backend'], ('native-deb', 'container-deb'))
+        self.assertTrue(planned['mutating_supported'])
+
+
+if __name__ == '__main__':
+    unittest.main()

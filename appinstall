@@ -10,7 +10,7 @@
 set -u
 IFS=$'\n\t'
 
-VERSION="1.10.4"
+VERSION="2.0.0"
 _repair_desktop_launcher() {
   local marker
   marker="$(dirname -- "$(realpath -- "$0")")/install_mode.py"
@@ -39,6 +39,7 @@ appinstall $VERSION — double-click installer for flatpak/AppImage
 
 Usage: appinstall [options] FILE [FILE...]
        appinstall --list | --remove APP [APP...] | --detect FILE
+       appinstall doctor [--json] [--app ID] | repair [--check|--dry-run|--apply --yes] [--app ID]
        appinstall --install-url URL [--yes]
 
 Options:
@@ -168,8 +169,18 @@ slugify() {
 }
 
 # ── Type detection ───────────────────────────────────────────────────────────
-detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|unknown
-  local f=$1 ext magic
+detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|deb|rpm|unknown
+  local f=$1 ext magic engine kind
+  # Content first (M2 unified engine): recognized magic/listings win over
+  # the filename. Unrecognized content falls back to the extension below;
+  # the chosen backend still validates the file's internal structure before
+  # installing anything, so a misleading extension cannot force a bad install.
+  engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
+  [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
+  if [ -f "$engine" ]; then
+    kind=$(timeout 15 python3 "$engine" --detect "$f" 2>/dev/null | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -n "$kind" ]; then echo "$kind"; return; fi
+  fi
   ext=$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')
   # AppImage magic bytes at offset 8: "AI" (type 1 -> \x01, type 2 -> \x02)
   magic=$(od -An -tx1 -j8 -N2 -- "$f" 2>/dev/null | tr -d ' \n' || true)
@@ -520,12 +531,21 @@ install_one() { # file
   t=$(detect_type "$f")
   case "$t" in deb|rpm) install_native "$f"; return $? ;; esac
   [ "$t" != unknown ] || { error_dialog "Unsupported file: $f"; return 1; }
+  # Newer engine kinds are rejected here, before any confirmation dialog,
+  # with an accurate message (the desktop dispatcher handles the six
+  # formats below; Arch/portable go through install_engine in a terminal).
+  case "$t" in
+    appimage|flatpak|flatpakref|flatpakrepo|arch-package|portable-archive) ;;
+    *) error_dialog "This file type ($t) is not handled by the double-click installer yet.\nSupported: .deb .rpm .flatpak .flatpakref .flatpakrepo .AppImage .pkg.tar.zst/.xz portable archives\nIn a terminal: python3 install_engine.py --plan \"$f\""; return 1 ;;
+  esac
   local details=""
   case "$t" in
     flatpakref|flatpakrepo) details="Source: $(desktop_key "$f" Url)
 Name: $(desktop_key "$f" Name)
 Runtime source: $(desktop_key "$f" RuntimeRepo)" ;;
     appimage) validate_appimage "$f" || return 1; details="Copy to: $INSTALL_DIR (original retained)" ;;
+    arch-package) details="Native Arch package: installed with pacman -U (hash-verified staged copy)" ;;
+    portable-archive) details="Portable archive: extracted into user space with a standalone launcher (archive scripts are never run)" ;;
   esac
   local ui rc confirm_text
   ui="$(dirname -- "$(realpath -- "$0")")/confirm.py"
@@ -551,6 +571,13 @@ Only install files from sources you trust."
   fi
   case "$t" in
     appimage) install_appimage_pkg "$f" ;;
+    arch-package|portable-archive)
+      # Confirmation already happened above (or --yes); the engine
+      # re-verifies the inspected hash on its staged copy before pacman.
+      local engine
+      engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
+      [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
+      python3 "$engine" --install --yes "$f" ;;
     flatpak|flatpakref) install_flatpak_pkg "$f" ;;
     flatpakrepo) add_flatpak_repo_pkg "$f" ;;
     *) error_dialog "Unrecognized file type.\nSupported: .deb .rpm .flatpak .flatpakref .flatpakrepo .AppImage\n\n$(basename -- "$f")"; return 1 ;;
@@ -572,6 +599,13 @@ main() {
         [ $# -ge 2 ] || { usage >&2; exit 2; }
         case "$action" in --container-info) action=--info ;; --container-remove) action=--remove ;; *) action=--launch ;; esac
         container_workflow "$action" "$2"; exit $? ;;
+      doctor|repair)
+        local mode="$1"; shift
+        local doctor="$(dirname -- "$(realpath -- "$0")")/doctor.py"
+        [ -f "$doctor" ] || doctor="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/doctor.py"
+        [ -f "$doctor" ] || doctor=/usr/lib/abood-appinstall/doctor.py
+        [ -f "$doctor" ] || { echo 'doctor.py is missing; reinstall AppInstall.' >&2; exit 3; }
+        python3 "$doctor" "$mode" "$@"; exit $? ;;
       --diagnostics)
         local diagnostics="$(dirname -- "$(realpath -- "$0")")/diagnostics_ui.py"
         [ -f "$diagnostics" ] || diagnostics="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/diagnostics_ui.py"

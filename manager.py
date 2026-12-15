@@ -22,11 +22,13 @@ import time
 import uuid
 from pathlib import Path
 
-import container_backend as container_backend_mod
 import launch_monitor as monitor
-import diagnostics_core as core
+from lazy_imports import lazy as _lazy
 
-FORMATS = ('appimage', 'flatpak', 'deb', 'rpm')
+container_backend_mod = _lazy('container_backend', globals(), alias='container_backend_mod')
+core = _lazy('diagnostics_core', globals(), alias='core')
+
+FORMATS = ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
 FORMAT_LABELS = {'appimage': 'AppImage', 'flatpak': 'Flatpak', 'deb': 'DEB', 'rpm': 'RPM'}
 STATUS_INSTALLED = 'installed'
 STATUS_NEEDS_REPAIR = 'needs-repair'
@@ -90,7 +92,11 @@ def icon_pixmap(app):
     QIcon = QtGui.QIcon
     icon = app.get('icon') or ''
     if icon and Path(icon).is_file():
-        return QPixmap(icon)
+        pixmap = QPixmap(icon)
+        if not pixmap.isNull():
+            return pixmap
+        # Malformed icon file: fall through to the themed/generic fallback
+        # instead of returning a null pixmap that renders as a hole.
     icon_name = app.get('icon_name') or ''
     qicon = QIcon()
     if icon_name:
@@ -122,6 +128,9 @@ def _launcher_exists(record, key=None):
     return False
 
 
+_flatpak_list_cache = {}
+
+
 def _flatpak_installed(appid):
     """Return True/False for a confirmed inventory result, None on failure.
 
@@ -131,23 +140,33 @@ def _flatpak_installed(appid):
     """
     if not appid:
         return None
-    try:
-        result = subprocess.run(
-            ['flatpak', 'list', '--app', '--columns=application'],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode != 0:
+    # One `flatpak list` per few seconds per environment, not per app per
+    # load (a hung CLI previously multiplied by inventory size).
+    cache_key = (os.environ.get('XDG_DATA_HOME', ''), os.environ.get('HOME', ''))
+    now = time.monotonic()
+    cached = _flatpak_list_cache.get('value')
+    if cached is not None and cached[0] == cache_key and now - cached[1] < 5:
+        installed, warned = cached[2], cached[3]
+    else:
+        try:
+            result = subprocess.run(
+                ['flatpak', 'list', '--app', '--columns=application'],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode != 0:
+                return None
+            installed = {line.strip() for line in result.stdout.splitlines()}
+            warned = bool(result.stderr.strip())
+        except Exception:
+            # Missing CLI, timeouts, access/decoding errors and unexpected
+            # query failures are unknown, never evidence of absence.
             return None
-        installed = {line.strip() for line in result.stdout.splitlines()}
-        if appid in installed:
-            return True
-        # A warning may indicate a partially readable inventory. It cannot
-        # establish absence, even if the command returned success.
-        return None if result.stderr.strip() else False
-    except Exception:
-        # Missing CLI, timeouts, access/decoding errors and unexpected query
-        # failures are unknown, never evidence that an application is absent.
-        return None
+        _flatpak_list_cache['value'] = (cache_key, now, installed, warned)
+    if appid in installed:
+        return True
+    # A warning may indicate a partially readable inventory. It cannot
+    # establish absence, even if the command returned success.
+    return None if warned else False
 
 
 def _appimage_target(raw):
@@ -240,17 +259,61 @@ PACKAGE_MIMES = {
     '.flatpak': 'application/vnd.flatpak',
     '.flatpakref': 'application/vnd.flatpak.ref',
     '.flatpakrepo': 'application/vnd.flatpak.repo',
+    # Archive containers (matched by content in classify_package; these
+    # extension keys document the declared desktop MIME associations).
+    '.zip': 'application/zip',
+    '.tar.gz': 'application/x-compressed-tar',
+    '.tar.xz': 'application/x-xz-compressed-tar',
+    '.tar.bz2': 'application/x-bzip2-compressed-tar',
+    '.tar.zst': 'application/x-zstd-compressed-tar',
+}
+
+
+_KIND_MIMES = {
+    'deb': PACKAGE_MIMES['.deb'],
+    'rpm': PACKAGE_MIMES['.rpm'],
+    'appimage': PACKAGE_MIMES['.appimage'],
+    'flatpak': PACKAGE_MIMES['.flatpak'],
+    'flatpakref': PACKAGE_MIMES['.flatpakref'],
+    'flatpakrepo': PACKAGE_MIMES['.flatpakrepo'],
 }
 
 
 def classify_package(path):
-    """Desktop-listed MIME type for a dropped package file, or None."""
+    """Desktop-listed MIME type for a dropped package file, or None.
+
+    Content wins when the file is recognized (a misnamed download routes to
+    its real backend); unrecognized content keeps the historical extension
+    mapping so the backend's own internal validation remains the gatekeeper.
+    """
     target = Path(path)
     try:
         if not target.is_file():
             return None
     except OSError:
         return None
+    try:
+        import install_engine
+        detected = install_engine.detect(target)
+        kind = detected['kind']
+        if kind in ('arch-package', 'portable-archive'):
+            # Content already proved the container by listing; the suffix
+            # only selects which archive MIME family to report.
+            lowered = target.name.lower()
+            if lowered.endswith('.zip'):
+                return 'application/zip'
+            if lowered.endswith('.tar.xz') or lowered.endswith('.pkg.tar.xz'):
+                return 'application/x-xz-compressed-tar'
+            if lowered.endswith('.tar.bz2'):
+                return 'application/x-bzip2-compressed-tar'
+            if lowered.endswith('.tar.zst') or lowered.endswith('.pkg.tar.zst'):
+                return 'application/x-zstd-compressed-tar'
+            return 'application/x-compressed-tar'
+        mime = _KIND_MIMES.get(kind)
+        if mime:
+            return mime
+    except Exception:
+        pass
     return PACKAGE_MIMES.get(target.suffix.lower())
 
 
@@ -354,7 +417,61 @@ def build_app_record(key, raw, source):
     description = _clean_description(raw.get('description') or '')
     status = raw.get('status') or STATUS_UNKNOWN
 
+    # Per-field authority fill: the resolved desktop entry supplies Name/Icon
+    # only where the registry record has none (never overriding package or
+    # registry values, and never inventing data that is not on disk).
+    desktop_values = {}
+    if desktop and Path(desktop).is_file():
+        try:
+            import package_meta as _meta
+            desktop_values = _meta.values(Path(desktop), 'Desktop Entry')
+        except Exception:
+            desktop_values = {}
+    if not raw.get('name') and not raw.get('application_name') and (desktop_values.get('Name') or desktop_values.get('name')):
+        name = desktop_values.get('Name') or desktop_values.get('name')
+    if not icon and not icon_name and (desktop_values.get('Icon') or desktop_values.get('icon')):
+        _dicon = desktop_values.get('Icon') or desktop_values.get('icon')
+        if '/' in _dicon or _dicon.lower().endswith(('.png', '.svg', '.xpm', '.webp')):
+            icon = _dicon
+        else:
+            icon_name = _dicon
+    if not description and (desktop_values.get('Comment') or desktop_values.get('comment')):
+        description = _clean_description(desktop_values.get('Comment') or desktop_values.get('comment'))
+
+    architecture = raw.get('architecture') or raw.get('arch') or ''
+    if fmt == 'flatpak':
+        component_id = raw.get('appid') or (key.rsplit(':', 1)[-1] if key.startswith('flatpak:') else '')
+        owner = 'flatpak'
+        update_source = raw.get('update_source') or 'flatpak-remote'
+    elif fmt in ('deb', 'rpm'):
+        component_id = raw.get('name') or key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or raw.get('image') or 'container'
+    elif fmt == 'appimage':
+        component_id = Path(manifest).stem if manifest else key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or raw.get('source') or ''
+    elif fmt == 'portable-archive':
+        component_id = raw.get('name') or key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or ''
+    else:
+        component_id = key.rsplit(':', 1)[-1]
+        owner = raw.get('owner') or ''
+        update_source = raw.get('update_source') or ''
+    location = target or manifest or desktop or ''
+    install_date = raw.get('install_date') or raw.get('installed_at') or raw.get('installed') or 'unknown'
+
     problems = []
+    icon_valid = None
+    if icon and Path(icon).is_file() and Path(icon).suffix.lower() in ('.png', '.webp', '.svg', '.xpm'):
+        try:
+            import catalog_artwork as _artwork
+            icon_valid = _artwork.valid_icon_file(Path(icon))
+        except Exception:
+            icon_valid = None
+        if icon_valid is False:
+            problems.append('invalid icon')
     # Validate backing installation without side effects.
     if fmt == 'appimage':
         if manifest and not Path(manifest).is_file():
@@ -372,6 +489,11 @@ def build_app_record(key, raw, source):
             # installed is True -> app confirmed present, no problem
             # installed is None -> could not determine (flatpak missing,
             # timeout, etc.) — do not mark as missing; leave status as-is
+    elif fmt == 'portable-archive':
+        if target and not Path(target).is_file():
+            problems.append('application file missing')
+        if not _launcher_exists(raw, key):
+            problems.append('launcher missing')
     elif fmt in ('deb', 'rpm'):
         if status not in (STATUS_INSTALLED, 'installing', 'removing'):
             problems.append('container record not installed')
@@ -408,7 +530,14 @@ def build_app_record(key, raw, source):
         'manifest': manifest,
         'target': target,
         'description': description,
-        'install_date': 'unknown',
+        'install_date': install_date,
+        'architecture': architecture,
+        'component_id': component_id,
+        'scope': 'user',
+        'owner': owner,
+        'update_source': update_source,
+        'location': location,
+        'icon_valid': icon_valid,
         'package_id': key,
         'last_launch': last,
         'last_error': _launch_error(key),
@@ -416,6 +545,71 @@ def build_app_record(key, raw, source):
         'problems': problems,
         'raw': raw,
     }
+
+
+_registry_cache = {}
+_inventory_cache = {}
+
+
+def _file_identity(path):
+    """(dev, ino, mtime_ns, size) or None. Detects replacement even when a
+    same-size file preserves its timestamp only if the inode also changes;
+    a same-inode in-place rewrite with preserved mtime is caught by the
+    desktop_hash re-verification in load_inventory_cached()."""
+    try:
+        stat = path.stat()
+        import hashlib as _hashlib
+        digest = _hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size, digest)
+
+
+_CACHE_LIMIT = 128
+
+
+def _read_registry_cached(path):
+    """Parsed registry JSON from a single file snapshot.
+
+    The file is opened once, fstat'd, read, and fstat'd again; the cache
+    key is derived from that exact snapshot (dev, inode, mtime_ns, size,
+    content SHA-256) and the parsed value comes from the same bytes — a
+    concurrent replacement can never be cached under another read's
+    identity. Returns are isolated from the cache by deepcopy so callers
+    mutating nested record data cannot poison later loads."""
+    import copy as _copy
+    import hashlib as _hashlib
+    path = Path(path)
+    for _attempt in range(2):
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        except OSError:
+            try:
+                _registry_cache.pop(path, None)
+            except Exception:
+                pass
+            return _read_json(path)
+        with os.fdopen(fd, 'rb') as handle:
+            before = os.fstat(handle.fileno())
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+        identity_before = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size)
+        identity_after = (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size)
+        if identity_before != identity_after:
+            continue  # changed mid-read; retry on a fresh snapshot
+        identity = identity_after + (_hashlib.sha256(data).hexdigest(),)
+        cached = _registry_cache.get(path)
+        if cached is not None and cached[0] == identity:
+            return _copy.deepcopy(cached[1])
+        try:
+            value = json.loads(data.decode())
+        except ValueError:
+            value = None
+        if len(_registry_cache) >= _CACHE_LIMIT:
+            _registry_cache.clear()
+        _registry_cache[path] = (identity, _copy.deepcopy(value))
+        return value
+    return _read_json(path)
 
 
 def load_inventory():
@@ -428,18 +622,26 @@ def load_inventory():
     apps = []
     seen_keys = set()
 
-    container_records = _read_json(container_registry_path()) or {}
+    container_records = _read_registry_cached(container_registry_path()) or {}
     if not isinstance(container_records, dict):
         container_records = {}
+    launch_records = _read_registry_cached(launch_registry_path()) or {}
+    if not isinstance(launch_records, dict):
+        launch_records = {}
     for key, raw in container_records.items():
         if not isinstance(key, str) or not isinstance(raw, dict):
             continue
-        apps.append(build_app_record(key, raw, 'container-registry'))
+        # Per-field merge: the container record is authoritative for package
+        # fields, launch-monitor-only fields (desktop hash, history extras)
+        # fill the gaps instead of being silently dropped.
+        merged = dict(raw)
+        launch_raw = launch_records.get(key)
+        if isinstance(launch_raw, dict):
+            for field, value in launch_raw.items():
+                merged.setdefault(field, value)
+        apps.append(build_app_record(key, merged, 'container-registry'))
         seen_keys.add(key)
 
-    launch_records = _read_json(launch_registry_path()) or {}
-    if not isinstance(launch_records, dict):
-        launch_records = {}
     for key, raw in launch_records.items():
         if not isinstance(key, str) or not isinstance(raw, dict):
             continue
@@ -448,6 +650,52 @@ def load_inventory():
         apps.append(build_app_record(key, raw, 'launch-monitor'))
 
     apps.sort(key=lambda app: app['name'].casefold())
+    return apps
+
+
+def load_inventory_cached():
+    """Inventory with an in-process cache keyed by registry file identity.
+
+    The cached records are deep-copied on return. Launch-monitor records are
+    re-verified against their recorded `desktop_hash` on every hit, and a
+    changed registry file (mtime/size) misses entirely. Callers must still
+    re-read ownership state before mutating; this cache is presentational.
+    """
+    import copy as _copy
+    import hashlib as _hashlib
+
+    key = (_file_identity(container_registry_path()),
+           _file_identity(launch_registry_path()))
+    cached = _inventory_cache.get('apps')
+    if cached is not None and cached[0] == key:
+        apps = cached[1]
+        valid = True
+        for app in apps:
+            raw = app.get('raw') or {}
+            expected = raw.get('desktop_hash')
+            desktop = app.get('desktop')
+            if expected:
+                if not desktop or not Path(desktop).is_file():
+                    valid = False
+                    break
+                try:
+                    actual = _hashlib.sha256(Path(desktop).read_bytes()).hexdigest()
+                except OSError:
+                    valid = False
+                    break
+                if actual != expected:
+                    valid = False
+                    break
+        if valid:
+            return _copy.deepcopy(apps)
+        _inventory_cache.pop('apps', None)
+    apps = load_inventory()
+    # Only cache when both registries stayed identical across the load; a
+    # concurrent replacement must not be served later under a stale key.
+    settled = (_file_identity(container_registry_path()),
+               _file_identity(launch_registry_path()))
+    if settled == key:
+        _inventory_cache['apps'] = (key, _copy.deepcopy(apps))
     return apps
 
 
@@ -481,7 +729,7 @@ def inspect_application_updates(inventory=None, *, engine=None, force=False, can
 
 
 def can_uninstall(app):
-    return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm')
+    return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
 
 
 def can_reinstall(app):
@@ -534,9 +782,10 @@ def reinstall_app(app):
             raise RuntimeError(
                 'The original AppImage file is no longer available. '
                 'Select the AppImage file again to reinstall.')
-        import appimage_backend as backend
+        import install_engine
         destination = str(Path(target).parent)
-        backend.install(target, destination)
+        install_engine.install_file(target, install_dir=destination,
+                                    confirmer=lambda planned: True)
         return 'AppImage reinstalled.'
     if app['format'] in ('deb', 'rpm'):
         target = app.get('target')
@@ -577,8 +826,13 @@ def open_app(app):
 def repair_launcher(app):
     if app['format'] in ('deb', 'rpm'):
         return core.repair_launcher(app['key'])
-    if app['format'] in ('appimage', 'flatpak'):
-        monitor.rewrite_launcher(app['raw'])
+    if app['format'] in ('appimage', 'flatpak', 'portable-archive'):
+        # Re-read the record fresh: inventory snapshots may be cached and
+        # rewrite_launcher mutates its spec before persisting it.
+        fresh = monitor.registry().get(app['key'])
+        if not fresh:
+            raise RuntimeError('Launcher record is no longer registered; refresh and retry.')
+        monitor.rewrite_launcher(fresh)
         return 'The managed launcher was recreated.'
     raise RuntimeError('Launcher repair is not supported for '+app['format']+' applications.')
 
@@ -673,7 +927,7 @@ class InventoryLoader(QThread):
 
     def run(self):
         try:
-            self.done.emit(load_inventory())
+            self.done.emit(load_inventory_cached())
         except Exception as error:  # pragma: no cover - defensive UI guard
             self.failed.emit(str(error))
 
@@ -1625,7 +1879,7 @@ class ManagerWindow(QMainWindow):
         self.list.clear()
         self.cards.clear()
         self.empty.hide()
-        self.loader = InventoryLoader()
+        self.loader = InventoryLoader(self)
         self.loader.done.connect(self._loaded)
         self.loader.failed.connect(self._load_failed)
         self.loader.finished.connect(self._refresh_if_changed_during_load)
@@ -2035,6 +2289,12 @@ class ManagerWindow(QMainWindow):
         message.exec()
 
     def closeEvent(self, event):
+        loader = getattr(self, 'loader', None)
+        if loader is not None and loader.isRunning():
+            loader.requestInterruption()
+            if not loader.wait(3000):
+                event.ignore()
+                return
         if self.batch_dialog is not None and self.batch_dialog.process is not None:
             self.batch_dialog.reject()
             event.ignore()

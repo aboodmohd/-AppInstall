@@ -110,13 +110,118 @@ def cache_dir():
     return path
 
 
+def _decode_valid(data):
+    """Fully decode image bytes with Qt; False for malformed/truncated data."""
+    if not _format(data):
+        return False
+    try:
+        from qt_compat import QtCore, QtGui
+        buffer = QtCore.QBuffer()
+        buffer.setData(QtCore.QByteArray(data))
+        if not buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
+            return False
+        reader = QtGui.QImageReader(buffer)
+        reader.setAutoDetectImageFormat(True)
+        if not reader.canRead():
+            return False
+        size = reader.size()
+        if not size.isValid() or size.width() > MAX_ICON_SIDE or size.height() > MAX_ICON_SIDE:
+            return False
+        return not reader.read().isNull()
+    except ImportError:
+        return None  # Qt unavailable: caller may fall back to header checks
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def valid_icon_bytes(data):
+    """Validate an icon extracted from an installed package.
+
+    Dispatch is strict by magic: PNG/WebP bytes must fully decode (never
+    fall through to text checks, where a PNG signature with <svg buried in
+    a text chunk would otherwise pass). SVG must parse as XML with no
+    DOCTYPE/entities, no script/style/foreignObject, no event handlers,
+    no non-fragment references, bounded elements and dimensions. XPM must
+    have a parseable, bounded header. Remote catalog artwork never reaches
+    here (PNG/WebP only, see _download)."""
+    import re as _re
+    import xml.etree.ElementTree as _ET
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 8 * 1024 * 1024:
+        return False
+    data = bytes(data)
+    if data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        decoded = _decode_valid(data)
+        if decoded is None:
+            return bool(_format(data))
+        return decoded
+    head = data[:4096].decode(errors='replace').lstrip()
+    if head.startswith('/* XPM */'):
+        match = _re.search(r'"\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*"', data[:65536].decode(errors='replace'))
+        if not match:
+            return False
+        width, height, colors, cpp = (int(group) for group in match.groups())
+        return (0 < width <= 4096 and 0 < height <= 4096 and width * height <= 4 * 1024 * 1024
+                and 0 < colors <= 65536 and 1 <= cpp <= 4 and len(data) <= 2 * 1024 * 1024)
+    if b'<!doctype' in data[:4096].lower():
+        return False
+    try:
+        root = _ET.fromstring(data)
+    except Exception:
+        return False
+
+    def local(tag):
+        return tag.rsplit('}', 1)[-1].lower() if isinstance(tag, str) else ''
+
+    if local(root.tag) != 'svg':
+        return False
+    count = 0
+    for element in root.iter():
+        count += 1
+        if count > 4096:
+            return False
+        name = local(element.tag)
+        if name in ('script', 'style', 'foreignobject', 'iframe', 'audio', 'video', 'handler'):
+            return False
+        for attr, value in element.attrib.items():
+            attr_name = local(attr)
+            if attr_name.startswith('on'):
+                return False
+            if attr_name in ('href', 'src'):
+                ref = value.strip()
+                if not (ref.startswith('#') or ref.startswith('data:image/')):
+                    return False
+            if 'javascript:' in value.lower():
+                return False
+    for attr in ('width', 'height', 'viewbox'):
+        raw = root.attrib.get(attr, '')
+        numbers = _re.findall(r'\d+(?:\.\d+)?', raw)
+        if numbers and max(float(n) for n in numbers) > 4096:
+            return False
+    return True
+
+
+def valid_icon_file(path):
+    """True when a local icon file exists, is a regular non-symlink file,
+    and its contents validate. Unreadable files are simply invalid."""
+    path = Path(path)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return False
+        return valid_icon_bytes(path.read_bytes())
+    except OSError:
+        return False
+
+
 def _load(path):
+    """Cached files are fully decode-validated before they are returned."""
     if not path.is_file() or path.is_symlink():
         return False
     try:
         if path.stat().st_uid != os.getuid() or path.stat().st_size > MAX_IMAGE_BYTES:
             return False
-        return bool(_format(path.read_bytes()))
+        return _decode_valid(path.read_bytes())
     except OSError:
         return False
 
@@ -160,24 +265,7 @@ def _download(url, *, opener=None):
     suffix = _format(data)
     if suffix != content_type.removeprefix("image/"):
         return b""
-    # Qt validates the full data stream before it can appear in QML.
-    try:
-        from qt_compat import QtCore, QtGui
-        buffer = QtCore.QBuffer()
-        buffer.setData(QtCore.QByteArray(data))
-        if not buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
-            return b""
-        reader = QtGui.QImageReader(buffer)
-        reader.setAutoDetectImageFormat(True)
-        if not reader.canRead():
-            return b""
-        size = reader.size()
-        if not size.isValid() or size.width() > MAX_ICON_SIDE or size.height() > MAX_ICON_SIDE:
-            return b""
-        image = reader.read()
-        if image.isNull():
-            return b""
-    except (ImportError, RuntimeError, AttributeError):
+    if not _decode_valid(data):
         return b""
     return data
 
@@ -216,6 +304,14 @@ def get(source, app_id, url, *, now=None, opener=None):
             return ""
         os.replace(pending, target)
         pending = None
+        try:
+            dir_fd = os.open(str(base), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
         _prune(base)
         return target.as_uri()
     except OSError:

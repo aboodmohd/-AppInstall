@@ -30,17 +30,20 @@ mimes = [
     'application/vnd.flatpak.ref', 'application/vnd.flatpak.repo',
     'application/vnd.appimage', 'application/x-iso9660-appimage',
     'application/x-quickdrop-appimage',
+    'application/x-compressed-tar', 'application/x-xz-compressed-tar',
+    'application/x-bzip2-compressed-tar', 'application/x-zstd-compressed-tar',
+    'application/zip',
 ]
 modules = (
     'integration.py', 'source_transaction.py', 'confirm.py',
     'package_meta.py', 'install_mode.py', 'ui_style.py', 'qt_compat.py', 'settings.py', 'appimage_backend.py', 'appimage_updates.py', 'fuse_probe.py',
-    'native_backend.py', 'container_backend.py', 'container_ui.py',
-    'launch_monitor.py', 'manager.py', 'manager_qml.py', 'result_ui.py',
-    'runtime_probe.py', 'diagnostics_core.py', 'diagnostics_ui.py',
+    'native_backend.py', 'container_backend.py', 'container_ui.py', 'install_engine.py',
+    'launch_monitor.py', 'lazy_imports.py', 'manager.py', 'manager_qml.py', 'result_ui.py',
+    'runtime_probe.py', 'diagnostics_core.py', 'diagnostics_ui.py', 'doctor.py',
     'url_install.py', 'url_dialog.py', 'flathub_catalog.py',
     'catalog_metadata.py', 'catalog_artwork.py', 'catalog_browse.py',
     'repository_catalog.py', 'update_engine.py', 'repository_upgrades.py',
-    'portable_update.py', 'release_manifest.py',
+    'portable_update.py', 'release_manifest.py', 'staging.py', 'workers.py', 'recovery.py',
 )
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 # Flat, makepkg-compatible source basenames; installed to hicolor destinations.

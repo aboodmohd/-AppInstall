@@ -40,6 +40,7 @@ def make_app(key='appimage:example', fmt='appimage', **overrides):
 
 class FlatpakDetectionTests(unittest.TestCase):
     def query(self, stdout='', returncode=0, stderr=''):
+        manager._flatpak_list_cache.clear()
         result = manager.subprocess.CompletedProcess([], returncode, stdout, stderr)
         with patch.object(manager.subprocess, 'run', return_value=result) as run:
             answer = manager._flatpak_installed('org.example.App')

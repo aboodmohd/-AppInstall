@@ -44,6 +44,32 @@ def display_metadata(file, kind, roots):
                 description = meta.get('comment', description)
                 icon = meta.get('icon', icon)
                 break
+    if kind in ('arch-package', 'portable-archive'):
+        try:
+            import install_engine
+            info = install_engine.inspect(file)
+            return dict(appid='', name=info.get('name') or name,
+                        description=info.get('description') or description,
+                        icon=info.get('icon') or icon,
+                        icon_name=info.get('icon_name', ''))
+        except Exception:
+            pass
+    if kind == 'appimage':
+        # Passive preview: read the embedded desktop entry (and a validated
+        # icon copy) without executing the image, so previews show the real
+        # application name/icon instead of the download filename.
+        try:
+            import install_engine
+            info = install_engine.inspect(file, preview=True)
+            if info.get('name'):
+                name = info['name']
+            description = info.get('comment') or description
+            icon = info.get('icon') or icon
+            icon_name = info.get('icon_name') or ''
+            return dict(appid=appid, name=name, description=description,
+                        icon=icon, icon_name=icon_name)
+        except Exception:
+            pass
     return dict(appid=appid, name=name, description=description, icon=icon)
 
 

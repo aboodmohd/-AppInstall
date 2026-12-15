@@ -14,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 
+# Directly executable from the repo root (no PYTHONPATH required): the
+# release-verification modules live at the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_manifest
 
 

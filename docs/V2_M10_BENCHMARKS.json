@@ -1,0 +1,432 @@
+{
+  "runs": 5,
+  "populated": true,
+  "machine": {
+    "platform": "linux",
+    "python": "3.14.10",
+    "executable": "/usr/bin/python3",
+    "cpu_count": 4
+  },
+  "cold": {
+    "cli": [
+      {
+        "wall_s": 0.007,
+        "user_s": 0.0045,
+        "sys_s": 0.0017,
+        "peak_rss_kib": 12568
+      },
+      {
+        "wall_s": 0.009,
+        "user_s": 0.0033,
+        "sys_s": 0.004,
+        "peak_rss_kib": 12316
+      },
+      {
+        "wall_s": 0.006,
+        "user_s": 0.0025,
+        "sys_s": 0.003,
+        "peak_rss_kib": 12424
+      },
+      {
+        "wall_s": 0.006,
+        "user_s": 0.0016,
+        "sys_s": 0.0038,
+        "peak_rss_kib": 12632
+      },
+      {
+        "wall_s": 0.0147,
+        "user_s": 0.0062,
+        "sys_s": 0.0024,
+        "peak_rss_kib": 12300
+      }
+    ],
+    "smoke": [
+      {
+        "wall_s": 2.0578,
+        "user_s": 1.298,
+        "sys_s": 0.1594,
+        "peak_rss_kib": 153104
+      },
+      {
+        "wall_s": 1.785,
+        "user_s": 1.2193,
+        "sys_s": 0.1494,
+        "peak_rss_kib": 150380
+      },
+      {
+        "wall_s": 1.1185,
+        "user_s": 0.8377,
+        "sys_s": 0.1052,
+        "peak_rss_kib": 150176
+      },
+      {
+        "wall_s": 1.2436,
+        "user_s": 0.9423,
+        "sys_s": 0.11,
+        "peak_rss_kib": 150220
+      },
+      {
+        "wall_s": 1.2354,
+        "user_s": 0.9139,
+        "sys_s": 0.0892,
+        "peak_rss_kib": 150224
+      }
+    ]
+  },
+  "warm": {
+    "cli": [
+      {
+        "wall_s": 0.0056,
+        "user_s": 0.0034,
+        "sys_s": 0.0018,
+        "peak_rss_kib": 12472
+      },
+      {
+        "wall_s": 0.0052,
+        "user_s": 0.0023,
+        "sys_s": 0.0022,
+        "peak_rss_kib": 12568
+      },
+      {
+        "wall_s": 0.0058,
+        "user_s": 0.0028,
+        "sys_s": 0.0026,
+        "peak_rss_kib": 12512
+      },
+      {
+        "wall_s": 0.0055,
+        "user_s": 0.0023,
+        "sys_s": 0.0026,
+        "peak_rss_kib": 12692
+      },
+      {
+        "wall_s": 0.0056,
+        "user_s": 0.0023,
+        "sys_s": 0.0027,
+        "peak_rss_kib": 12608
+      }
+    ],
+    "smoke": [
+      {
+        "wall_s": 1.2196,
+        "user_s": 0.9389,
+        "sys_s": 0.1063,
+        "peak_rss_kib": 150324
+      },
+      {
+        "wall_s": 1.2551,
+        "user_s": 0.9717,
+        "sys_s": 0.1174,
+        "peak_rss_kib": 150500
+      },
+      {
+        "wall_s": 1.2021,
+        "user_s": 0.8776,
+        "sys_s": 0.1097,
+        "peak_rss_kib": 150276
+      },
+      {
+        "wall_s": 1.181,
+        "user_s": 0.8999,
+        "sys_s": 0.115,
+        "peak_rss_kib": 150424
+      },
+      {
+        "wall_s": 1.2559,
+        "user_s": 0.9867,
+        "sys_s": 0.1497,
+        "peak_rss_kib": 150296
+      }
+    ]
+  },
+  "imports": {
+    "manager_qml": {
+      "median_s": 0.4289,
+      "samples_s": [
+        0.3767,
+        0.3407,
+        0.4569,
+        0.4289,
+        0.4544
+      ]
+    },
+    "manager": {
+      "median_s": 0.3552,
+      "samples_s": [
+        0.3552,
+        0.3502,
+        0.4326,
+        0.3248,
+        0.5191
+      ]
+    },
+    "repository_catalog": {
+      "median_s": 0.1439,
+      "samples_s": [
+        0.3608,
+        0.153,
+        0.1439,
+        0.1377,
+        0.1366
+      ]
+    },
+    "portable_update": {
+      "median_s": 0.1038,
+      "samples_s": [
+        0.1356,
+        0.1016,
+        0.1151,
+        0.1034,
+        0.1038
+      ]
+    },
+    "update_engine": {
+      "median_s": 0.1659,
+      "samples_s": [
+        0.155,
+        0.2587,
+        0.1672,
+        0.1617,
+        0.1659
+      ]
+    },
+    "launch_monitor": {
+      "median_s": 0.0821,
+      "samples_s": [
+        0.0821,
+        0.0827,
+        0.0735,
+        0.0908,
+        0.0742
+      ]
+    },
+    "release_manifest": {
+      "median_s": 0.0584,
+      "samples_s": [
+        0.0615,
+        0.0567,
+        0.0614,
+        0.0568,
+        0.0584
+      ]
+    }
+  },
+  "idle": {
+    "timer_enabled": true,
+    "cpu_percent": 0.1,
+    "rss_kib": 150772,
+    "rss_kib_start": 150772
+  },
+  "first_use": {
+    "first_inventory_s": 0.02439086199956364,
+    "repeat_inventory_s": 0.0012329809978837147,
+    "apps_first": 24,
+    "apps_repeat": 24
+  },
+  "qt_baseline": {
+    "interpreter": {
+      "wall_median_s": 0.0156,
+      "peak_rss_median_kib": 12812
+    },
+    "qt_widgets": {
+      "wall_median_s": 0.1781,
+      "peak_rss_median_kib": 43476
+    }
+  },
+  "footprints": {
+    "module_bytes": 817541,
+    "module_count": 38,
+    "largest": [
+      {
+        "name": "manager_qml.py",
+        "bytes": 114201
+      },
+      {
+        "name": "manager.py",
+        "bytes": 91746
+      },
+      {
+        "name": "launch_monitor.py",
+        "bytes": 61590
+      },
+      {
+        "name": "install_engine.py",
+        "bytes": 56549
+      },
+      {
+        "name": "container_backend.py",
+        "bytes": 55344
+      },
+      {
+        "name": "release_manifest.py",
+        "bytes": 42883
+      },
+      {
+        "name": "url_install.py",
+        "bytes": 41427
+      },
+      {
+        "name": "portable_update.py",
+        "bytes": 31913
+      }
+    ]
+  },
+  "summary": {
+    "cold": {
+      "cli": {
+        "wall_median_s": 0.007,
+        "wall_min_s": 0.006,
+        "wall_max_s": 0.0147,
+        "peak_rss_median_kib": 12424,
+        "samples": [
+          {
+            "wall_s": 0.007,
+            "user_s": 0.0045,
+            "sys_s": 0.0017,
+            "peak_rss_kib": 12568
+          },
+          {
+            "wall_s": 0.009,
+            "user_s": 0.0033,
+            "sys_s": 0.004,
+            "peak_rss_kib": 12316
+          },
+          {
+            "wall_s": 0.006,
+            "user_s": 0.0025,
+            "sys_s": 0.003,
+            "peak_rss_kib": 12424
+          },
+          {
+            "wall_s": 0.006,
+            "user_s": 0.0016,
+            "sys_s": 0.0038,
+            "peak_rss_kib": 12632
+          },
+          {
+            "wall_s": 0.0147,
+            "user_s": 0.0062,
+            "sys_s": 0.0024,
+            "peak_rss_kib": 12300
+          }
+        ]
+      },
+      "smoke": {
+        "wall_median_s": 1.2436,
+        "wall_min_s": 1.1185,
+        "wall_max_s": 2.0578,
+        "peak_rss_median_kib": 150224,
+        "samples": [
+          {
+            "wall_s": 2.0578,
+            "user_s": 1.298,
+            "sys_s": 0.1594,
+            "peak_rss_kib": 153104
+          },
+          {
+            "wall_s": 1.785,
+            "user_s": 1.2193,
+            "sys_s": 0.1494,
+            "peak_rss_kib": 150380
+          },
+          {
+            "wall_s": 1.1185,
+            "user_s": 0.8377,
+            "sys_s": 0.1052,
+            "peak_rss_kib": 150176
+          },
+          {
+            "wall_s": 1.2436,
+            "user_s": 0.9423,
+            "sys_s": 0.11,
+            "peak_rss_kib": 150220
+          },
+          {
+            "wall_s": 1.2354,
+            "user_s": 0.9139,
+            "sys_s": 0.0892,
+            "peak_rss_kib": 150224
+          }
+        ]
+      }
+    },
+    "warm": {
+      "cli": {
+        "wall_median_s": 0.0056,
+        "wall_min_s": 0.0052,
+        "wall_max_s": 0.0058,
+        "peak_rss_median_kib": 12568,
+        "samples": [
+          {
+            "wall_s": 0.0056,
+            "user_s": 0.0034,
+            "sys_s": 0.0018,
+            "peak_rss_kib": 12472
+          },
+          {
+            "wall_s": 0.0052,
+            "user_s": 0.0023,
+            "sys_s": 0.0022,
+            "peak_rss_kib": 12568
+          },
+          {
+            "wall_s": 0.0058,
+            "user_s": 0.0028,
+            "sys_s": 0.0026,
+            "peak_rss_kib": 12512
+          },
+          {
+            "wall_s": 0.0055,
+            "user_s": 0.0023,
+            "sys_s": 0.0026,
+            "peak_rss_kib": 12692
+          },
+          {
+            "wall_s": 0.0056,
+            "user_s": 0.0023,
+            "sys_s": 0.0027,
+            "peak_rss_kib": 12608
+          }
+        ]
+      },
+      "smoke": {
+        "wall_median_s": 1.2196,
+        "wall_min_s": 1.181,
+        "wall_max_s": 1.2559,
+        "peak_rss_median_kib": 150324,
+        "samples": [
+          {
+            "wall_s": 1.2196,
+            "user_s": 0.9389,
+            "sys_s": 0.1063,
+            "peak_rss_kib": 150324
+          },
+          {
+            "wall_s": 1.2551,
+            "user_s": 0.9717,
+            "sys_s": 0.1174,
+            "peak_rss_kib": 150500
+          },
+          {
+            "wall_s": 1.2021,
+            "user_s": 0.8776,
+            "sys_s": 0.1097,
+            "peak_rss_kib": 150276
+          },
+          {
+            "wall_s": 1.181,
+            "user_s": 0.8999,
+            "sys_s": 0.115,
+            "peak_rss_kib": 150424
+          },
+          {
+            "wall_s": 1.2559,
+            "user_s": 0.9867,
+            "sys_s": 0.1497,
+            "peak_rss_kib": 150296
+          }
+        ]
+      }
+    }
+  }
+}

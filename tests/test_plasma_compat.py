@@ -180,7 +180,7 @@ class AcceptanceScriptSafetyTests(unittest.TestCase):
 
     def test_nine_mime_types_are_consistent_across_sources(self):
         expected = set(probe.MIME_TYPES)
-        self.assertEqual(len(probe.MIME_TYPES), 9)
+        self.assertEqual(len(probe.MIME_TYPES), 14)
         integration = (ROOT / 'integration.py').read_text()
         self.assertIn("mimes = [", integration)
         for mime in expected:

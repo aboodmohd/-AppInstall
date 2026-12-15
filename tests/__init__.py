@@ -5,7 +5,9 @@ from pathlib import Path
 import tempfile
 
 
-_sandbox = tempfile.TemporaryDirectory(prefix='appinstall-test-home-')
+# Disk-backed sandbox: tests must not assume /tmp is disk storage (it is
+# RAM-backed tmpfs on some hosts), and staging selection depends on that.
+_sandbox = tempfile.TemporaryDirectory(prefix='.test-home-', dir=Path(__file__).resolve().parent)
 atexit.register(_sandbox.cleanup)
 SANDBOX = Path(_sandbox.name)
 for variable, relative in (

@@ -189,6 +189,20 @@ def preview_contents(executable, scratch):
     return root
 
 
+def _sync_dir(path):
+    """Best-effort directory fsync after a publish replace (M4 durability)."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def publish_themed_icon(source, target):
     """Publish an optional shared icon after commit, without clobbering."""
     try:
@@ -300,6 +314,10 @@ def _install(source, destination, fallback=False):
                 suffix = resolved.suffix.lower()
                 if suffix not in ('.png', '.svg', '.xpm'):
                     continue
+                # Never publish unvalidated icon bytes from an untrusted image.
+                import catalog_artwork
+                if not catalog_artwork.valid_icon_file(resolved):
+                    continue
                 installed_icon = generation/('icon' + suffix)
                 shutil.copyfile(resolved, installed_icon)
                 icon = str(installed_icon)
@@ -338,16 +356,20 @@ def _install(source, destination, fallback=False):
                                            prefix='.manifest-', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             json.dump(info, handle)
+            handle.flush(); os.fsync(handle.fileno())
         staged_manifest = Path(staged_name)
         fd, staged_name = tempfile.mkstemp(dir=entry.parent,
                                            prefix='.entry-', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(text)
+            handle.flush(); os.fsync(handle.fileno())
         staged_entry = Path(staged_name)
         old_entry = entry.read_bytes() if entry.exists() else None
         old_manifest = manifest.read_bytes() if manifest.exists() else None
         staged_manifest.replace(manifest)
+        _sync_dir(manifest.parent)
         staged_entry.replace(entry)
+        _sync_dir(entry.parent)
         import launch_monitor
         registry_key = 'appimage:' + ident
         previous_record = None

@@ -27,7 +27,7 @@ Use `--dry-run` to inspect the package selection and `--uninstall` to remove
 AppInstall. Use `--set-defaults` to opt into changing per-user file handlers
 or `--no-defaults` to keep them. Previous defaults are backed up.
 
-## Portable source route for other Linux distributions (v1.10.4)
+## Portable source route for other Linux distributions (v2.0.0)
 
 **Use this route if the native one-command installer rejects your host.**
 It is suitable for Linux desktop systems capable of running Python 3, Bash,
@@ -38,9 +38,9 @@ Not all distributions or desktop sessions are tested.
 ### Independently authenticated release installation (recommended)
 
 The published release includes the portable archive and a signed manifest.
-Download `appinstall-1.10.4-portable.tar.gz`, `appinstall-release.json`,
+Download `appinstall-2.0.0-portable.tar.gz`, `appinstall-release.json`,
 `appinstall-release.json.asc` and `SHA256SUMS` from the
-[v1.10.4 release page](https://github.com/aboodmohd/-AppInstall/releases/tag/v1.10.4),
+[v1.10.4 release page](https://github.com/aboodmohd/-AppInstall/releases/tag/v2.0.0),
 then install as your regular desktop user:
 
 ```bash
@@ -52,13 +52,13 @@ export GNUPGHOME="$(mktemp -d)"
 gpg --import /path/to/AppInstall-release-key.asc
 gpg --verify appinstall-release.json.asc appinstall-release.json
 # Verify only the portable artifact you downloaded.
-grep '  appinstall-1.10.4-portable.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf appinstall-1.10.4-portable.tar.gz
-cd appinstall-1.10.4
+grep '  appinstall-2.0.0-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf appinstall-2.0.0-portable.tar.gz
+cd appinstall-2.0.0
 bash ./install-user.sh \
   --release-manifest ../appinstall-release.json \
   --release-signature ../appinstall-release.json.asc \
-  --release-archive ../appinstall-1.10.4-portable.tar.gz
+  --release-archive ../appinstall-2.0.0-portable.tar.gz
 ~/.local/bin/abood-appinstall --version
 ~/.local/bin/abood-appinstall --manage
 ```

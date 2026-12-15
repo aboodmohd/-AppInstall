@@ -1,6 +1,22 @@
-# AppInstall v1.10.4 — Signed Releases & Trust Recovery (published stable release)
+# AppInstall v2.0.0 — Unified Engine, Recovery & Diagnostics (published stable release)
 
-AppInstall v1.10.4 is the latest published stable release. This release makes
+AppInstall v2.0.0 is the current published stable release. (Candidate
+status and qualification evidence: `docs/V2_RELEASE_CANDIDATE.md`.) It adds the unified content-detected
+installation engine (including Arch packages and portable archives),
+canonical application identity with validated icons, transactional
+recovery, `appinstall doctor`/`repair` diagnostics, resumable downloads
+and managed updates — on the unchanged signed-release trust foundation
+(pinned production key, monotonic anti-replay sequence, launch independence).
+
+Install the current release artifacts (`appinstall-2.0.0-portable.tar.gz`
+and the native Arch/DEB/RPM packages) from the owner-verified
+v2.0.0 publication.
+
+---
+
+# Historical: AppInstall v1.10.4 — Signed Releases & Trust Recovery (published stable release)
+
+AppInstall v1.10.4 is the previous published stable release. This release makes
 AppInstall's own installs and updates authenticate a signed release manifest
 before anything is installed, and makes interrupted trust recording recoverable
 without ever weakening the anti-replay floor.

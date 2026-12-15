@@ -2375,6 +2375,11 @@ ApplicationWindow {
                 color: Theme.colors.text
             }
             Label {
+                text: qsTr("Version %1").arg(bridge.appVersion)
+                font.pixelSize: 12
+                color: Theme.colors.textSecondary
+            }
+            Label {
                 Layout.fillWidth: true
                 text: qsTr("An open-source Linux app installer and manager for AppImage, Flatpak, DEB, and RPM.")
                 wrapMode: Text.WordWrap
