@@ -189,6 +189,20 @@ def preview_contents(executable, scratch):
     return root
 
 
+def _sync_dir(path):
+    """Best-effort directory fsync after a publish replace (M4 durability)."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def publish_themed_icon(source, target):
     """Publish an optional shared icon after commit, without clobbering."""
     try:
@@ -351,7 +365,9 @@ def _install(source, destination, fallback=False):
         old_entry = entry.read_bytes() if entry.exists() else None
         old_manifest = manifest.read_bytes() if manifest.exists() else None
         staged_manifest.replace(manifest)
+        _sync_dir(manifest.parent)
         staged_entry.replace(entry)
+        _sync_dir(entry.parent)
         import launch_monitor
         registry_key = 'appimage:' + ident
         previous_record = None

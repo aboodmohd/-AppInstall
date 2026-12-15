@@ -68,9 +68,49 @@ Final M1 commit `bc0f54b`; hosted `tests.yml` 49547906074 and
   genuine dpkg-deb DEB inspection (skipped locally: dpkg-deb absent on this
   Arch host; runs in Debian CI). Local suite: 1109 tests OK (skipped=2).
 
-## M3 — Identity and desktop integration: PENDING
+M2 commit `18d21c8`; hosted `tests.yml` 49548791249, `debian-package.yml`
+49548798357 and `portable-source.yml` 49548804164 all success at that commit.
 
-## M4 — Transactional recovery: PENDING
+## M3 — Identity and desktop integration: PASS
+
+- Canonical identity fields on every inventory record: `architecture`,
+  `component_id`, `scope`, `owner`, `update_source`, `location`, real
+  `install_date` where recorded (never invented), `icon_valid`.
+- Per-field registry merge: container records win package fields,
+  launch-monitor-only fields fill gaps instead of being dropped.
+- Desktop-entry authority fill for missing name/icon/comment only.
+- One icon policy (`catalog_artwork.valid_icon_bytes`): PNG/WebP by full
+  decode, SVG by bounded structural checks (no scripts/handlers), XPM by
+  header. Applied to AppImage install icons, container preview icons and
+  inventory records (invalid icons flagged, UI falls back instead of a
+  null pixmap). Existing dummy-byte icon fixtures replaced with real PNGs.
+- AppImage installation previews now read the embedded desktop entry:
+  `package_meta.display_metadata` returns the real name/comment and a
+  validated persisted preview icon instead of the download filename.
+- Tests: `tests/test_identity.py` (policy, identity fields, merge, genuine
+  mksquashfs preview). Local suite: 1116 tests OK (skipped=2).
+M3 commit `051560c`; hosted `tests.yml` 49549426965 success.
+
+## M4 — Transactional recovery: PASS
+
+- Durability: launcher scripts and rewritten desktop entries are fsync'd
+  before replace and parent directories synced after (launch_monitor);
+  AppImage manifest/entry publishes sync their parent directories;
+  catalog artwork cache syncs after atomic replace.
+- New read-only `recovery.journal_report`: classifies source-transaction,
+  container-export and portable-update journals, quarantines, interrupted
+  container operations and possible orphaned AppImage generations without
+  mutating anything; lock ordering documented in the module.
+- Fault injection (`tests/test_recovery.py`): real subprocess `os._exit`
+  mid-publish against SourceTransaction recovers both originals
+  byte-exact on reopen; AppImage `wrap_appimage` failure rolls back entry,
+  manifest and generation leaving the destination clean; corrupt image
+  extracted install leaves nothing behind. Power-loss itself remains
+  NOT TESTED (no VM by policy); fsync ordering is by construction.
+- Existing per-subsystem journals (source, container export, signed
+  portable evidence) are unchanged and remain authoritative; no new-format
+  mutating backend was enabled before this acceptance.
+- Local suite: 1121 tests OK (skipped=2).
 
 ## M5 — Diagnostics / doctor / repair: PENDING
 

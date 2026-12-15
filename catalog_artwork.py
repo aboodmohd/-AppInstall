@@ -261,6 +261,14 @@ def get(source, app_id, url, *, now=None, opener=None):
             return ""
         os.replace(pending, target)
         pending = None
+        try:
+            dir_fd = os.open(str(base), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
         _prune(base)
         return target.as_uri()
     except OSError:
