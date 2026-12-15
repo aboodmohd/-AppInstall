@@ -67,6 +67,12 @@ class V2UpgradeTests(FreshPortableInstallTests):
         return manifest, signature
 
     def test_upgrade_from_v1_10_4_preserves_data_and_advances_floor(self):
+        if os.geteuid() == 0:
+            # The portable updater refuses root by design (production
+            # safety); stable-readiness containers run the suite as root,
+            # where this genuine upgrade is exercised non-root in
+            # tests.yml instead.
+            self.skipTest('portable updater refuses to run as root')
         archive_v1, source_v1 = self._build_variant('1.10.4', 'v1')
         manifest_v1, signature_v1 = self._release_for('1.10.4', archive_v1, 100, 'v1')
         result = self.install(manifest_v1, signature_v1, archive=archive_v1, source=source_v1)
