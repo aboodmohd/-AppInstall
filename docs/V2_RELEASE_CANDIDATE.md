@@ -2,7 +2,7 @@
 
 Status: **candidate for owner review. Not published.** No signing, tagging,
 merging to `main`, or publication has been performed by the development
-process; those remain owner-operated steps in `docs/RELEASE_PROCEDURE.md`
+process; those remain owner-operated steps in `docs/RELEASE_PROCEDURE_V2.md`
 (adapted: sequence and version are the owner's to set at publication).
 
 ## Performance vs frozen v1.10.4 baseline (M0 `a3ee344`)
@@ -64,7 +64,13 @@ measurement set in `docs/V2_M1_CLOSEOUT.md`, not a halving.
   documented, not hidden).
 - Portable archive 347,171 B > 250 KiB target.
 - Interactive startup/readiness, scaling, themes, session restore:
-  NOT TESTED (owner checklist).
+  startup/responsiveness/navigation/search owner-confirmed PASS
+  2026-12-15 (GUI 8/8); timed startup, scaling/themes and session rows
+  remain NOT TESTED. Owner-confirmed total: 19/19 (GUI 8/8, AppImage
+  installation 5/5, lifecycle 6/6) — see
+  `docs/V2_FINAL_OWNER_TESTING.md` §5. KDE menu, KRunner, taskbar
+  grouping, Dolphin dispatch and other-format physical lifecycles
+  remain separately unverified (NOT TESTED).
 - Managed Flatpak CLI installs still need the graphical confirmation flow.
 - New-format (Arch/portable) installs go through `install_engine.py`;
   the double-click dispatcher accurately rejects them before confirmation
@@ -74,7 +80,7 @@ measurement set in `docs/V2_M1_CLOSEOUT.md`, not a halving.
 
 ## Owner-operated publication (summary)
 
-Exact steps remain `docs/RELEASE_PROCEDURE.md`. For v2.0.0: review this
+Exact steps are in `docs/RELEASE_PROCEDURE_V2.md`. For v2.0.0: review this
 candidate, merge `v2.0.0-development` to `main` only when checks are green
 on the exact merge head, run the production `release-candidate` build on
 `main`, verify artifacts/attestations, then sign/tag/publish personally.

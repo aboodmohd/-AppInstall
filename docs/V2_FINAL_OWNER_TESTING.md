@@ -79,3 +79,23 @@ rm -rf "$V2TEST"    # only ever inside your home; production untouched
 ```
 
 Return: per-row PASS/FAIL/NOT TESTED with dates and any journal excerpts.
+
+## 5. Owner results (2026-12-15) — 19/19 confirmed PASS
+
+The owner performed the isolated-profile physical tests on CachyOS/KDE
+Wayland and confirmed:
+
+| Category | Result | Confirmed scope |
+|---|---|---|
+| GUI startup, responsiveness, navigation, search | **8/8 PASS** | GUI startup, responsiveness, navigation, search |
+| AppImage installation | **5/5 PASS** | Correct preview name and icon, installation |
+| Application lifecycle | **6/6 PASS** | Inventory accuracy, application launching, uninstall, inventory removal |
+
+Total: **19 owner-confirmed PASS results** against the v2.0.0 candidate
+(accepted code at `8eff068`).
+
+Explicitly **not** performed and still NOT TESTED: KDE application-menu
+appearance, KRunner lookup, taskbar grouping, Dolphin dispatch, physical
+DEB/RPM/Flatpak/Arch/portable-archive lifecycles, timed interactive
+startup, theme/scaling rows, session logout/reboot rows, and the
+doctor/repair physical rows. No other physical rows are claimed passed.

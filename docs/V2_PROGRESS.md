@@ -349,3 +349,22 @@ milestone commit cited above).
 - Owner physical acceptance procedure: `docs/V2_FINAL_OWNER_TESTING.md`
   (isolated profile, disposable fixtures; physical rows NOT TESTED).
   No signing, tagging, merging, or publishing performed.
+
+## Owner physical acceptance (2026-12-15) — 19/19 confirmed PASS
+
+Owner-confirmed on the physical CachyOS/KDE Wayland device against the
+accepted candidate (`8eff068`): GUI 8/8 PASS (startup, responsiveness,
+navigation, search), AppImage installation 5/5 PASS (correct preview
+name and icon, installation), application lifecycle 6/6 PASS (inventory
+access/accuracy in the confirmed scope, launching, uninstall, inventory
+removal). Recorded in `docs/V2_FINAL_OWNER_TESTING.md` §5.
+
+Still NOT TESTED (not performed, not claimed): KDE menu appearance,
+KRunner, taskbar grouping, Dolphin dispatch, physical lifecycles for
+DEB/RPM/Flatpak/Arch/portable formats, timed interactive startup,
+themes/scaling, session persistence, and physical doctor/repair rows.
+
+Final pull request `v2.0.0-development` -> `main` prepared from this
+branch at the docs-only evidence commit following `8eff068` (accepted
+code unchanged). No merge, signing, tagging, or publishing performed;
+publication remains owner-operated per `docs/RELEASE_PROCEDURE_V2.md`.
