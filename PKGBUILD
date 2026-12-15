@@ -43,6 +43,7 @@ source=('install.sh'
         'container_ui.py'
         'launch_monitor.py'
         'lazy_imports.py'
+        'workers.py'
         'runtime_probe.py'
         'diagnostics_core.py'
         'diagnostics_ui.py'
@@ -117,6 +118,7 @@ b2sums=(
         '10156c06f1fc57d1cc019df26ddf756e6a99be8b575f08d7847b098da4a05df2ce59a9103ccf8019d5b34325f62109450bfb7662ef3d799f9704484f12be0c9a'
         '1c3835aa212d07a538087d1971ae67f85b25f306e6c2217992c85caa8e4678d5abe249ba4ab3d6e622fd76972a6383c537973dc8c1f75363af3bb521c0f5b607'
         '29d67c943730a12d002b3cd5e7694c9d83acd36dad78c87c234134e05d922bc91c5a5381eed0f95211d7c0c5a4910f8c224944665e94b6524abc69df0110a923'
+        'b5e0bc192c2efbce41cd0c5595a3d1a4391cc734973ea76ff81eca24ccbf63cc41e944cdee9c81f9bcbc4b047348709b6ab0ff0fbd188531307c50fde396c777'
         '917e526225a8f4fae9eb5d9d88449280b071f99e6d76d198cb8e1540b6de6283cd1d1f92c63ada4d7313cf98eed4041b6f3a1dedff087a7fed8a0b3b5f53436f'
         '7fee04942f4185b8ebb8330f5bbe287146151d214b05106678ea6c5080d63fa49af5ed24227f3c3d98c4ddfea9a6aef40c4e2d9edf0ecc6984d46137b6030928'
         '62c79aced81fd4014de22694c96c021694c293731cb6c7766f1d1bb6412ceb43fc48556f2f2dea2db621d8f1ef64894441fd46354912b7269ce04c2b749acc78'
@@ -126,7 +128,7 @@ b2sums=(
         '7ff2586c88a8cf9c3819fce91e1068ef8c409108b9b3ae859d1518e720863a6090b7973cec2c1606dac288421e30375390034f490d66478ab669c2dafcf6a568'
         'da55cae1a112f5b2b53e3ecf3feb24079bac8c0acecc8d9895c2361d8dfac4d2d7d9bf3008e2c11327fc91eedb7529ece66e0548f53f101976cd22cc7423826e'
         '35d905cfe9945674c4337808552eccdd9936d7ce56d90c41f5639dbc32856049e024e8aa3ecb31814c946d54f618a9bd35163e77803ca7fcf90aa448bd10102d'
-        '01a94716c8728d3aaf1bf7c56884235174ed9f412828a5a05461c44354b16b082664b404974ada5384129d1950b4fbd5c426dbcb2c79e790c86c806a2fcfa2b3'
+        'ae808425a007aa8d9d34a1e9c48958c43f5f352cf32f912eca6ae54bd2f9c4eaf682e9d4daac85641af23fc41e00e0ac9171e04ed92139d2a31d6e8887433ac9'
         '2f25cc87d03ca14c8c84cd235c25b67aea54a0c135ba3e75e9e0e2e28170610a0b387552a700e053563a28df5f187cd0996da16c964b4ee217eb874b13323e92'
         '636365e1f4cda3878c863cfc83ba84ddf7f531bd9306d616639e750fe6ab6c704817c580b48b2a528251a84fa5feca4a70d1710bb785dfac22e4cfd28dd4cac6'
         '7a4b1d311f8fdf3fd980353728d28575d117b6d364acd4766e2e102ce11e43e914011ba2306dfb0cd67ea81927d678aaad92954a7def874419663a1e762326ca'
@@ -142,7 +144,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        '54f5da058b068b1547c4cce43372b0776199f35f1f4dd5b63d1bfc470a90c55374ea6caa363bd7c9550899af0ed5ee83eb698433b46b312f744df14a9ad22e9d'
+        'a39cefce9d86c249718e7ad39647448490a744e7e4ac9fc71626acf5451c72d95d9b5a69d23b38b03034b9b73de4123cf321199800ba56be512d894346964632'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -160,7 +162,7 @@ b2sums=(
 package() {
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
-    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py; do
+    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py; do
         install -Dm0644 "$srcdir/$helper" "$pkgdir/usr/lib/$pkgname/$helper"
     done
     # QML prototype of the My Applications screen (manager_qml.py loads it

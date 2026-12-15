@@ -6,7 +6,7 @@ No container is created merely by browsing. First-time preparation requires
 an explicit confirmation in the UI, and all install operations have their
 own transaction-review step in container_ui.Workflow.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from functools import lru_cache
 from html.parser import HTMLParser
 import json
@@ -410,14 +410,22 @@ def icons_for_results(rows):
     if not candidates:
         return {}
     icons = {}
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        tasks = {executor.submit(_debian_appstream_icon, name): name
-                 for name in candidates}
+    from workers import BoundedExecutor
+    executor = BoundedExecutor(max_workers=4)
+    try:
+        tasks = {}
+        for name in candidates:
+            try:
+                tasks[executor.submit(_debian_appstream_icon, name)] = name
+            except (RuntimeError, OSError):
+                pass
         for future in as_completed(tasks):
             try:
-                url = future.result()
+                url = future.result(timeout=120)
                 if url:
                     icons[tasks[future]] = url
             except Exception:
                 pass
+    finally:
+        executor.shutdown(wait=True)
     return icons
