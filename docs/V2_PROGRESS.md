@@ -306,3 +306,46 @@ milestone commit cited above).
   and benchmark evidence only.
 - No signing, tagging, merging, or publishing performed. v2.0.0 is a
   candidate for owner review and owner-operated publication only.
+
+## Final release preparation (post-M10) — candidate `8eff068`
+
+- Version migration complete: `appinstall` VERSION, PKGBUILD `pkgver`,
+  `install.sh` INSTALLER_VERSION, README/INSTALL/TRUST examples and
+  RELEASE_NOTES all declare 2.0.0 (historical v1.10.4 references preserved
+  in baseline/history docs); GUI About now displays the version read from
+  the CLI declaration. PKGBUILD checksums regenerated; version-consistency
+  tests pass.
+- Publication infrastructure: new `publication-gate-v2.0.0.yml`
+  (verify-only; pinned key, signed-tag owner check, exact merge commit,
+  automatic push-triggered main build required, all four attestations,
+  signed-manifest size/SHA-256 verification, sequence asserted ==101
+  and >100 after signature verification) and `docs/RELEASE_PROCEDURE_V2.md`
+  (automatic push build — manual dispatch explicitly rejected; separate
+  `release-evidence/v2.0.0` branch for manifest+signature; draft-first
+  publication with post-upload verification). The gate workflow is not
+  dispatchable until it lands on the default branch (GitHub API 404
+  pre-merge, verified); the historical v1.10.4 gate is unchanged.
+- GUI/MIME routing finished: Arch/portable archive MIME types declared
+  consistently across desktop entry, installer, integration and desktop
+  probe (14 total); drag-drop classification is content-first; the bash
+  double-click dispatcher confirms then routes arch/portable through the
+  engine (genuine bash-routing test). Snap/AUR/executable installers
+  remain inspection-only.
+- Upgrade evidence: genuine signed v1.10.4 (sequence 100) -> v2.0.0
+  (sequence 101) portable upgrade through the installed signed updater
+  with a disposable key — launcher reports 2.0.0, floor advances,
+  launchers/user files preserved (`tests/test_v2_upgrade.py`; skips only
+  under root containers where the updater refuses root by design).
+- Final matrix at exact candidate `8eff068` — all 13 success:
+  arch 49590009526, pyqt6 49590009194, tests 49590099759, portable
+  49590107792, debian 49590116345, fedora 49590124294, arm64 49590131385,
+  release-candidate 49590139644, stable-readiness 49590148924, dolphin
+  49590157665, wayland 49590165960, x11 49590174084, real-filesystem
+  49590183303. Artifacts downloaded and verified locally: SHA256SUMS OK;
+  portable internal VERSION=2.0.0, Arch .PKGINFO pkgver=2.0.0-1, DEB
+  control Version 2.0.0-1, RPM header 2.0.0-1 (sizes: arch 378,590 B,
+  portable 349,553 B, rpm 331,316 B, deb 309,796 B).
+- Local suite at `8eff068`: 1169 tests OK (skipped=2).
+- Owner physical acceptance procedure: `docs/V2_FINAL_OWNER_TESTING.md`
+  (isolated profile, disposable fixtures; physical rows NOT TESTED).
+  No signing, tagging, merging, or publishing performed.
