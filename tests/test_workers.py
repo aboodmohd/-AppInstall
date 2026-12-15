@@ -73,6 +73,104 @@ class DeadlineAndDedupTests(unittest.TestCase):
             gate.set()
             pool.shutdown(wait=True)
 
+    def test_cancelled_queued_work_releases_slot_exactly_once(self):
+        pool = workers.BoundedExecutor(max_workers=1, max_pending=1)
+        gate = threading.Event()
+        try:
+            running = pool.submit(lambda: gate.wait(10))
+            queued = pool.submit(lambda: 'never', key='q')
+            with self.assertRaises(RuntimeError):
+                pool.submit(lambda: 'overflow')
+            self.assertTrue(pool.cancel_key('q'))
+            self.assertTrue(queued.cancelled())
+            # The cancelled slot must be reusable immediately...
+            replacement = pool.submit(lambda: 'replacement', key='r')
+            gate.set()
+            self.assertEqual(running.result(timeout=10), True)
+            self.assertEqual(replacement.result(timeout=10), 'replacement')
+            # ...exactly once: no double release can mint extra capacity.
+            pool2_check = pool.submit(lambda: 'after')
+            self.assertEqual(pool2_check.result(timeout=10), 'after')
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
+    def test_older_finish_cannot_evict_newer_dedup_entry(self):
+        pool = workers.BoundedExecutor(max_workers=2, max_pending=4)
+        gate = threading.Event()
+        try:
+            old = pool.submit(lambda: 'old', key='k')
+            self.assertEqual(old.result(timeout=10), 'old')
+            def new_work():
+                gate.wait(10)
+                return 'new'
+            new = pool.submit(new_work, key='k')
+            # Simulate the older task's done-callback firing late.
+            pool._finish('k', old)
+            again = pool.submit(new_work, key='k')
+            self.assertIs(again, new)
+            gate.set()
+            self.assertEqual(new.result(timeout=10), 'new')
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
+    def test_concurrent_duplicate_submission_runs_once(self):
+        pool = workers.BoundedExecutor(max_workers=2, max_pending=16)
+        gate = threading.Event()
+        calls = []
+        results = []
+        try:
+            def work():
+                calls.append(1)
+                gate.wait(10)
+                return 'shared'
+            def submitter():
+                results.append(pool.submit(work, key='dup'))
+            threads = [threading.Thread(target=submitter) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            gate.set()
+            for future in results:
+                self.assertEqual(future.result(timeout=10), 'shared')
+            self.assertEqual(len(calls), 1)
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
+    def test_queued_deadline_cancels_before_start(self):
+        pool = workers.BoundedExecutor(max_workers=1, max_pending=4)
+        gate = threading.Event()
+        try:
+            running = pool.submit(lambda: gate.wait(10))
+            queued = pool.submit(lambda: 'late', timeout=0.3)
+            with self.assertRaises(Exception):
+                queued.result(timeout=10)
+            self.assertTrue(queued.cancelled())
+            gate.set()
+            running.result(timeout=10)
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
+    def test_shutdown_cancels_queued_and_rejects_new(self):
+        pool = workers.BoundedExecutor(max_workers=1, max_pending=4)
+        gate = threading.Event()
+        try:
+            running = pool.submit(lambda: gate.wait(10))
+            queued = pool.submit(lambda: 'never', key='q')
+            pool.shutdown(wait=False)
+            self.assertTrue(queued.cancelled())
+            with self.assertRaises(RuntimeError):
+                pool.submit(lambda: 'too late')
+            gate.set()
+            self.assertEqual(running.result(timeout=10), True)
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
     def test_cancel_queued_work(self):
         pool = workers.BoundedExecutor(max_workers=1)
         gate = threading.Event()

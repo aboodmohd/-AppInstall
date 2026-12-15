@@ -449,9 +449,19 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         total_size = int(total_header) if total_header and total_header.isdigit() else None
 
         root_hint = temp_root
+        enforce_reserve = False
+        _staging = None
         if root_hint is None:
             import staging as _staging
-            root_hint = _staging.staging_root()
+            # Known-length downloads reserve their full size; unknown-length
+            # downloads reserve the configured cap (or nothing, leaving the
+            # streaming check below to enforce the reserve as bytes land).
+            expected = total_size if total_size is not None else (max_size or 0)
+            try:
+                root_hint = _staging.staging_root(expected_bytes=expected)
+            except OSError as error:
+                raise DownloadError(str(error)) from error
+            enforce_reserve = True
         temp_dir = Path(tempfile.mkdtemp(prefix="appinstall-url-", dir=root_hint))
         temp_dir.chmod(TEMP_DIR_MODE)
         target = temp_dir / filename
@@ -473,6 +483,18 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                 if max_size is not None and downloaded > max_size:
                     raise DownloadSizeExceeded(downloaded, max_size)
                 out.write(chunk)
+                if enforce_reserve:
+                    # Flush so free-space accounting reflects bytes on disk,
+                    # then enforce the reserve (also for unknown-length
+                    # downloads). A statvfs failure must not abort a healthy
+                    # transfer, so only the measurement is guarded.
+                    out.flush()
+                    try:
+                        available = _staging.free_bytes(temp_dir)
+                    except OSError:
+                        available = None
+                    if available is not None and available < _staging.MIN_FREE_BYTES:
+                        raise DownloadError("Not enough free disk space to continue the download.")
                 sha.update(chunk)
                 if progress is not None:
                     elapsed = max(time.monotonic() - start, 1e-6)

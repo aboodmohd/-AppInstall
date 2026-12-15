@@ -37,6 +37,31 @@ class StagingTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 staging.staging_root(Path(tmp), minimum_free=10**18)
 
+    def test_existing_public_directory_is_never_chmodded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / 'shared'
+            existing.mkdir(mode=0o755)
+            existing.chmod(0o755)
+            with self.assertRaises(OSError):
+                staging._validate_candidate(existing)
+            self.assertEqual(existing.stat().st_mode & 0o077, 0o055)
+
+    def test_missing_nested_directory_is_created_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'a' / 'b' / 'staging'
+            staging._validate_candidate(target)
+            self.assertEqual(target.stat().st_mode & 0o077, 0)
+            self.assertEqual((target.parent.parent).stat().st_mode & 0o077, 0)
+
+    def test_symlink_candidate_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'real'
+            target.mkdir(mode=0o700)
+            link = Path(tmp) / 'link'
+            link.symlink_to(target, target_is_directory=True)
+            with self.assertRaises(OSError):
+                staging._validate_candidate(link)
+
     def test_staging_root_returns_existing_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = staging.staging_root(Path(tmp) / 'stage', minimum_free=0)

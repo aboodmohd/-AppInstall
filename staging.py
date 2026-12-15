@@ -53,15 +53,34 @@ def free_bytes(path):
 
 
 def _validate_candidate(candidate):
+    """Ensure a dedicated private staging directory exists.
+
+    Never chmod a pre-existing directory: missing components are created
+    one at a time with mode 0o700, and a pre-existing leaf must already be
+    user-owned and private, otherwise the candidate is rejected.
+    """
+    candidate = Path(candidate)
     if candidate.is_symlink():
         raise OSError(f'Staging path is a symbolic link: {candidate}')
-    candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+    created = not candidate.exists()
+    if created:
+        missing = []
+        cursor = candidate
+        while not cursor.exists():
+            missing.append(cursor)
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+        for path in reversed(missing):
+            path.mkdir(mode=0o700)
     if candidate.is_symlink() or not candidate.is_dir():
         raise OSError(f'Staging path is not a directory: {candidate}')
     stat = candidate.stat()
     if stat.st_uid != os.geteuid():
         raise OSError(f'Staging directory is not user-owned: {candidate}')
     if stat.st_mode & 0o077:
+        if not created:
+            raise OSError(f'Staging directory is not private: {candidate}')
         candidate.chmod(0o700)
         if candidate.stat().st_mode & 0o077:
             raise OSError(f'Staging directory is not private: {candidate}')
@@ -90,9 +109,10 @@ def staging_root(preferred=None, *, minimum_free=MIN_FREE_BYTES, expected_bytes=
             continue
         try:
             _validate_candidate(candidate)
+            available = free_bytes(candidate)
         except OSError:
             continue
-        if free_bytes(candidate) < needed:
+        if available < needed:
             continue
         if kind:
             return candidate

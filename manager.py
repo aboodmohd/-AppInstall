@@ -444,7 +444,11 @@ _CACHE_LIMIT = 128
 def _read_registry_cached(path):
     """Parsed registry JSON keyed by full file identity. Parsed documents
     only: application records are rebuilt on every load_inventory call, so a
-    cache hit can never authorize a mutation."""
+    cache hit can never authorize a mutation.
+
+    The file is read once and the identity is derived from that exact
+    snapshot, so a concurrent replacement cannot be cached under the old
+    file's identity."""
     identity = _file_identity(path)
     if identity is None:
         _registry_cache.pop(path, None)
@@ -453,9 +457,14 @@ def _read_registry_cached(path):
     if cached is not None and cached[0] == identity:
         return cached[1]
     value = _read_json(path)
+    # Re-derive identity after the read; only cache when the file did not
+    # change underneath us (same content hash in both identities).
+    after = _file_identity(path)
+    if after is None or after[-1] != identity[-1]:
+        return value
     if len(_registry_cache) >= _CACHE_LIMIT:
         _registry_cache.clear()
-    _registry_cache[path] = (identity, value)
+    _registry_cache[path] = (after, value)
     return value
 
 
@@ -529,7 +538,12 @@ def load_inventory_cached():
             return _copy.deepcopy(apps)
         _inventory_cache.pop('apps', None)
     apps = load_inventory()
-    _inventory_cache['apps'] = (key, _copy.deepcopy(apps))
+    # Only cache when both registries stayed identical across the load; a
+    # concurrent replacement must not be served later under a stale key.
+    settled = (_file_identity(container_registry_path()),
+               _file_identity(launch_registry_path()))
+    if settled == key:
+        _inventory_cache['apps'] = (key, _copy.deepcopy(apps))
     return apps
 
 
