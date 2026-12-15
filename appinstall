@@ -168,8 +168,18 @@ slugify() {
 }
 
 # ── Type detection ───────────────────────────────────────────────────────────
-detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|unknown
-  local f=$1 ext magic
+detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|deb|rpm|unknown
+  local f=$1 ext magic engine kind
+  # Content first (M2 unified engine): recognized magic/listings win over
+  # the filename. Unrecognized content falls back to the extension below;
+  # the chosen backend still validates the file's internal structure before
+  # installing anything, so a misleading extension cannot force a bad install.
+  engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
+  [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
+  if [ -f "$engine" ]; then
+    kind=$(python3 "$engine" --detect "$f" 2>/dev/null | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -n "$kind" ]; then echo "$kind"; return; fi
+  fi
   ext=$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')
   # AppImage magic bytes at offset 8: "AI" (type 1 -> \x01, type 2 -> \x02)
   magic=$(od -An -tx1 -j8 -N2 -- "$f" 2>/dev/null | tr -d ' \n' || true)

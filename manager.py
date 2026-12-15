@@ -630,9 +630,10 @@ def reinstall_app(app):
             raise RuntimeError(
                 'The original AppImage file is no longer available. '
                 'Select the AppImage file again to reinstall.')
-        import appimage_backend as backend
+        import install_engine
         destination = str(Path(target).parent)
-        backend.install(target, destination)
+        install_engine.install_file(target, install_dir=destination,
+                                    confirmer=lambda planned: True)
         return 'AppImage reinstalled.'
     if app['format'] in ('deb', 'rpm'):
         target = app.get('target')

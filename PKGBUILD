@@ -45,6 +45,7 @@ source=('install.sh'
         'lazy_imports.py'
         'workers.py'
         'staging.py'
+        'install_engine.py'
         'runtime_probe.py'
         'diagnostics_core.py'
         'diagnostics_ui.py'
@@ -93,11 +94,11 @@ source=('install.sh'
 )
 b2sums=(
         'f4fbee5d78cef429c1228c95ffc09fa6f6a64d606f8994583a106ac0de4880fb38e4eff79fcdce19fc43daa472f99846107f1e058faaa52689c4f1fe52448292'
-        '748ccc0922812693281a206165a8b88525fff8df04013bc561e28f3144103b977afdb29954f8099dd079a5b0efd09a648e4859d0b26646311d978f5b370e7117'
+        '7a5d713a136775f91e5f3ff5dd1746917fac1a4274df5d9dd9f8ff904a3f0191c4450bd22dc910f13fcac1bfb3ca3d50afba95836f4712037ba7328a184d3e3f'
         'e9c70963450a6d407b94498d3f13afe5bacd0e15631f43a4eb6131636b077cd90e3d9b1055817b24d5143a40864fde7a5d3d0f64e5203e8851a047854fda1d4c'
         'fc142c2b03f263a36ab1d024beaecebccf29af32e15f7ec78b27b21ccdc81675a812b54dba6015601c6b4d57fb4ba00a54f19f5bad4a97e864b4e450a06375a4'
         '204d25189357d03790ec0baccc02dbe648c39ca554ae3cfe408d35d78c2148dc3502e8e149c53d26e3e3982dae9eab5b89eade38889fdf0dcc747db1e59bb62c'
-        'b52b900b5656316ab7663e444863f2024675855c71c8134c5ef119b8cfeac1e6bfa3789fbddc1ca57adbf3c1f8e69493a16b3cfdff9ec340180cdc332030e546'
+        '57883e9bc06cb3b7f47d24880bb33f960dfab409b3b20eadbf95cc176bd7f7187be2bb77397f405cb1d604fb8114b885291e014c04dde12a176e2fa9edd6d85f'
         'a76e5d32181ae0d8d33afcda58b8f51ae2af8ec8a531d56599a4982a670635126ceb7fa842044e3e749f95f04795a21d94e40d02269d7cc06984c9574b4938ba'
         '45989cba16c5c75e2350ec185e4a0e86ed4f7646e8a612f6e1d1ef15c9a46a7048e1f47508440f549a2c1f154cdee45d30664de5a92acadae724e58995f0fa32'
         'fc297826f880bcbf84243020009d5b8bdd224d1cd6a6cd4ad15c4124738211fe24a35020f366204b2575f7b758d6ca09e5a4dc99b0739432a94f397dc9c28fe7'
@@ -121,6 +122,7 @@ b2sums=(
         '29d67c943730a12d002b3cd5e7694c9d83acd36dad78c87c234134e05d922bc91c5a5381eed0f95211d7c0c5a4910f8c224944665e94b6524abc69df0110a923'
         '562011a78fa039b64e60587f40f9ffa7c7ad956ff7eee7f2181d5551ae690b1433015ac181703004fdcc13ea58b6cfde7f587ee938f87ad54dba283aa83111f9'
         '8e7827f2680b8dfcce2b0344bf250fa0afec159998c0ad11f36fe61a0b4909940a069021708adca0fc36c5418bdd9b573f6c3546e302e4c9971ca6d3495201d0'
+        'b88be3ebefcd5fda985fa41ba91c609d79919143bf3dddbf94433c218b122ecc741e6f8dd0a4de8019a6914f89465f15bd9c56f07b6b05877cfe3a396aee51ce'
         '917e526225a8f4fae9eb5d9d88449280b071f99e6d76d198cb8e1540b6de6283cd1d1f92c63ada4d7313cf98eed4041b6f3a1dedff087a7fed8a0b3b5f53436f'
         '7fee04942f4185b8ebb8330f5bbe287146151d214b05106678ea6c5080d63fa49af5ed24227f3c3d98c4ddfea9a6aef40c4e2d9edf0ecc6984d46137b6030928'
         '62c79aced81fd4014de22694c96c021694c293731cb6c7766f1d1bb6412ceb43fc48556f2f2dea2db621d8f1ef64894441fd46354912b7269ce04c2b749acc78'
@@ -146,7 +148,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        '6b560812f0bf793fce0e8df5d58b63c41744b74cddd467a45c076d2feafcf793dc1b60a7261126ff79d63344ec63a783ef9f3765b49206c988bd36b44cec8d13'
+        '9ff5ded1db584a91c7b27828a25726e5ad58e2e0d58327ef9e0439a8d5750fc1316d01ede03672679829e211f798dc36a5475abac61f67dc2e17d7fc95627e36'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -164,7 +166,7 @@ b2sums=(
 package() {
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
-    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py; do
+    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py; do
         install -Dm0644 "$srcdir/$helper" "$pkgdir/usr/lib/$pkgname/$helper"
     done
     # QML prototype of the My Applications screen (manager_qml.py loads it
