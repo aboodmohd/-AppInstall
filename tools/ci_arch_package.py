@@ -33,8 +33,11 @@ def build_package(directory, version):
         'pkgdesc = Demo Arch package\n')
     archive = directory / f'demoapp-{version}-1-{os.uname().machine}.pkg.tar.zst'
     # bsdtar creates the zstd-compressed package exactly like makepkg does.
+    # Explicit member names (no leading ./): pacman requires .PKGINFO at the
+    # archive root under its exact name, like a makepkg-produced package.
     result = subprocess.run(['bsdtar', '-a', '-cf', str(archive), '-C', str(stage),
-                             '.PKGINFO', 'usr'], capture_output=True, text=True)
+                             '.PKGINFO', 'usr/bin', 'usr/bin/demoapp'],
+                            capture_output=True, text=True)
     if result.returncode:
         raise SystemExit(f'bsdtar failed: {result.stderr}')
     return archive
