@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 import release_manifest
+import staging as _staging
 from source_transaction import file_digest, sync_dir
 
 REPO = "aboodmohd/-AppInstall"
@@ -344,7 +345,6 @@ def apply_update(tag, installation, release, downloader=_fetch):
     if _version(version) <= _version(current):
         raise PortableUpdateError("Refusing to reinstall or downgrade an existing version.")
     reconcile_trust(installation)
-    import staging as _staging
     with tempfile.TemporaryDirectory(prefix="appinstall-portable-update-",
                                      dir=_staging.staging_root(expected_bytes=MAX_ARCHIVE)) as temp:
         directory = Path(temp)
