@@ -10,11 +10,10 @@ delegated to the existing proven backends:
 - DEB/RPM native:  native_backend (apt/dnf/zypper via pkexec) on native hosts
 - DEB/RPM other:   container_backend.Engine (rootless Podman/Distrobox)
 
-New-format mutating backends (Arch packages, portable archives, Snap,
-``.run``/``.bin``) stay disabled here: Arch and portable-archive installs
-arrive in M6 only after the M4 recovery foundation is accepted, and
-Snap/``.run``/``.bin`` require separate owner approval. Their detection and
-read-only inspection work today.
+Arch packages (pacman -U) and portable archives (safe user-space
+extraction) became mutating in M6, after the M4 recovery foundation.
+Snap/``.run``/``.bin`` remain inspection-only pending separate owner
+approval.
 
 Usage:
     install_engine.py --detect FILE
@@ -467,11 +466,11 @@ def plan(path, *, preview=False):
             explanation = (f'This {kind.upper()} is not native to this distribution; it runs in the '
                            'AppInstall-managed rootless container and is exported as a standalone launcher.')
     elif kind == 'arch-package':
-        backend, blocked_until = 'native-arch-pacman', 'M4 recovery acceptance, then M6'
-        explanation = 'Arch packages will install through pacman in M6, after the M4 recovery foundation.'
+        backend, mutating = 'native-arch-pacman', True
+        explanation = 'Arch packages install through pacman -U (a normal package transaction; never a partial upgrade).'
     elif kind == 'portable-archive':
-        backend, blocked_until = 'portable-userspace', 'M4 recovery acceptance, then M6'
-        explanation = 'Portable archives will install to user space in M6, after the M4 recovery foundation.'
+        backend, mutating = 'portable-userspace', True
+        explanation = 'Portable archives are extracted safely into user space with a standalone launcher; archive scripts are never run.'
     elif kind == 'appinstall-portable':
         backend = 'signed-portable-updater'
         explanation = 'Use AppInstall’s signed portable updater for this package.'
@@ -482,9 +481,9 @@ def plan(path, *, preview=False):
         warnings.append('Flatpak bundle identified by extension hint only (no magic exists); '
                         'Flatpak will validate the bundle at install time.')
     arch = info.get('architecture')
-    if arch and kind in ('deb', 'rpm'):
+    if arch and kind in ('deb', 'rpm', 'arch-package'):
         host = os.uname().machine
-        allowed = {'x86_64': {'amd64', 'x86_64'}, 'aarch64': {'arm64', 'aarch64'}}.get(host, set()) | {'all', 'noarch'}
+        allowed = {'x86_64': {'amd64', 'x86_64'}, 'aarch64': {'arm64', 'aarch64'}}.get(host, set()) | {'all', 'noarch', 'any'}
         if arch not in allowed:
             warnings.append(f'Package architecture {arch} does not match this computer ({host}).')
             mutating = False
@@ -548,6 +547,201 @@ def _install_flatpak(info, kind):
     return {'kind': kind, 'application_id': appid}
 
 
+MAX_PORTABLE_BYTES = 4 * 1024 * 1024 * 1024
+
+
+def _portable_destination_default():
+    data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
+    return data / 'appinstall' / 'portable-apps'
+
+
+def _safe_member_target(root, name):
+    if name.startswith('/') or name.startswith('\\'):
+        raise RuntimeError(f'Unsafe absolute archive member: {name}')
+    parts = [p for p in Path(name).parts if p not in ('', '.')]
+    if any(p == '..' for p in parts):
+        raise RuntimeError(f'Unsafe archive member path traversal: {name}')
+    target = root.joinpath(*parts) if parts else root
+    if not str(target.resolve()).startswith(str(root.resolve()) + os.sep) and target != root:
+        raise RuntimeError(f'Archive member escapes destination: {name}')
+    return target
+
+
+def _extract_portable(path, destination):
+    """Stream-extract a portable archive with traversal/link/size guards.
+
+    Nothing from the archive is executed; setuid bits are stripped and
+    link members are refused outright.
+    """
+    import tempfile as _tempfile
+    destination.mkdir(parents=True, exist_ok=True, mode=0o755)
+    total = 0
+
+    def copy_stream(source, target, executable):
+        nonlocal total
+        with open(target, 'wb') as out:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PORTABLE_BYTES:
+                    raise RuntimeError('Portable archive exceeds the 4 GiB extraction limit')
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        target.chmod(0o755 if executable else 0o644)
+
+    path = Path(path)
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            for member in archive.infolist():
+                target = _safe_member_target(destination, member.filename)
+                mode = (member.external_attr >> 16) & 0xFFFF
+                if (mode & 0o170000) == 0o120000:
+                    raise RuntimeError(f'Portable archive contains a link member: {member.filename}')
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source:
+                    copy_stream(source, target, bool(mode & 0o111))
+    else:
+        with tarfile.open(path, 'r:*') as archive:
+            for member in archive:
+                if member.issym() or member.islnk():
+                    raise RuntimeError(f'Portable archive contains a link member: {member.name}')
+                target = _safe_member_target(destination, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if not member.isfile():
+                    raise RuntimeError(f'Unsupported archive member type: {member.name}')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise RuntimeError(f'Cannot read archive member: {member.name}')
+                with source:
+                    copy_stream(source, target, bool(member.mode & 0o111))
+    return destination
+
+
+def _install_portable(info, install_dir=None):
+    import launch_monitor
+    import uuid as _uuid
+    source_path = Path(info['file'])
+    base = Path(install_dir) if install_dir else _portable_destination_default()
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        import staging as _staging
+        available = _staging.free_bytes(base)
+    except OSError:
+        available = None
+    estimated = info.get('estimated_size') or 0
+    if available is not None and available < estimated + 3 * 1024 * 1024 * 1024:
+        raise RuntimeError('Not enough free disk space to extract this portable archive '
+                           'while keeping the AppInstall storage reserve.')
+    slug = re.sub(r'[^A-Za-z0-9_.-]+', '-', info.get('name') or source_path.stem).strip('-')[:40] or 'portable'
+    ident = _uuid.uuid4().hex[:12]
+    generation = base / f'{slug}-{ident}'
+    generation.mkdir(mode=0o755)
+    desktop_path = None
+    key = f'portable-archive:{slug}-{ident}'
+    try:
+        extracted = _extract_portable(source_path, generation)
+        desktops = sorted(extracted.rglob('*.desktop'))
+        desktops.sort(key=lambda p: (0 if '/applications/' in str(p) else 1, str(p)))
+        executables = [p for p in extracted.rglob('*')
+                       if p.is_file() and not p.is_symlink() and (p.stat().st_mode & 0o111)]
+        entry = {}
+        desktop_source = None
+        if desktops:
+            desktop_source = desktops[0]
+            sections = _parse_ini_bytes(desktop_source.read_bytes())
+            entry = sections.get('Desktop Entry', {})
+        exe = None
+        exec_value = entry.get('Exec', '')
+        tokens = exec_value.split()
+        if tokens:
+            token = tokens[0].strip('"\'')
+            candidates = []
+            if '/' in token:
+                candidates = [extracted / token, desktop_source.parent / token if desktop_source else extracted / token,
+                              Path(token)]
+            else:
+                candidates = [p for p in executables if p.name == token]
+            for candidate in candidates:
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    continue
+                if resolved.is_file() and str(resolved).startswith(str(extracted.resolve())):
+                    exe = resolved
+                    break
+        if exe is None:
+            if len(executables) != 1:
+                raise RuntimeError('Cannot identify the portable application’s main executable '
+                                   f'({len(executables)} executable candidates found).')
+            exe = executables[0]
+        # Icon: validated published copy when a matching member exists.
+        icon_value = entry.get('Icon', '')
+        icon_out = icon_value
+        icon_candidates = []
+        if icon_value:
+            icon_candidates += [p for p in extracted.rglob(Path(icon_value).name + '.*')]
+            icon_candidates += [p for p in extracted.rglob('*') if p.name == '.DirIcon']
+        import catalog_artwork
+        for candidate in icon_candidates:
+            if candidate.suffix.lower() in ('.png', '.webp', '.svg', '.xpm') \
+                    and catalog_artwork.valid_icon_file(candidate):
+                icon_out = str(candidate)
+                break
+        args = tokens[1:] if tokens and exe.name == Path(tokens[0].strip('"\'')).name else []
+        lines = ['[Desktop Entry]', 'Type=Application',
+                 'Name=' + (entry.get('Name') or info.get('name') or slug),
+                 'Exec=' + str(exe) + ((' ' + ' '.join(args)) if args else ''),
+                 'Icon=' + (icon_out or 'package-x-generic'),
+                 'Terminal=' + (entry.get('Terminal') or 'false'),
+                 'Categories=' + (entry.get('Categories') or 'Utility;')]
+        if entry.get('Comment'):
+            lines.append('Comment=' + entry['Comment'])
+        apps_dir = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications'
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        desktop_path = apps_dir / f'appinstall-portable-{ident}.desktop'
+        desktop_path.write_text('\n'.join(lines) + '\n')
+        launch_monitor.wrap_desktop(key, desktop_path, 'portable-archive',
+                                    generation=str(generation), target=str(exe))
+    except BaseException:
+        shutil.rmtree(generation, ignore_errors=True)
+        if desktop_path is not None:
+            desktop_path.unlink(missing_ok=True)
+        try:
+            launch_monitor.update_registry(key, None)
+        except Exception:
+            pass
+        raise
+    return {'kind': 'portable-archive', 'desktop': str(desktop_path),
+            'generation': str(generation), 'executable': str(exe),
+            'application_id': key}
+
+
+def _install_arch(info):
+    if not shutil.which('pacman'):
+        raise RuntimeError('pacman is not available on this distribution; '
+                           'Arch packages can only install on Arch-based systems.')
+    argv = ['pacman', '-U', '--noconfirm', info['file']]
+    if os.geteuid() != 0:
+        if not shutil.which('pkexec'):
+            raise RuntimeError('pkexec is required to run pacman as administrator.')
+        argv = ['pkexec', *argv]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=1800)
+    if result.returncode:
+        tail = (result.stdout + result.stderr).strip().splitlines()[-8:]
+        raise RuntimeError('pacman reported: ' + ' '.join(tail))
+    return {'kind': 'arch-package', 'package_id': info.get('package_id', ''),
+            'version': info.get('version', '')}
+
+
 def _verify(info, outcome):
     kind = info['kind']
     if kind == 'appimage':
@@ -578,6 +772,19 @@ def _verify(info, outcome):
         record = outcome if isinstance(outcome, dict) else {}
         if record.get('status') != 'installed':
             raise VerificationError('Container package did not reach the installed state.')
+        return outcome
+    if kind == 'arch-package':
+        name = info.get('package_id') or info.get('name', '')
+        probe = subprocess.run(['pacman', '-Q', name], capture_output=True, text=True)
+        expected = f"{name} {info.get('version', '')}".strip()
+        if probe.returncode or probe.stdout.strip() != expected:
+            raise VerificationError(f'pacman does not report {expected!r} as installed.')
+        return outcome
+    if kind == 'portable-archive':
+        desktop = Path(outcome.get('desktop', '')) if isinstance(outcome, dict) else Path('')
+        generation = Path(outcome.get('generation', '')) if isinstance(outcome, dict) else Path('')
+        if not desktop.is_file() or not generation.is_dir():
+            raise VerificationError('Portable application launcher or extraction tree is missing.')
         return outcome
     return outcome
 
@@ -629,6 +836,14 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
         _verify(info, outcome)
         return {'kind': kind, 'backend': planned['backend'], 'status': outcome.get('status'),
                 'desktop': outcome.get('desktop', '')}
+    if kind == 'arch-package':
+        outcome = _install_arch(info)
+        _verify(info, outcome)
+        return outcome
+    if kind == 'portable-archive':
+        outcome = _install_portable(info, install_dir=install_dir)
+        _verify(info, outcome)
+        return outcome
     raise RuntimeError(f'Unhandled installation backend for {kind}')
 
 

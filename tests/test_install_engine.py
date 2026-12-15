@@ -70,8 +70,9 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(info['name'], 'Cool App')
         self.assertIn('coolapp/run.sh', info['executables'])
         planned = engine.plan(archive)
-        self.assertFalse(planned['mutating_supported'])
-        self.assertIn('M4', planned['blocked_until'])
+        self.assertEqual(planned['backend'], 'portable-userspace')
+        self.assertTrue(planned['mutating_supported'])
+        self.assertIsNone(planned['blocked_until'])
 
     def test_arch_package_detected_by_pkginfo_listing(self):
         archive = self.root / 'cool-1.2-1-x86_64.pkg.tar.xz'
@@ -86,7 +87,8 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(info['architecture'], 'x86_64')
         planned = engine.plan(archive)
         self.assertEqual(planned['backend'], 'native-arch-pacman')
-        self.assertFalse(planned['mutating_supported'])
+        self.assertTrue(planned['mutating_supported'])
+        self.assertIsNone(planned['blocked_until'])
 
     def test_own_portable_distribution_is_distinguished(self):
         archive = self.root / 'appinstall-9.9-portable.tar.gz'

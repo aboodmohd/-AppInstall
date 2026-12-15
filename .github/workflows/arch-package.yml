@@ -1,0 +1,24 @@
+name: Arch package lifecycle (disposable container)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - v2.0.0-development
+
+permissions:
+  contents: read
+
+jobs:
+  arch-lifecycle:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install test prerequisites
+        run: >
+          pacman -Syu --needed --noconfirm python libarchive
+          squashfs-tools unzip
+      - uses: actions/checkout@v4
+      - name: Genuine Arch install, update and removal through install_engine
+        run: python3 tools/ci_arch_package.py

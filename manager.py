@@ -28,7 +28,7 @@ from lazy_imports import lazy as _lazy
 container_backend_mod = _lazy('container_backend', globals(), alias='container_backend_mod')
 core = _lazy('diagnostics_core', globals(), alias='core')
 
-FORMATS = ('appimage', 'flatpak', 'deb', 'rpm')
+FORMATS = ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
 FORMAT_LABELS = {'appimage': 'AppImage', 'flatpak': 'Flatpak', 'deb': 'DEB', 'rpm': 'RPM'}
 STATUS_INSTALLED = 'installed'
 STATUS_NEEDS_REPAIR = 'needs-repair'
@@ -394,6 +394,10 @@ def build_app_record(key, raw, source):
         component_id = Path(manifest).stem if manifest else key.rsplit(':', 1)[-1]
         owner = 'appinstall-managed'
         update_source = raw.get('update_source') or raw.get('source') or ''
+    elif fmt == 'portable-archive':
+        component_id = raw.get('name') or key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or ''
     else:
         component_id = key.rsplit(':', 1)[-1]
         owner = raw.get('owner') or ''
@@ -428,6 +432,11 @@ def build_app_record(key, raw, source):
             # installed is True -> app confirmed present, no problem
             # installed is None -> could not determine (flatpak missing,
             # timeout, etc.) — do not mark as missing; leave status as-is
+    elif fmt == 'portable-archive':
+        if target and not Path(target).is_file():
+            problems.append('application file missing')
+        if not _launcher_exists(raw, key):
+            problems.append('launcher missing')
     elif fmt in ('deb', 'rpm'):
         if status not in (STATUS_INSTALLED, 'installing', 'removing'):
             problems.append('container record not installed')
@@ -646,7 +655,7 @@ def inspect_application_updates(inventory=None, *, engine=None, force=False, can
 
 
 def can_uninstall(app):
-    return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm')
+    return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
 
 
 def can_reinstall(app):

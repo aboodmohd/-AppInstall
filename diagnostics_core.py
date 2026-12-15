@@ -225,6 +225,21 @@ def uninstall(key, cleanup=()):
         _remove_cleanup(spec, cleanup, key)
         if not launcher_removed:
             return 'Application removed, but its edited desktop launcher was kept for review.'
+    elif spec['format']=='portable-archive':
+        import shutil
+        generation=Path(spec.get('generation',''))
+        base=(Path(os.environ.get('XDG_DATA_HOME',Path.home()/'.local/share'))/'appinstall'/'portable-apps').resolve()
+        # The recorded generation must be a direct, non-symlink child of the
+        # portable-apps root (an explicit install_dir may nest one level
+        # deeper via its slug directory, which is still under the root).
+        if (not generation.is_dir() or generation.is_symlink()
+                or base not in generation.resolve().parents):
+            raise RuntimeError('The recorded portable application directory is not safe to remove.')
+        shutil.rmtree(generation)
+        launcher_removed = remove_owned_launcher(spec)
+        _remove_cleanup(spec, cleanup, key)
+        if not launcher_removed:
+            return 'Application removed, but its edited desktop launcher was kept for review.'
     else:raise RuntimeError('Uninstall is not supported for this entry.')
     monitor.update_registry(key,None)
     return 'Application removed. Personal application data and diagnostic history were kept.'

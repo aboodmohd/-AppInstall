@@ -137,7 +137,31 @@ backends are now unblocked (still disabled until implemented and tested).**
   and verified, dry-run purity, CLI JSON/exit codes, corrupt registry and
   unknown app reporting. Local suite: 1126 tests OK (skipped=2).
 
-## M6 — Format expansion: PENDING (mutating backends blocked until M4)
+M5 commit `c097d56`; hosted `tests.yml` 49550636851 success.
+
+## M6 — Format expansion: PASS (genuine portable lifecycle locally; Arch lifecycle hosted)
+
+- Arch `.pkg.tar.zst`/`.pkg.tar.xz`: content detection via `.PKGINFO`
+  listing, passive inspection, install through `pacman -U --noconfirm`
+  (single package transaction, never `-Syu`/partial upgrade; pkexec when
+  non-root, direct as root in disposable containers), verified with
+  `pacman -Q`. Genuine install/update/remove proof runs in the new
+  `arch-package.yml` disposable Arch container via
+  `tools/ci_arch_package.py`.
+- Portable archives (tar.gz/xz/bz2/zst, zip): safe streaming extraction
+  (traversal and link members refused, 4 GiB cap, setuid stripped,
+  fsync'd files, reserve check), main-executable/desktop discovery,
+  validated icon publication, standalone launcher via the existing
+  launch-monitor wrapping, inventory recognition as `portable-archive`,
+  and verified removal through diagnostics uninstall (generation confined
+  under the portable-apps root). Archive scripts are never executed.
+- AppInstall's own portable distribution remains distinct
+  (`appinstall-portable`) and goes through the signed updater only.
+- Snap/`.run`/`.bin`: detection and inspection only, pending separate
+  owner approval (unchanged).
+- Tests: `tests/test_portable_arch.py` genuine portable lifecycle +
+  traversal/symlink refusal, Arch plan/refusal/argv wiring. Local suite:
+  1132 tests OK (skipped=2).
 
 ## M7 — Downloads, updates, storage: PENDING
 
