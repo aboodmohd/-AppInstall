@@ -120,3 +120,64 @@ def staging_root(preferred=None, *, minimum_free=MIN_FREE_BYTES, expected_bytes=
     if unknown:
         return unknown[0]
     raise OSError('No disk-backed staging directory with enough free space is available')
+
+
+def _tree_usage(path, cap=50000):
+    total, count, truncated = 0, 0, False
+    for root, dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(Path(root) / name).st_size
+            except OSError:
+                continue
+            count += 1
+            if count >= cap:
+                truncated = True
+                return total, count, truncated
+    return total, count, truncated
+
+
+def usage_report(data_home=None, state_home=None, cache_home=None):
+    """Storage usage for managed areas, plus cleanup *candidates*.
+
+    Read-only: nothing is deleted. Cleanup candidates are leftover
+    download staging directories under the staging root (normally already
+    removed); containers, runtimes and user data are never candidates.
+    """
+    data_home = Path(data_home) if data_home else Path(
+        os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
+    state_home = Path(state_home) if state_home else Path(
+        os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state'))
+    cache_home = Path(cache_home) if cache_home else Path(
+        os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
+    areas = {
+        'portable-apps': data_home / 'appinstall' / 'portable-apps',
+        'containers': data_home / 'appinstall' / 'containers',
+        'launcher-backups': state_home / 'appinstall' / 'launcher-backups',
+        'launch-history': state_home / 'appinstall' / 'launches',
+        'staging': state_home / 'appinstall' / 'staging',
+        'artwork-cache': cache_home / 'appinstall' / 'catalog-artwork',
+    }
+    report = {}
+    for label, path in areas.items():
+        if path.is_dir() and not path.is_symlink():
+            size, count, truncated = _tree_usage(path)
+            report[label] = {'path': str(path), 'bytes': size, 'files': count,
+                             'truncated': truncated}
+        else:
+            report[label] = {'path': str(path), 'bytes': 0, 'files': 0, 'truncated': False}
+    candidates = []
+    staging_root_dir = areas['staging']
+    if staging_root_dir.is_dir():
+        for child in sorted(staging_root_dir.iterdir()):
+            if child.is_dir() and not child.is_symlink() and \
+                    (child.name.startswith('appinstall-url-')
+                     or child.name.startswith('appinstall-inspect-')):
+                size, count, _ = _tree_usage(child)
+                candidates.append({'path': str(child), 'bytes': size, 'files': count})
+    try:
+        free = free_bytes(data_home if data_home.exists() else Path.home())
+    except OSError:
+        free = None
+    return {'areas': report, 'free_bytes': free, 'reserve_bytes': MIN_FREE_BYTES,
+            'cleanup_candidates': candidates}

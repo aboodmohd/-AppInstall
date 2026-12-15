@@ -166,7 +166,7 @@ def _app_checks(checks, record):
                  app=key)
 
 
-def run_doctor(app_id=None):
+def run_doctor(app_id=None, include_storage=False):
     """Read-only health report. Never starts containers or mutates state."""
     import manager
     checks = []
@@ -191,8 +191,12 @@ def run_doctor(app_id=None):
     summary = {'pass': 0, 'warn': 0, 'fail': 0, 'unknown': 0}
     for check in checks:
         summary[check['status']] = summary.get(check['status'], 0) + 1
-    return {'schema': 1, 'scope': app_id or 'all', 'apps_checked': len(inventory),
-            'checks': checks, 'summary': summary, 'healthy': summary['fail'] == 0}
+    report = {'schema': 1, 'scope': app_id or 'all', 'apps_checked': len(inventory),
+              'checks': checks, 'summary': summary, 'healthy': summary['fail'] == 0}
+    if include_storage:
+        import staging as _staging
+        report['storage'] = _staging.usage_report()
+    return report
 
 
 def repair_plan(report):
@@ -240,6 +244,12 @@ def _print_human(report, plan=None):
     for check in report['checks']:
         scope = f" [{check['app']}]" if check['app'] else ''
         print(f"{check['status'].upper():7} {check['id']}{scope}: {check['detail']}")
+    if report.get('storage'):
+        print('\nStorage:')
+        for label, area in report['storage']['areas'].items():
+            print(f"  {label}: {area['bytes']} bytes ({area['files']} files)")
+        for candidate in report['storage']['cleanup_candidates']:
+            print(f"  cleanup candidate (not deleted): {candidate['path']} ({candidate['bytes']} bytes)")
     summary = report['summary']
     print(f"\n{summary['pass']} pass, {summary['warn']} warn, "
           f"{summary['fail']} fail, {summary['unknown']} unknown "
@@ -260,6 +270,7 @@ def main(argv=None):
         mode, argv = argv[0], argv[1:]
     parser = argparse.ArgumentParser(prog=f'appinstall {mode}')
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--storage', action='store_true', help='include storage usage report')
     parser.add_argument('--app')
     parser.add_argument('--check', action='store_true', help='repair: report findings (default)')
     parser.add_argument('--dry-run', action='store_true', help='repair: print plan, change nothing')
@@ -269,7 +280,7 @@ def main(argv=None):
     if mode == 'repair' and args.apply and not args.yes:
         print('repair --apply requires explicit --yes', file=sys.stderr)
         return 2
-    report = run_doctor(args.app)
+    report = run_doctor(args.app, include_storage=args.storage)
     if mode == 'doctor':
         if args.json:
             print(json.dumps(report, indent=2))

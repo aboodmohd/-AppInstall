@@ -163,7 +163,38 @@ M5 commit `c097d56`; hosted `tests.yml` 49550636851 success.
   traversal/symlink refusal, Arch plan/refusal/argv wiring. Local suite:
   1132 tests OK (skipped=2).
 
-## M7 — Downloads, updates, storage: PENDING
+M6 commit `4b63431` plus Arch fixture fixes `e040fc7`, `f95684c`; hosted
+`tests.yml` 49551417636 and `portable-source.yml` 49551422513 success at
+`4b63431`, and the genuine Arch lifecycle (install v1 -> run -> update v1.1
+-> run -> pacman -R) **passed** in disposable-container run 49553321667 at
+`f95684c` after correcting the fixture to the current makepkg `.PKGINFO`
+dialect (full `pkgver`, `size` key).
+
+## M7 — Downloads, updates, storage: PASS
+
+- Resumable downloads (`url_install.download_url`): `resume_from` sends a
+  Range request and continues only on 206 with a matching Content-Range;
+  a 200 reply restarts cleanly; size/SHA-256 always cover the complete
+  file. `keep_partial` preserves a cancelled/interrupted partial and
+  exposes `partial_path` on the exception. TLS pinning, redirect
+  validation, size cap and the streaming storage-reserve check are
+  unchanged and apply to the remaining bytes.
+- Managed updates beyond the existing upstream AppImage (zsync) and
+  Flatpak paths: `install_engine.update_managed` installs the new
+  AppImage/portable file as a new verified generation first, then removes
+  the previous generation/manifest/launcher under the same confinement
+  and ownership checks as uninstall; failures in cleanup are reported,
+  never hidden, and user data outside generations is untouched.
+- Storage intelligence: `staging.usage_report` (portable-apps, containers,
+  backups, launch history, staging, artwork cache, free vs reserve) is
+  exposed read-only via `appinstall doctor --storage [--json]`, including
+  leftover download-staging cleanup *candidates* (listed, never deleted).
+- Self-update trust machinery untouched (pinned key, verify-before-parse,
+  anti-replay, rotation/retirement).
+- Tests: `tests/test_updates_storage.py` — resume splicing/restart/offset
+  refusal, keep-partial on cancel, genuine two-version managed AppImage
+  update, storage counts/candidates. Local suite: 1138 tests OK
+  (skipped=2).
 
 ## M8 — CachyOS/KDE hardening: PENDING
 

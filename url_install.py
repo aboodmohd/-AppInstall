@@ -394,17 +394,24 @@ def remove_download_dir(path):
 
 
 def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
-                 cancel=None, progress=None, temp_root=None, ssl_context=None):
+                 cancel=None, progress=None, temp_root=None, ssl_context=None,
+                 resume_from=None, keep_partial=False):
     """Stream-download ``url`` to a secure temporary file.
 
-    ``cancel`` is a threading.Event; when set the transfer aborts and the partial
-    file is removed. ``progress`` is called with a dict of
-    {bytes_downloaded, total_size, percent, bytes_per_second} after each chunk.
-    ``ssl_context`` optionally supplies the TLS context (e.g. a test trust
-    store); the default context always verifies certificates and hostnames.
-    The temporary directory is removed on every failure — unsupported or
-    malformed files, rename errors, checksum mismatch, cancellation and any
-    other post-download exception.
+    ``cancel`` is a threading.Event; when set the transfer aborts.
+    ``progress`` is called with a dict of {bytes_downloaded, total_size,
+    percent, bytes_per_second} after each chunk. ``ssl_context`` optionally
+    supplies the TLS context (e.g. a test trust store); the default context
+    always verifies certificates and hostnames. The temporary directory is
+    removed on every failure — unsupported or malformed files, rename
+    errors, checksum mismatch, cancellation and any other post-download
+    exception — unless ``keep_partial`` is set, in which case the raised
+    exception carries ``partial_path`` for a later ``resume_from`` call.
+
+    Resume: when ``resume_from`` names an existing partial file, a Range
+    request continues it only if the server replies 206 with a matching
+    Content-Range; a 200 reply restarts cleanly from byte zero. The final
+    size and SHA-256 always cover the complete file.
     Returns a DownloadResult or raises DownloadError.
     """
     parsed = validate_url(url)
@@ -417,6 +424,15 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                           _SafeRedirectHandler(),
                           _ValidatedHTTPSHandler(context=ssl_context))
     request = Request(url, headers={"User-Agent": USER_AGENT})
+    resume_size = 0
+    resume_path = Path(resume_from) if resume_from else None
+    if resume_path is not None and resume_path.is_file() and not resume_path.is_symlink():
+        resume_size = resume_path.stat().st_size
+        if resume_size and (max_size is None or resume_size <= max_size):
+            request.add_header("Range", f"bytes={resume_size}-")
+        else:
+            resume_size = 0
+            resume_path = None
 
     try:
         response = opener.open(request, timeout=CONNECT_TIMEOUT)
@@ -448,6 +464,27 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         total_header = response.headers.get("Content-Length")
         total_size = int(total_header) if total_header and total_header.isdigit() else None
 
+        # Resume negotiation: 206 + matching Content-Range continues the
+        # partial; 200 means the server ignored Range and sent the whole
+        # body, so we restart from zero; anything else is an error.
+        status = response.getcode() if hasattr(response, "getcode") else 200
+        resume_offset = 0
+        if resume_size:
+            if status == 206:
+                content_range = response.headers.get("Content-Range", "") or ""
+                match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
+                if not match or int(match.group(1)) != resume_size:
+                    raise DownloadError("Server resume offset does not match the partial file. Retry the download.")
+                resume_offset = resume_size
+                if match.group(3) != "*":
+                    total_size = int(match.group(3))
+                elif total_size is not None:
+                    total_size += resume_size
+            elif status == 200:
+                resume_offset = 0
+            else:
+                raise DownloadError(f"Unexpected HTTP {status} for a resumed download. Retry the download.")
+
         root_hint = temp_root
         enforce_reserve = False
         _staging = None
@@ -456,7 +493,9 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
             # Known-length downloads reserve their full size; unknown-length
             # downloads reserve the configured cap (or nothing, leaving the
             # streaming check below to enforce the reserve as bytes land).
-            expected = total_size if total_size is not None else (max_size or 0)
+            remaining_cap = (max_size - resume_offset) if max_size is not None else None
+            expected = (max(0, total_size - resume_offset) if total_size is not None
+                        else (remaining_cap or 0))
             try:
                 root_hint = _staging.staging_root(expected_bytes=expected)
             except OSError as error:
@@ -467,9 +506,19 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         target = temp_dir / filename
 
         sha = hashlib.sha256()
-        downloaded = 0
+        downloaded = resume_offset
         start = time.monotonic()
         with open(target, "wb") as out:
+            if resume_offset:
+                # Seed the staged file and checksum with the verified prefix
+                # (bounded chunks; the prefix came from our own partial).
+                with open(resume_path, "rb") as existing:
+                    while True:
+                        block = existing.read(1024 * 1024)
+                        if not block:
+                            break
+                        out.write(block)
+                        sha.update(block)
             while True:
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelled()
@@ -527,12 +576,21 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                               detected, final_url,
                               checksum_verified=(True if expected_checksum is not None else None))
     except OSError as error:
+        if keep_partial and temp_dir is not None:
+            partial = DownloadError("Not enough temporary storage to download the package. Free disk space or change TMPDIR.") \
+                if error.errno in (errno.ENOSPC, errno.EDQUOT) else \
+                DownloadError(f"Could not store the download: {error.strerror or 'filesystem error'}. Check temporary-directory permissions.")
+            partial.partial_path = str(target) if 'target' in locals() and Path(target).exists() else None
+            raise partial from error
         _remove_tree(temp_dir)
         if error.errno in (errno.ENOSPC, errno.EDQUOT):
             raise DownloadError("Not enough temporary storage to download the package. Free disk space or change TMPDIR.") from error
         raise DownloadError(f"Could not store the download: {error.strerror or 'filesystem error'}. Check temporary-directory permissions.") from error
-    except BaseException:
-        _remove_tree(temp_dir)
+    except BaseException as error:
+        if keep_partial and temp_dir is not None and 'target' in locals() and Path(target).exists():
+            error.partial_path = str(target)
+        else:
+            _remove_tree(temp_dir)
         raise
     finally:
         try:
