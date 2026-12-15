@@ -47,6 +47,7 @@ source=('install.sh'
         'staging.py'
         'install_engine.py'
         'recovery.py'
+        'doctor.py'
         'runtime_probe.py'
         'diagnostics_core.py'
         'diagnostics_ui.py'
@@ -95,7 +96,7 @@ source=('install.sh'
 )
 b2sums=(
         'f4fbee5d78cef429c1228c95ffc09fa6f6a64d606f8994583a106ac0de4880fb38e4eff79fcdce19fc43daa472f99846107f1e058faaa52689c4f1fe52448292'
-        '7a5d713a136775f91e5f3ff5dd1746917fac1a4274df5d9dd9f8ff904a3f0191c4450bd22dc910f13fcac1bfb3ca3d50afba95836f4712037ba7328a184d3e3f'
+        'bc548ac89779449e13142a2418be98e1f1cb4a220cbc0bbb4f283ef4a6c5655132a45ce07011018153a8f152798fbaea53a34bd4020a222311db9c821a2abb21'
         'e9c70963450a6d407b94498d3f13afe5bacd0e15631f43a4eb6131636b077cd90e3d9b1055817b24d5143a40864fde7a5d3d0f64e5203e8851a047854fda1d4c'
         'fc142c2b03f263a36ab1d024beaecebccf29af32e15f7ec78b27b21ccdc81675a812b54dba6015601c6b4d57fb4ba00a54f19f5bad4a97e864b4e450a06375a4'
         '204d25189357d03790ec0baccc02dbe648c39ca554ae3cfe408d35d78c2148dc3502e8e149c53d26e3e3982dae9eab5b89eade38889fdf0dcc747db1e59bb62c'
@@ -125,9 +126,10 @@ b2sums=(
         '8e7827f2680b8dfcce2b0344bf250fa0afec159998c0ad11f36fe61a0b4909940a069021708adca0fc36c5418bdd9b573f6c3546e302e4c9971ca6d3495201d0'
         'bf63c9dd1fe27def509b6ce122ef77d8d566bfb6af8d72705de68ca66e2548ad91261ac82c2319719d992784c5a366803ce6c5ce03086d877c93d10a93fa089e'
         'b0eea13f1e7b6a89e3e29e3be9987c2beb5110be8733cd7bbbd316a9bb563142c8c2eee83904c4e93b03351eec72e6877ce471f4d32c7c6c29bda97154662099'
+        '99817e72a4b6fda4a4caa7b3db208998f70b3ff2734fe0d1d4b74691104d3112790c4e5fc5fd719ad7551155ba678a824cb3519bae2cb6d1755e1e1148ae5da2'
         '917e526225a8f4fae9eb5d9d88449280b071f99e6d76d198cb8e1540b6de6283cd1d1f92c63ada4d7313cf98eed4041b6f3a1dedff087a7fed8a0b3b5f53436f'
         '7fee04942f4185b8ebb8330f5bbe287146151d214b05106678ea6c5080d63fa49af5ed24227f3c3d98c4ddfea9a6aef40c4e2d9edf0ecc6984d46137b6030928'
-        '62c79aced81fd4014de22694c96c021694c293731cb6c7766f1d1bb6412ceb43fc48556f2f2dea2db621d8f1ef64894441fd46354912b7269ce04c2b749acc78'
+        '0708542e3415b1c99f28538201aa0dc958602aa8d3811e28412e4c600e391545f20d2fb77f1cd51e3e9940f73168a90fe4e04815f40fda08944caac38de41543'
         'f4b7ec0fac38f0a8bfe3f785c0a8bbabd3100bd3b290c7b66eb23e115b836ca70a8c08cf838719c724e0e92b329681ec80d8745cbc567c6a0d608d87d693b503'
         '68abf6af5dd5f7d5633d2a255e07803344d390b04c4192137e2fa79640acb70a93d6004389b2a858c28d0bcb0d402adf5029e2676d67b78bb934871d83f29f1e'
         '2dc7bd3fadb20d198c508e62aa37788488c2e2691d419daf729a77078963fb337dfee91981401b136045428503670159a7601097ac2c8c3247d067149935b8e4'
@@ -150,7 +152,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        'ec2f4e493a7343654eae237cadef810f8f8a9a10a36c237d347963bb71e53c2811cb7549fa3b572dc4a9b4702165e9d26ac3021e6a2606f855ac17246d443400'
+        'd355008049e3d80256d5e49b960a112983af766b94a476786836c489b5d58b5bbc6319a8ea0a79fdbb67412732476e466a21866a6942631ae2fa5bf3a97d0599'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -168,7 +170,7 @@ b2sums=(
 package() {
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
-    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py; do
+    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py; do
         install -Dm0644 "$srcdir/$helper" "$pkgdir/usr/lib/$pkgname/$helper"
     done
     # QML prototype of the My Applications screen (manager_qml.py loads it

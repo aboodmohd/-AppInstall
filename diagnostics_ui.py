@@ -129,7 +129,7 @@ class Diagnostics(QDialog):
             button=QPushButton(label);button.clicked.connect(callback);self.buttons[label]=button;row.addWidget(button)
         layout.addLayout(row)
         footer=QHBoxLayout()
-        for label,callback in [('Install File',self.install_file),('Refresh',self.refresh),('Close',self.accept)]:
+        for label,callback in [('Install File',self.install_file),('Run Doctor',self.doctor),('Repair Selected (Doctor Plan)',self.doctor_repair),('Refresh',self.refresh),('Close',self.accept)]:
             button=QPushButton(label);button.clicked.connect(callback);footer.addWidget(button)
         layout.addLayout(footer)
         self.refresh();self.timer=QTimer(self);self.timer.timeout.connect(self.refresh);self.timer.start(3000)
@@ -160,6 +160,37 @@ class Diagnostics(QDialog):
         for label in ('Re-export','Retry Container'):self.buttons[label].setEnabled(bool(record.get('container')) and not self.busy)
         self.buttons['Repair Dependency'].setEnabled(bool(core.library_packages(record['key'])) and not self.busy)
         self.buttons['Port Owner'].setEnabled(bool(error.get('port')) and not self.busy)
+    def doctor(self):
+        record=self.selected()
+        def work():
+            import doctor as _doctor
+            return _doctor.run_doctor(record['key'] if record else None)
+        def show(report):
+            lines=[]
+            for check in report['checks']:
+                scope=f" [{check['app']}]" if check['app'] else ''
+                lines.append(f"{check['status'].upper()} {check['id']}{scope}: {check['detail']}")
+            summary=report['summary']
+            lines.append(f"\n{summary['pass']} pass, {summary['warn']} warn, {summary['fail']} fail ({report['apps_checked']} app(s) checked)")
+            self.text.setPlainText('\n'.join(lines))
+        self.run_task(work,show)
+    def doctor_repair(self):
+        record=self.selected()
+        if not record:return
+        def work():
+            import doctor as _doctor
+            return _doctor.apply_repairs(_doctor.run_doctor(record['key']))
+        def show(results):
+            lines=[]
+            for result in results:
+                lines.append(f"{result['app']}: {result['status']} ({result['action'] or result['kind']})")
+                if result.get('detail'):lines.append('  '+result['detail'])
+            self.text.setPlainText('Doctor repair results (verified):\n'+'\n'.join(lines))
+        # Publish the plan first via the confirm step inside run_task's caller:
+        # apply_repairs only executes executable repairs; guided items are reported.
+        if not self.confirm('Apply executable doctor repairs for '+record['name']+'? Guided steps are only reported, nothing is deleted.'):
+            return
+        self.run_task(work,show)
     def run_task(self,callback,done=None):
         self.busy=True;self.details();job=Task(callback);self.jobs.append(job)
         def success(value):

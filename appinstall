@@ -39,6 +39,7 @@ appinstall $VERSION — double-click installer for flatpak/AppImage
 
 Usage: appinstall [options] FILE [FILE...]
        appinstall --list | --remove APP [APP...] | --detect FILE
+       appinstall doctor [--json] [--app ID] | repair [--check|--dry-run|--apply --yes] [--app ID]
        appinstall --install-url URL [--yes]
 
 Options:
@@ -582,6 +583,13 @@ main() {
         [ $# -ge 2 ] || { usage >&2; exit 2; }
         case "$action" in --container-info) action=--info ;; --container-remove) action=--remove ;; *) action=--launch ;; esac
         container_workflow "$action" "$2"; exit $? ;;
+      doctor|repair)
+        local mode="$1"; shift
+        local doctor="$(dirname -- "$(realpath -- "$0")")/doctor.py"
+        [ -f "$doctor" ] || doctor="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/doctor.py"
+        [ -f "$doctor" ] || doctor=/usr/lib/abood-appinstall/doctor.py
+        [ -f "$doctor" ] || { echo 'doctor.py is missing; reinstall AppInstall.' >&2; exit 3; }
+        python3 "$doctor" "$mode" "$@"; exit $? ;;
       --diagnostics)
         local diagnostics="$(dirname -- "$(realpath -- "$0")")/diagnostics_ui.py"
         [ -f "$diagnostics" ] || diagnostics="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/diagnostics_ui.py"

@@ -112,7 +112,30 @@ M3 commit `051560c`; hosted `tests.yml` 49549426965 success.
   mutating backend was enabled before this acceptance.
 - Local suite: 1121 tests OK (skipped=2).
 
-## M5 — Diagnostics / doctor / repair: PENDING
+M4 commit `2b5864e`; hosted `tests.yml` 49550021928,
+`real-filesystem-recovery.yml` 49550027573 and `portable-source.yml`
+49550035634 all success at that commit. **M4 acceptance recorded; M6 mutating
+backends are now unblocked (still disabled until implemented and tested).**
+
+## M5 — Diagnostics / doctor / repair: PASS
+
+- New `doctor.py`: `appinstall doctor [--json] [--app ID]` (read-only —
+  registry readability, journal classification via M4 recovery, storage
+  reserve, container-tool presence without starting containers, passive
+  FUSE facts, per-app launcher/manifest/icon/architecture/status checks
+  from the canonical identity records) and
+  `appinstall repair [--check|--dry-run|--apply --yes] [--app ID]`.
+- Repair is plan-first: guided findings are instructions only; the one
+  executable repair (regenerating a managed launcher from its recorded
+  original desktop text) runs solely on `--apply --yes` (or the GUI
+  confirm) and is verified by re-running doctor for that app.
+- GUI: the Diagnostics dialog gains Run Doctor / Repair Selected
+  (Doctor Plan) actions sharing the same engine; QML delegates to this
+  dialog as before. Launch wording unchanged (no success claimed without
+  evidence; `detached_or_exited_unverified` stands).
+- Tests: `tests/test_doctor.py` — genuine broken-launcher fixture repaired
+  and verified, dry-run purity, CLI JSON/exit codes, corrupt registry and
+  unknown app reporting. Local suite: 1126 tests OK (skipped=2).
 
 ## M6 — Format expansion: PENDING (mutating backends blocked until M4)
 
