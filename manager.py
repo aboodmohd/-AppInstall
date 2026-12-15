@@ -92,7 +92,11 @@ def icon_pixmap(app):
     QIcon = QtGui.QIcon
     icon = app.get('icon') or ''
     if icon and Path(icon).is_file():
-        return QPixmap(icon)
+        pixmap = QPixmap(icon)
+        if not pixmap.isNull():
+            return pixmap
+        # Malformed icon file: fall through to the themed/generic fallback
+        # instead of returning a null pixmap that renders as a hole.
     icon_name = app.get('icon_name') or ''
     qicon = QIcon()
     if icon_name:
@@ -356,7 +360,57 @@ def build_app_record(key, raw, source):
     description = _clean_description(raw.get('description') or '')
     status = raw.get('status') or STATUS_UNKNOWN
 
+    # Per-field authority fill: the resolved desktop entry supplies Name/Icon
+    # only where the registry record has none (never overriding package or
+    # registry values, and never inventing data that is not on disk).
+    desktop_values = {}
+    if desktop and Path(desktop).is_file():
+        try:
+            import package_meta as _meta
+            desktop_values = _meta.values(Path(desktop), 'Desktop Entry')
+        except Exception:
+            desktop_values = {}
+    if not raw.get('name') and not raw.get('application_name') and (desktop_values.get('Name') or desktop_values.get('name')):
+        name = desktop_values.get('Name') or desktop_values.get('name')
+    if not icon and not icon_name and (desktop_values.get('Icon') or desktop_values.get('icon')):
+        _dicon = desktop_values.get('Icon') or desktop_values.get('icon')
+        if '/' in _dicon or _dicon.lower().endswith(('.png', '.svg', '.xpm', '.webp')):
+            icon = _dicon
+        else:
+            icon_name = _dicon
+    if not description and (desktop_values.get('Comment') or desktop_values.get('comment')):
+        description = _clean_description(desktop_values.get('Comment') or desktop_values.get('comment'))
+
+    architecture = raw.get('architecture') or raw.get('arch') or ''
+    if fmt == 'flatpak':
+        component_id = raw.get('appid') or (key.rsplit(':', 1)[-1] if key.startswith('flatpak:') else '')
+        owner = 'flatpak'
+        update_source = raw.get('update_source') or 'flatpak-remote'
+    elif fmt in ('deb', 'rpm'):
+        component_id = raw.get('name') or key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or raw.get('image') or 'container'
+    elif fmt == 'appimage':
+        component_id = Path(manifest).stem if manifest else key.rsplit(':', 1)[-1]
+        owner = 'appinstall-managed'
+        update_source = raw.get('update_source') or raw.get('source') or ''
+    else:
+        component_id = key.rsplit(':', 1)[-1]
+        owner = raw.get('owner') or ''
+        update_source = raw.get('update_source') or ''
+    location = target or manifest or desktop or ''
+    install_date = raw.get('install_date') or raw.get('installed_at') or raw.get('installed') or 'unknown'
+
     problems = []
+    icon_valid = None
+    if icon and Path(icon).is_file() and Path(icon).suffix.lower() in ('.png', '.webp', '.svg', '.xpm'):
+        try:
+            import catalog_artwork as _artwork
+            icon_valid = _artwork.valid_icon_file(Path(icon))
+        except Exception:
+            icon_valid = None
+        if icon_valid is False:
+            problems.append('invalid icon')
     # Validate backing installation without side effects.
     if fmt == 'appimage':
         if manifest and not Path(manifest).is_file():
@@ -410,7 +464,14 @@ def build_app_record(key, raw, source):
         'manifest': manifest,
         'target': target,
         'description': description,
-        'install_date': 'unknown',
+        'install_date': install_date,
+        'architecture': architecture,
+        'component_id': component_id,
+        'scope': 'user',
+        'owner': owner,
+        'update_source': update_source,
+        'location': location,
+        'icon_valid': icon_valid,
         'package_id': key,
         'last_launch': last,
         'last_error': _launch_error(key),
@@ -481,15 +542,23 @@ def load_inventory():
     container_records = _read_registry_cached(container_registry_path()) or {}
     if not isinstance(container_records, dict):
         container_records = {}
-    for key, raw in container_records.items():
-        if not isinstance(key, str) or not isinstance(raw, dict):
-            continue
-        apps.append(build_app_record(key, raw, 'container-registry'))
-        seen_keys.add(key)
-
     launch_records = _read_registry_cached(launch_registry_path()) or {}
     if not isinstance(launch_records, dict):
         launch_records = {}
+    for key, raw in container_records.items():
+        if not isinstance(key, str) or not isinstance(raw, dict):
+            continue
+        # Per-field merge: the container record is authoritative for package
+        # fields, launch-monitor-only fields (desktop hash, history extras)
+        # fill the gaps instead of being silently dropped.
+        merged = dict(raw)
+        launch_raw = launch_records.get(key)
+        if isinstance(launch_raw, dict):
+            for field, value in launch_raw.items():
+                merged.setdefault(field, value)
+        apps.append(build_app_record(key, merged, 'container-registry'))
+        seen_keys.add(key)
+
     for key, raw in launch_records.items():
         if not isinstance(key, str) or not isinstance(raw, dict):
             continue

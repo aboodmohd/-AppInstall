@@ -183,7 +183,8 @@ def inspect_package(file):
         cache = state_dir()/'previews'; cache.mkdir(parents=True,exist_ok=True)
         icon = cache/(info['sha256']+Path(icons[0]).suffix)
         imagebytes = archive(payload,'-xOf',icons[0])
-        if len(imagebytes) < 8*1024*1024:
+        import catalog_artwork
+        if len(imagebytes) < 8*1024*1024 and catalog_artwork.valid_icon_bytes(imagebytes):
             if icon.is_symlink():
                 pass  # never follow a planted link in the shared cache
             elif not icon.exists():

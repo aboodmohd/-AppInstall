@@ -300,6 +300,10 @@ def _install(source, destination, fallback=False):
                 suffix = resolved.suffix.lower()
                 if suffix not in ('.png', '.svg', '.xpm'):
                     continue
+                # Never publish unvalidated icon bytes from an untrusted image.
+                import catalog_artwork
+                if not catalog_artwork.valid_icon_file(resolved):
+                    continue
                 installed_icon = generation/('icon' + suffix)
                 shutil.copyfile(resolved, installed_icon)
                 icon = str(installed_icon)

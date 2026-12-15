@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import hashlib
 import io
@@ -131,11 +132,11 @@ class ContainerTests(unittest.TestCase):
         payload=deb(); info=self.inspect(payload); self.assertEqual(info['name'],'example'); self.assertEqual(info['dependencies'],'libc6')
         self.assertEqual(Path(info['file']).read_bytes(),payload); self.assertIn('spaces',info['source'])
     def test_deb_icon(self):
-        info=self.inspect(deb(files={'./usr/share/pixmaps/example.png':b'icon'})); self.assertEqual(Path(info['icon']).read_bytes(),b'icon')
+        info=self.inspect(deb(files={'./usr/share/pixmaps/example.png':base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg==')})); self.assertEqual(Path(info['icon']).read_bytes(),base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg=='))
     def test_deb_icon_cache_reuses_cached_preview(self):
-        payload=deb(files={'./usr/share/pixmaps/example.png':b'icon'})
+        payload=deb(files={'./usr/share/pixmaps/example.png':base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg==')})
         first=self.inspect(payload,'cached.deb')
-        self.assertEqual(Path(first['icon']).read_bytes(),b'icon')
+        self.assertEqual(Path(first['icon']).read_bytes(),base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg=='))
         second=self.inspect(payload,'cached.deb')
         self.assertEqual(second['icon'],first['icon'])
 

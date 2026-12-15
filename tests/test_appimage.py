@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import contextlib
 import errno
@@ -129,7 +130,7 @@ class AppImageTests(unittest.TestCase):
                 appdir.mkdir()
                 (appdir/'AppRun').write_text('#!/bin/sh\n')
                 (appdir/'AppRun').chmod(0o755)
-                (appdir/'icon.png').write_bytes(b'icon')
+                (appdir/'icon.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg=='))
                 (appdir/'app.desktop').write_text('[Desktop Entry]\nType=Application\nName=Example App\nExec=AppRun --example %U\nCategories=Entertainment;\nIcon=icon\n')
                 return subprocess.CompletedProcess(argv,0,b'')
             passive = {'unsquashfs':'/usr/bin/unsquashfs'}
@@ -140,7 +141,7 @@ class AppImageTests(unittest.TestCase):
                 info = json.loads(Path(meta['X-AppInstall-Manifest']).read_text())
                 self.assertEqual(info['args'],['--example'])
                 self.assertEqual(meta['Categories'],'AudioVideo;')
-                self.assertEqual(Path(meta['Icon']).read_bytes(),b'icon')
+                self.assertEqual(Path(meta['Icon']).read_bytes(),base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPQnXmGJMQwqmFUw/DVAAAYGZIQKxM24wAAAABJRU5ErkJggg=='))
                 self.assertEqual(themed_icon.read_bytes(),
                                  b'existing user-owned themed icon')
                 self.assertTrue(source.exists())

@@ -294,6 +294,36 @@ def _inspect_appimage(path, preview):
                     result['icon_name'] = values.get('Icon', '')
                     result['comment'] = values.get('Comment', '')
                     result['desktop_exec'] = values.get('Exec', '')
+                    # Persist a validated copy of the preview icon so callers
+                    # (installation preview) keep showing the real icon after
+                    # the scratch extraction is gone.
+                    icon_name = values.get('Icon', '')
+                    candidates = [extracted / '.DirIcon']
+                    if icon_name:
+                        candidates += list(extracted.rglob(Path(icon_name).name + '.*'))
+                    import catalog_artwork
+                    for candidate in candidates:
+                        try:
+                            resolved = candidate.resolve(strict=True)
+                        except OSError:
+                            continue
+                        if not resolved.is_relative_to(extracted.resolve()):
+                            continue
+                        if resolved.suffix.lower() not in ('.png', '.svg', '.webp', '.xpm'):
+                            continue
+                        if not catalog_artwork.valid_icon_file(resolved):
+                            continue
+                        cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) \
+                            / 'appinstall' / 'preview-icons'
+                        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                        stored = cache / (digest + resolved.suffix.lower())
+                        if not stored.exists():
+                            tmp = stored.with_suffix(stored.suffix + '.tmp')
+                            tmp.write_bytes(resolved.read_bytes())
+                            os.replace(tmp, stored)
+                        result['icon'] = str(stored)
+                        break
                     break
     return result
 

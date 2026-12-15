@@ -132,6 +132,45 @@ def _decode_valid(data):
         return False
 
 
+def valid_icon_bytes(data):
+    """Validate PNG/WebP by full decode, SVG by bounded structural checks
+    (no scripts/event handlers), XPM by header. Used for icons extracted
+    from installed packages, which are local files — unlike remote catalog
+    artwork, SVG is acceptable here because it never comes from the network
+    fetch path and Qt/Vent renders it without scripting."""
+    import re as _re
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 8 * 1024 * 1024:
+        return False
+    if _format(bytes(data)):
+        return _decode_valid(bytes(data))
+    head = bytes(data[:4096]).decode(errors='replace').lstrip()
+    if head.startswith('/* XPM */'):
+        return len(data) <= 2 * 1024 * 1024
+    text = bytes(data).decode(errors='replace')
+    lowered = text.lower()
+    if '<svg' not in lowered:
+        return False
+    if '<script' in lowered or 'javascript:' in lowered:
+        return False
+    if _re.search(r'\son[a-z]+\s*=', lowered):
+        return False
+    return True
+
+
+def valid_icon_file(path):
+    """True when a local icon file exists, is a regular non-symlink file,
+    and its contents validate. Unreadable files are simply invalid."""
+    path = Path(path)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        if path.stat().st_size > 8 * 1024 * 1024:
+            return False
+        return valid_icon_bytes(path.read_bytes())
+    except OSError:
+        return False
+
+
 def _load(path):
     """Cached files are fully decode-validated before they are returned."""
     if not path.is_file() or path.is_symlink():
