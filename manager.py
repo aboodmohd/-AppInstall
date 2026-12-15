@@ -249,14 +249,37 @@ PACKAGE_MIMES = {
 }
 
 
+_KIND_MIMES = {
+    'deb': PACKAGE_MIMES['.deb'],
+    'rpm': PACKAGE_MIMES['.rpm'],
+    'appimage': PACKAGE_MIMES['.appimage'],
+    'flatpak': PACKAGE_MIMES['.flatpak'],
+    'flatpakref': PACKAGE_MIMES['.flatpakref'],
+    'flatpakrepo': PACKAGE_MIMES['.flatpakrepo'],
+}
+
+
 def classify_package(path):
-    """Desktop-listed MIME type for a dropped package file, or None."""
+    """Desktop-listed MIME type for a dropped package file, or None.
+
+    Content wins when the file is recognized (a misnamed download routes to
+    its real backend); unrecognized content keeps the historical extension
+    mapping so the backend's own internal validation remains the gatekeeper.
+    """
     target = Path(path)
     try:
         if not target.is_file():
             return None
     except OSError:
         return None
+    try:
+        import install_engine
+        detected = install_engine.detect(target)
+        mime = _KIND_MIMES.get(detected['kind'])
+        if mime:
+            return mime
+    except Exception:
+        pass
     return PACKAGE_MIMES.get(target.suffix.lower())
 
 

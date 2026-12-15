@@ -69,6 +69,12 @@ class PackageMimeTests(unittest.TestCase):
             target.write_bytes(b'x')
             self.assertIsNotNone(manager.classify_package(target), name)
 
+    def test_classify_content_wins_over_misleading_extension(self):
+        misleading = self.root / 'download.deb'
+        misleading.write_bytes(b'\xed\xab\xee\xdb' + b'\x00' * 100)
+        self.assertEqual(manager.classify_package(misleading),
+                         manager.PACKAGE_MIMES['.rpm'])
+
     def test_classify_rejects_unknown_types(self):
         text = self.root / 'notes.txt'
         text.write_text('hello')

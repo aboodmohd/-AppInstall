@@ -1,0 +1,46 @@
+name: PyQt6 fallback probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - v2.0.0-development
+
+permissions:
+  contents: read
+
+jobs:
+  pyqt6:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    steps:
+      - name: Install PyQt6-only Qt stack (no PySide6)
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            python3-pyqt6 python3-pyqt6.qtquick python3-pyqt6.qtsvg \
+            qml6-module-qtquick qml6-module-qtquick-controls \
+            qml6-module-qtquick-layouts qml6-module-qtquick-templates \
+            qml6-module-qtquick-window qml6-module-qtqml-workerscript \
+            qt6-qpa-plugins fonts-noto-core
+          python3 -c "import PySide6" && exit 1 || echo "PySide6 absent as required"
+      - uses: actions/checkout@v5
+      - name: Import through qt_compat fallback and run QML smoke
+        env:
+          QT_QPA_PLATFORM: offscreen
+          XDG_DATA_HOME: /tmp/pyqt6-profile/data
+          XDG_STATE_HOME: /tmp/pyqt6-profile/state
+          XDG_CONFIG_HOME: /tmp/pyqt6-profile/config
+          XDG_CACHE_HOME: /tmp/pyqt6-profile/cache
+        run: |
+          mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, '.')
+          import qt_compat
+          assert 'PyQt6' in qt_compat.QtCore.__name__, qt_compat.QtCore.__name__
+          print('PASS qt_compat selected PyQt6:', qt_compat.QtCore.__name__)
+          PY
+          python3 manager_qml.py --smoke
