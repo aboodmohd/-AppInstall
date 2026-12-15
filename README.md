@@ -326,6 +326,16 @@ The Arch package can be built with `makepkg`. Package installation registers App
 - `.flatpak`: local bundle. Required runtimes may still need downloading.
 - `.flatpakref`: application reference; downloads the application and runtime as needed. Confirmation displays its repository and runtime source.
 - `.flatpakrepo`: adds a repository, rather than installing an application.
+- `.pkg.tar.zst` / `.pkg.tar.xz` (Arch packages): detected by `.PKGINFO`
+  listing and installed with `pacman -U` through the unified engine
+  (`python3 install_engine.py --install FILE`) on Arch-based systems;
+  never a partial upgrade.
+- Portable archives (`.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, `.zip`):
+  safely extracted into user space with a standalone launcher through the
+  unified engine; archive scripts are never executed, and traversal or
+  link members are refused.
+- `.snap`, `.run`, `.bin`: detection and read-only inspection only
+  (mutating support requires separate approval).
 
 Local integration is usually quick. Download speed, runtime size, extraction and dependency setup determine total installation time. Application compatibility still depends on the app and host system.
 
@@ -361,6 +371,11 @@ abood-appinstall --yes --install-url https://example.com/releases/application.Ap
 abood-appinstall --list
 abood-appinstall --remove NAME
 abood-appinstall --detect FILE
+abood-appinstall doctor [--json] [--app ID] [--storage]
+abood-appinstall repair [--check|--dry-run|--apply --yes] [--app ID]
+python3 install_engine.py --plan FILE
+python3 install_engine.py --install FILE
+python3 install_engine.py --update KEY NEWFILE
 ```
 
 `--yes` bypasses confirmation and disables the Open prompt. `--nolaunch` suppresses the Open prompt. `APPINSTALL_APPIMAGES` sets the default AppImage directory. Application menu and icon directories respect `XDG_DATA_HOME`; association settings respect `XDG_CONFIG_HOME`.

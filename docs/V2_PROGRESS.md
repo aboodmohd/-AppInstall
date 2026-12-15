@@ -273,4 +273,26 @@ Local suite at this commit: 1148 tests OK (skipped=2). New regression
 coverage in `tests/test_m9_hardening.py`, `tests/test_workers.py`,
 `tests/test_updates_storage.py`.
 
-## M10 — Final qualification and release preparation: PENDING
+M9 commit `b774d67`; hosted Arch lifecycle 49559973997 and PyQt6 probe
+49559974022 success at that commit (plus `tests.yml` at every prior
+milestone commit cited above).
+
+## M10 — Final qualification and release preparation: PASS (candidate ready)
+
+- Final benchmarks vs the frozen v1.10.4 baseline in
+  `docs/V2_RELEASE_CANDIDATE.md` with raw samples in
+  `docs/V2_M10_BENCHMARKS.json` (CLI 0.0056 s / 12,568 KiB PASS; idle CPU
+  0.1 % PASS; repeat inventory 1.23 ms; idle RSS 150,772 KiB and portable
+  347,171 B NOT MET — documented with the measured Qt baseline, not
+  forced; interactive readiness NOT TESTED).
+- Release docs: `CHANGELOG.md` 2.0.0 candidate section, README format/CLI
+  coverage (doctor/repair, Arch, portable, engine updates),
+  `docs/V2_RELEASE_CANDIDATE.md` (matrices, limitations, owner procedure).
+- Publication-gate scripts (`verify_owner_tag.py`,
+  `verify_release_assets.py`) made directly executable from the repo root
+  (no PYTHONPATH), verified by `--help` probes and the release test suite.
+- Hosted matrix at the candidate commit: recorded in the follow-up
+  docs-only commit on this branch (run IDs per workflow); code-identical
+  except documentation/benchmark evidence.
+- No signing, tagging, merging, or publishing performed. v2.0.0 is a
+  candidate for owner review and owner-operated publication only.

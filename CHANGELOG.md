@@ -1,5 +1,47 @@
 # AppInstall Changelog
 
+## 2.0.0 — Unified engine, recovery & diagnostics (candidate, not yet published)
+
+- Unified installation engine (`install_engine.py`): content-based detection
+  (magic bytes and archive listings, never extensions alone), passive
+  inspection, explained backend selection (native apt/dnf, container
+  DEB/RPM, AppImage FUSE/extracted, Flatpak --user, pacman, user-space
+  portable archives) and verified results — success is never reported
+  before the installation is proven.
+- New formats: Arch packages (`.pkg.tar.zst`/`.pkg.tar.xz` via `pacman -U`,
+  never a partial upgrade) and portable archives (`.tar.gz/.xz/.bz2/.zst`,
+  `.zip`) with traversal/link/size-safe extraction and standalone
+  launchers. Snap and `.run`/`.bin` remain inspection-only pending separate
+  approval.
+- Canonical application identity: stable component IDs, architecture,
+  scope, ownership and update-source fields with per-field registry merge
+  and desktop-entry authority fills; one validated icon policy for
+  PNG/WebP (full decode), SVG (XML-parsed, no scripts/external references)
+  and XPM, with deterministic generic fallback.
+- Recovery foundation: fsync-ordered publishes, read-only journal
+  discovery (`recovery.py`), and process-kill fault-injection coverage for
+  source transactions, AppImage publication and signed updates.
+- Diagnostics: `appinstall doctor [--json] [--app ID] [--storage]` is fully
+  read-only; `appinstall repair [--check|--dry-run|--apply --yes]` is
+  plan-first and verifies every applied repair. The Diagnostics dialog
+  exposes the same engine.
+- Downloads: resumable transfers (Range + verified partial sidecars),
+  partial retention on cancel, streaming storage-reserve enforcement, and
+  read-only storage usage reporting. Managed AppImage/portable updates
+  install-then-replace generations atomically by ordering.
+- Performance foundation: lazy catalog/backend imports, bounded worker
+  pools with deadlines/deduplication, hash-safe inventory caching and
+  disk-backed staging (repeat inventory load ~5x faster; idle CPU <1%).
+  Idle GUI RSS remains dominated by the Qt baseline (~150 MiB measured)
+  and the portable archive grew slightly with the new engine modules;
+  both are documented with measurements rather than forced.
+- Security audit (M9): two independent reviews; the critical bsdtar
+  option-injection flaw, desktop-entry injection, icon-validation bypass,
+  resume splicing and phantom-record defects found there are fixed with
+  regression tests. Signed-release verification is unchanged (pinned key,
+  verify-before-parse, anti-replay, rotation retirement).
+
+
 ## 1.10.4 — Signed Releases & Trust Recovery (published 2026-12-08)
 
 - Release manifests are GPG-signed and verified before parsing; artifacts are
