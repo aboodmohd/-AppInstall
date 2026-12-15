@@ -24,13 +24,18 @@ def build_package(directory, version):
     binary = stage / 'usr/bin/demoapp'
     binary.write_text(f'#!/bin/sh\necho demoapp-{version}\n')
     binary.chmod(0o755)
+    # Current makepkg .PKGINFO dialect: full version in pkgver, `size`
+    # (not installsize), epoch/builddate/packager lines pacman accepts.
     (stage / '.PKGINFO').write_text(
         'pkgname = demoapp\n'
-        f'pkgver = {version}\n'
-        'pkgrel = 1\n'
-        f'arch = {os.uname().machine}\n'
-        'installsize = 1024\n'
-        'pkgdesc = Demo Arch package\n')
+        'pkgbase = demoapp\n'
+        f'pkgver = {version}-1\n'
+        'pkgdesc = Demo Arch package\n'
+        'url = https://example.invalid/demoapp\n'
+        'builddate = 0\n'
+        'packager = AppInstall CI\n'
+        'size = 1024\n'
+        f'arch = {os.uname().machine}\n')
     archive = directory / f'demoapp-{version}-1-{os.uname().machine}.pkg.tar.zst'
     # bsdtar creates the zstd-compressed package exactly like makepkg does.
     # Explicit member names (no leading ./): pacman requires .PKGINFO at the
@@ -60,14 +65,14 @@ def main():
         work = Path(tmp)
         first = build_package(work, '1.0')
         outcome = engine.install_file(first, confirmer=lambda planned: True)
-        assert outcome['version'] == '1.0', outcome
+        assert outcome['version'] == '1.0-1', outcome
         output = run(['/usr/bin/demoapp'])
         assert output == 'demoapp-1.0', output
         print('PASS install v1: demoapp-1.0 runs')
 
         second = build_package(work, '1.1')
         outcome = engine.install_file(second, confirmer=lambda planned: True)
-        assert outcome['version'] == '1.1', outcome
+        assert outcome['version'] == '1.1-1', outcome
         output = run(['/usr/bin/demoapp'])
         assert output == 'demoapp-1.1', output
         print('PASS update v1.1: demoapp-1.1 runs')

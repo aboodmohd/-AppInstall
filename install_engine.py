@@ -340,7 +340,13 @@ def _inspect_arch(path):
     total = sum(m['size'] or 0 for m in members)
     return {'kind': 'arch-package', 'name': fields['pkgname'][0],
             'package_id': fields['pkgname'][0],
-            'version': '-'.join(fields.get('pkgver', [''])) + (('-' + fields['pkgrel'][0]) if fields.get('pkgrel') else ''),
+            # makepkg writes the full version (pkgver-pkgrel) in current
+            # .PKGINFO files; older fixtures kept them separate. Combine
+            # only when pkgver does not already carry the release.
+            'version': (fields.get('pkgver', [''])[0]
+                        + (('-' + fields['pkgrel'][0])
+                           if fields.get('pkgrel') and not fields.get('pkgver', [''])[0].endswith('-' + fields['pkgrel'][0])
+                           else '')),
             'architecture': fields.get('arch', [''])[0],
             'description': fields.get('pkgdesc', [''])[0],
             'dependencies': ', '.join(fields.get('depend', [])),
@@ -847,6 +853,72 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
     raise RuntimeError(f'Unhandled installation backend for {kind}')
 
 
+def update_managed(key, new_path):
+    """Replace a managed AppImage/portable app with a newer package file.
+
+    Transaction order is install-first: the new generation is installed and
+    verified while the old one is untouched. Only then is the old
+    generation/manifest/launcher removed (with the same ownership and
+    confinement checks as uninstall). If removal of the old copy fails, the
+    new version stays active and the outcome reports it instead of rolling
+    back a working update. User data outside the generation is never touched.
+    """
+    import launch_monitor
+    spec = launch_monitor.registry().get(key)
+    if not spec:
+        raise RuntimeError(f'No managed application with key {key}')
+    fmt = spec.get('format')
+    warnings = []
+    extract = False
+    old_generation = None
+    old_manifest = None
+    if fmt == 'appimage':
+        old_manifest = Path(spec.get('manifest', ''))
+        info = json.loads(old_manifest.read_text()) if old_manifest.is_file() else {}
+        old_generation = Path(info.get('generation', ''))
+        extract = bool(info.get('fallback'))
+    elif fmt == 'portable-archive':
+        old_generation = Path(spec.get('generation', ''))
+    else:
+        raise RuntimeError(f'Managed file updates are not supported for {fmt} applications; '
+                           'use the backend update path (Flatpak/native/container).')
+    outcome = install_file(new_path, extract=extract,
+                           confirmer=lambda planned: True)
+    previous_removed = True
+    try:
+        if fmt == 'appimage':
+            root = _default_appimage_dir().resolve()
+            if old_generation.is_dir() and not old_generation.is_symlink() \
+                    and old_generation.resolve().parent == root \
+                    and old_generation.name.startswith('.appinstall-'):
+                shutil.rmtree(old_generation)
+            else:
+                previous_removed = False
+                warnings.append('Previous AppImage generation was not confined to the managed '
+                                'directory and was left in place.')
+            if old_manifest.is_file():
+                old_manifest.unlink(missing_ok=True)
+        else:
+            base = _portable_destination_default().resolve()
+            if old_generation.is_dir() and not old_generation.is_symlink() \
+                    and base in old_generation.resolve().parents:
+                shutil.rmtree(old_generation)
+            else:
+                previous_removed = False
+                warnings.append('Previous portable generation was not confined to the managed '
+                                'directory and was left in place.')
+        old_desktop = Path(spec.get('desktop', ''))
+        if old_desktop.is_file() and not old_desktop.is_symlink() \
+                and hashlib.sha256(old_desktop.read_bytes()).hexdigest() == spec.get('desktop_hash'):
+            old_desktop.unlink(missing_ok=True)
+        launch_monitor.update_registry(key, None)
+    except Exception as error:
+        previous_removed = False
+        warnings.append(f'Previous generation cleanup incomplete: {error}')
+    return {**outcome, 'replaces': key, 'previous_removed': previous_removed,
+            'warnings': warnings}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     extract = '--extract' in argv
@@ -854,6 +926,16 @@ def main(argv=None):
     yes = '--yes' in argv
     flags = {'--extract', '--preview', '--yes'}
     args = [a for a in argv if a not in flags]
+    if args and args[0] == '--update':
+        if len(args) != 3:
+            print('usage: install_engine.py --update KEY NEW_FILE', file=sys.stderr)
+            return 2
+        try:
+            print(json.dumps(update_managed(args[1], args[2]), indent=2, default=str))
+        except Exception as error:
+            print(f'install_engine: {error}', file=sys.stderr)
+            return 1
+        return 0
     if len(args) != 2 or args[0] not in ('--detect', '--inspect', '--plan', '--install'):
         print(__doc__, file=sys.stderr)
         return 2
