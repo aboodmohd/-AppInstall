@@ -2,8 +2,10 @@
 """Read-only diagnostics (``appinstall doctor``) and plan-first repair
 (``appinstall repair``). M5.
 
-Doctor never mutates: it does not start containers, delete locks, touch
-registries, or prune anything. Repair first publishes a plan
+Doctor never mutates application state: it does not start containers,
+delete locks, touch registries, or prune anything. (Reading launch history
+may create the empty ~/.local/state/appinstall directory on a fresh
+profile; no files are written into it by doctor.) Repair first publishes a plan
 (``--check``/``--dry-run``); only ``repair --apply --yes`` executes the
 executable repairs (currently: regenerating a managed launcher from its
 recorded original desktop text, via the existing diagnostics_core path),
@@ -125,10 +127,20 @@ def _app_checks(checks, record):
                  app=key, repair=_guided('Install the build for this architecture instead.'))
     for problem in problems:
         if problem == 'launcher missing':
-            repair = (_executable('repair-launcher')
-                      if raw.get('original_text') and record.get('desktop')
-                      else _guided('Reinstall the application, or use Application Diagnostics '
-                                   'to re-export its launcher.'))
+            payload_missing = any(p in problems for p in
+                                  ('application file missing', 'manifest missing'))
+            if payload_missing:
+                repair = _guided('The application payload is also missing; reinstall it first. '
+                                 'Regenerating a launcher alone would point at nothing.')
+            elif record['format'] in ('deb', 'rpm'):
+                repair = _guided('Container launcher repair re-exports through the container '
+                                 'engine (which may resume a pending export or start the '
+                                 'container); use Application Diagnostics so that is explicit.')
+            elif raw.get('original_text') and record.get('desktop'):
+                repair = _executable('repair-launcher')
+            else:
+                repair = _guided('Reinstall the application, or use Application Diagnostics '
+                                 'to re-export its launcher.')
             _finding(checks, 'launcher', 'app', 'fail',
                      'The managed desktop launcher is missing.', app=key, repair=repair)
         elif problem == 'invalid icon':
@@ -168,16 +180,24 @@ def _app_checks(checks, record):
 
 def run_doctor(app_id=None, include_storage=False):
     """Read-only health report. Never starts containers or mutates state."""
-    import manager
     checks = []
-    _registry_checks(checks)
-    _journal_checks(checks)
+
+    def section(label, fn):
+        try:
+            fn()
+        except Exception as error:  # a broken section degrades to a finding, never a crash
+            _finding(checks, label, 'system', 'unknown',
+                     f'{label} check unavailable: {error.__class__.__name__}.')
+
+    section('registry', lambda: _registry_checks(checks))
+    section('journals', lambda: _journal_checks(checks))
+    inventory = []
     try:
+        import manager
         inventory = manager.load_inventory()
     except Exception as error:
         _finding(checks, 'inventory', 'system', 'fail',
                  f'Inventory could not be built: {error.__class__.__name__}.')
-        inventory = []
     if app_id:
         matched = [a for a in inventory
                    if a['key'] == app_id or a.get('component_id') == app_id]
@@ -185,14 +205,14 @@ def run_doctor(app_id=None, include_storage=False):
             _finding(checks, 'app-found', 'app', 'fail',
                      f'No managed application matches {app_id!r}.', app=app_id)
         inventory = matched
-    _environment_checks(checks, inventory)
+    section('environment', lambda: _environment_checks(checks, inventory))
     for record in inventory:
-        _app_checks(checks, record)
+        section('app-checks', lambda record=record: _app_checks(checks, record))
     summary = {'pass': 0, 'warn': 0, 'fail': 0, 'unknown': 0}
     for check in checks:
         summary[check['status']] = summary.get(check['status'], 0) + 1
     report = {'schema': 1, 'scope': app_id or 'all', 'apps_checked': len(inventory),
-              'checks': checks, 'summary': summary, 'healthy': summary['fail'] == 0}
+              'checks': checks, 'summary': summary, 'healthy': summary['fail'] == 0 and summary['unknown'] == 0}
     if include_storage:
         import staging as _staging
         report['storage'] = _staging.usage_report()
@@ -235,7 +255,7 @@ def apply_repairs(report):
             continue
         follow = run_doctor(item['app'])
         still_failing = any(c['app'] == item['app'] and c['status'] == 'fail'
-                            and c['id'] == item['check'] for c in follow['checks'])
+                            for c in follow['checks'])
         results.append({**item, 'status': 'failed' if still_failing else 'repaired'})
     return results
 
@@ -297,7 +317,7 @@ def main(argv=None):
             _print_human(report, plan)
             for result in results:
                 print(f"  {result['app']}: {result['status']}")
-        return 0 if all(r['status'] in ('repaired', 'guided-not-applied') for r in results) else 1
+        return 0 if all(r['status'] == 'repaired' for r in results) else 1
     if args.json:
         print(json.dumps({'report': report, 'plan': plan}, indent=2))
     else:

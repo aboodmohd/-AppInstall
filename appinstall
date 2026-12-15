@@ -178,7 +178,7 @@ detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|deb|rpm
   engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
   [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
   if [ -f "$engine" ]; then
-    kind=$(python3 "$engine" --detect "$f" 2>/dev/null | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
+    kind=$(timeout 15 python3 "$engine" --detect "$f" 2>/dev/null | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
     if [ -n "$kind" ]; then echo "$kind"; return; fi
   fi
   ext=$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')
@@ -531,6 +531,13 @@ install_one() { # file
   t=$(detect_type "$f")
   case "$t" in deb|rpm) install_native "$f"; return $? ;; esac
   [ "$t" != unknown ] || { error_dialog "Unsupported file: $f"; return 1; }
+  # Newer engine kinds are rejected here, before any confirmation dialog,
+  # with an accurate message (the desktop dispatcher handles the six
+  # formats below; Arch/portable go through install_engine in a terminal).
+  case "$t" in
+    appimage|flatpak|flatpakref|flatpakrepo) ;;
+    *) error_dialog "This file type ($t) is not handled by the double-click installer yet.\nSupported: .deb .rpm .flatpak .flatpakref .flatpakrepo .AppImage\nIn a terminal: python3 install_engine.py --plan \"$f\""; return 1 ;;
+  esac
   local details=""
   case "$t" in
     flatpakref|flatpakrepo) details="Source: $(desktop_key "$f" Url)

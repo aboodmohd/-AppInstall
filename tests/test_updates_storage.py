@@ -108,6 +108,28 @@ class ResumeTests(unittest.TestCase):
             with self.assertRaises(u.DownloadError):
                 self._download(response, resume_from=partial)
 
+    def test_spliced_oversized_body_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / 'partial.bin'
+            partial.write_bytes(self.DATA[:1000])
+            # Declares bytes 1000-1999/2000 but sends far more: must refuse.
+            response = FakeResponse([self.DATA[1000:] * 4], status=206,
+                                    content_range=f"bytes 1000-{len(self.DATA)-1}/{len(self.DATA)}",
+                                    content_length=len(self.DATA[1000:]) * 4)
+            with self.assertRaises(u.DownloadError):
+                self._download(response, resume_from=partial)
+
+    def test_sidecar_mismatch_is_refused_before_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / 'partial.bin'
+            partial.write_bytes(self.DATA[:1000])
+            u._write_resume_sidecar(partial, "https://example.com/other.flatpak", None, len(self.DATA))
+            response = FakeResponse([self.DATA[1000:]], status=206,
+                                    content_range=f"bytes 1000-{len(self.DATA)-1}/{len(self.DATA)}",
+                                    content_length=len(self.DATA[1000:]))
+            with self.assertRaises(u.DownloadError):
+                self._download(response, resume_from=partial)
+
     def test_keep_partial_preserves_cancelled_download_for_resume(self):
         cancel = threading.Event()
         with tempfile.TemporaryDirectory() as tmp:

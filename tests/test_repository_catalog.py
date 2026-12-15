@@ -209,6 +209,9 @@ class RepositoryIconTests(unittest.TestCase):
                 '</body></html>').encode()
 
         class Response:
+            def __init__(self):
+                self._pos = 0
+
             def __enter__(self):
                 return self
 
@@ -219,7 +222,10 @@ class RepositoryIconTests(unittest.TestCase):
                 return "https://appstream.debian.org/trixie/main/metainfo/gimp.html"
 
             def read(self, count):
-                return html[:count]
+                # Stateful like a real HTTPResponse: each read advances.
+                chunk = html[self._pos:self._pos + count]
+                self._pos += len(chunk)
+                return chunk
 
         with patch.object(catalog.urllib.request, "build_opener") as opener:
             opener.return_value.open.return_value = Response()
@@ -259,11 +265,12 @@ class RepositoryIconTests(unittest.TestCase):
             {"appId": "gimp"}, {"appId": "gimp-data"},
             {"appId": "libgimp-3.0-0"}, {"appId": "gimp"},
         ]
-        with patch.object(catalog, "_debian_appstream_icon",
-                          side_effect=lambda name: self.ICON if name == "gimp" else "") as icon:
+        with patch.object(catalog, "_debian_appstream_icon_fetch",
+                          side_effect=lambda name, deadline: self.ICON if name == "gimp" else "") as icon:
             mapped = catalog.icons_for_results(rows)
         self.assertEqual(mapped, {"gimp": self.ICON})
-        icon.assert_called_once_with("gimp")
+        icon.assert_called_once()
+        self.assertEqual(icon.call_args.args[0], "gimp")
 
     def test_metadata_failure_only_affects_icons_not_search(self):
         class Oversize:

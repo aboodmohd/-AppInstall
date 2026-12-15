@@ -128,6 +128,9 @@ def _launcher_exists(record, key=None):
     return False
 
 
+_flatpak_list_cache = {}
+
+
 def _flatpak_installed(appid):
     """Return True/False for a confirmed inventory result, None on failure.
 
@@ -137,23 +140,33 @@ def _flatpak_installed(appid):
     """
     if not appid:
         return None
-    try:
-        result = subprocess.run(
-            ['flatpak', 'list', '--app', '--columns=application'],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode != 0:
+    # One `flatpak list` per few seconds per environment, not per app per
+    # load (a hung CLI previously multiplied by inventory size).
+    cache_key = (os.environ.get('XDG_DATA_HOME', ''), os.environ.get('HOME', ''))
+    now = time.monotonic()
+    cached = _flatpak_list_cache.get('value')
+    if cached is not None and cached[0] == cache_key and now - cached[1] < 5:
+        installed, warned = cached[2], cached[3]
+    else:
+        try:
+            result = subprocess.run(
+                ['flatpak', 'list', '--app', '--columns=application'],
+                capture_output=True, text=True, timeout=10
+            )
+            if result.returncode != 0:
+                return None
+            installed = {line.strip() for line in result.stdout.splitlines()}
+            warned = bool(result.stderr.strip())
+        except Exception:
+            # Missing CLI, timeouts, access/decoding errors and unexpected
+            # query failures are unknown, never evidence of absence.
             return None
-        installed = {line.strip() for line in result.stdout.splitlines()}
-        if appid in installed:
-            return True
-        # A warning may indicate a partially readable inventory. It cannot
-        # establish absence, even if the command returned success.
-        return None if result.stderr.strip() else False
-    except Exception:
-        # Missing CLI, timeouts, access/decoding errors and unexpected query
-        # failures are unknown, never evidence that an application is absent.
-        return None
+        _flatpak_list_cache['value'] = (cache_key, now, installed, warned)
+    if appid in installed:
+        return True
+    # A warning may indicate a partially readable inventory. It cannot
+    # establish absence, even if the command returned success.
+    return None if warned else False
 
 
 def _appimage_target(raw):
@@ -535,30 +548,47 @@ _CACHE_LIMIT = 128
 
 
 def _read_registry_cached(path):
-    """Parsed registry JSON keyed by full file identity. Parsed documents
-    only: application records are rebuilt on every load_inventory call, so a
-    cache hit can never authorize a mutation.
+    """Parsed registry JSON from a single file snapshot.
 
-    The file is read once and the identity is derived from that exact
-    snapshot, so a concurrent replacement cannot be cached under the old
-    file's identity."""
-    identity = _file_identity(path)
-    if identity is None:
-        _registry_cache.pop(path, None)
-        return _read_json(path)
-    cached = _registry_cache.get(path)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
-    value = _read_json(path)
-    # Re-derive identity after the read; only cache when the file did not
-    # change underneath us (same content hash in both identities).
-    after = _file_identity(path)
-    if after is None or after[-1] != identity[-1]:
+    The file is opened once, fstat'd, read, and fstat'd again; the cache
+    key is derived from that exact snapshot (dev, inode, mtime_ns, size,
+    content SHA-256) and the parsed value comes from the same bytes — a
+    concurrent replacement can never be cached under another read's
+    identity. Returns are isolated from the cache by deepcopy so callers
+    mutating nested record data cannot poison later loads."""
+    import copy as _copy
+    import hashlib as _hashlib
+    path = Path(path)
+    for _attempt in range(2):
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        except OSError:
+            try:
+                _registry_cache.pop(path, None)
+            except Exception:
+                pass
+            return _read_json(path)
+        with os.fdopen(fd, 'rb') as handle:
+            before = os.fstat(handle.fileno())
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+        identity_before = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size)
+        identity_after = (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size)
+        if identity_before != identity_after:
+            continue  # changed mid-read; retry on a fresh snapshot
+        identity = identity_after + (_hashlib.sha256(data).hexdigest(),)
+        cached = _registry_cache.get(path)
+        if cached is not None and cached[0] == identity:
+            return _copy.deepcopy(cached[1])
+        try:
+            value = json.loads(data.decode())
+        except ValueError:
+            value = None
+        if len(_registry_cache) >= _CACHE_LIMIT:
+            _registry_cache.clear()
+        _registry_cache[path] = (identity, _copy.deepcopy(value))
         return value
-    if len(_registry_cache) >= _CACHE_LIMIT:
-        _registry_cache.clear()
-    _registry_cache[path] = (after, value)
-    return value
+    return _read_json(path)
 
 
 def load_inventory():
@@ -775,8 +805,13 @@ def open_app(app):
 def repair_launcher(app):
     if app['format'] in ('deb', 'rpm'):
         return core.repair_launcher(app['key'])
-    if app['format'] in ('appimage', 'flatpak'):
-        monitor.rewrite_launcher(app['raw'])
+    if app['format'] in ('appimage', 'flatpak', 'portable-archive'):
+        # Re-read the record fresh: inventory snapshots may be cached and
+        # rewrite_launcher mutates its spec before persisting it.
+        fresh = monitor.registry().get(app['key'])
+        if not fresh:
+            raise RuntimeError('Launcher record is no longer registered; refresh and retry.')
+        monitor.rewrite_launcher(fresh)
         return 'The managed launcher was recreated.'
     raise RuntimeError('Launcher repair is not supported for '+app['format']+' applications.')
 
@@ -1823,7 +1858,7 @@ class ManagerWindow(QMainWindow):
         self.list.clear()
         self.cards.clear()
         self.empty.hide()
-        self.loader = InventoryLoader()
+        self.loader = InventoryLoader(self)
         self.loader.done.connect(self._loaded)
         self.loader.failed.connect(self._load_failed)
         self.loader.finished.connect(self._refresh_if_changed_during_load)
@@ -2233,6 +2268,12 @@ class ManagerWindow(QMainWindow):
         message.exec()
 
     def closeEvent(self, event):
+        loader = getattr(self, 'loader', None)
+        if loader is not None and loader.isRunning():
+            loader.requestInterruption()
+            if not loader.wait(3000):
+                event.ignore()
+                return
         if self.batch_dialog is not None and self.batch_dialog.process is not None:
             self.batch_dialog.reject()
             event.ignore()

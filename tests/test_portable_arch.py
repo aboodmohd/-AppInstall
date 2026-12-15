@@ -175,7 +175,8 @@ class ArchWiringTests(unittest.TestCase):
         upgrade = calls[0]
         self.assertIn('-U', upgrade)
         self.assertIn('--noconfirm', upgrade)
-        self.assertTrue(str(archive) in upgrade)
+        self.assertTrue(any(a.endswith('/package') for a in upgrade))
+        self.assertNotIn(str(archive), upgrade)  # hash-verified staged copy only
         self.assertNotIn('-Syu', upgrade)
         self.assertNotIn('-S', upgrade)
 

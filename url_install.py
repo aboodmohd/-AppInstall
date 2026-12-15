@@ -42,6 +42,7 @@ import errno
 import functools
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -393,6 +394,38 @@ def remove_download_dir(path):
         _remove_tree(directory)
 
 
+def _resume_sidecar_path(partial):
+    return Path(str(partial) + ".appinstall-resume.json")
+
+
+def _write_resume_sidecar(target, url, headers, total_size):
+    """Bind a kept partial to its origin so a later resume can verify it."""
+    target = Path(target)
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(target, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+    except OSError:
+        return
+    def header(name):
+        try:
+            return headers.get(name) if headers is not None else None
+        except Exception:
+            return None
+    payload = {"url": url, "etag": header("ETag"), "last_modified": header("Last-Modified"),
+               "total_size": total_size, "size": size, "sha256": digest.hexdigest()}
+    sidecar = _resume_sidecar_path(target)
+    tmp = sidecar.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(payload))
+        os.replace(tmp, sidecar)
+    except OSError:
+        pass
+
+
 def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                  cancel=None, progress=None, temp_root=None, ssl_context=None,
                  resume_from=None, keep_partial=False):
@@ -426,13 +459,49 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
     request = Request(url, headers={"User-Agent": USER_AGENT})
     resume_size = 0
     resume_path = Path(resume_from) if resume_from else None
-    if resume_path is not None and resume_path.is_file() and not resume_path.is_symlink():
-        resume_size = resume_path.stat().st_size
-        if resume_size and (max_size is None or resume_size <= max_size):
-            request.add_header("Range", f"bytes={resume_size}-")
-        else:
+    resume_fd = None
+    if resume_path is not None:
+        # Open once with O_NOFOLLOW and fstat that descriptor: the Range
+        # offset, the prefix hash and the seed copy all describe the same
+        # file object, never a re-stat'd path.
+        try:
+            resume_fd = os.open(resume_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            resume_fd = None
+            resume_path = None
+    if resume_fd is not None:
+        resume_size = os.fstat(resume_fd).st_size
+        if not resume_size or (max_size is not None and resume_size > max_size):
+            os.close(resume_fd)
+            resume_fd = None
             resume_size = 0
             resume_path = None
+        else:
+            prefix_digest = hashlib.sha256()
+            offset = 0
+            while offset < resume_size:
+                block = os.pread(resume_fd, min(1024 * 1024, resume_size - offset), offset)
+                if not block:
+                    break
+                prefix_digest.update(block)
+                offset += len(block)
+            if offset != resume_size:
+                os.close(resume_fd)
+                raise DownloadError("Partial download changed size while being verified. Retry the download.")
+            sidecar = _resume_sidecar_path(resume_path)
+            if sidecar.is_file():
+                try:
+                    meta = json.loads(sidecar.read_text())
+                except (OSError, ValueError):
+                    meta = {}
+                if meta.get("url") != url or meta.get("size") != resume_size \
+                        or meta.get("sha256") != prefix_digest.hexdigest():
+                    os.close(resume_fd)
+                    raise DownloadError("Partial download does not match its recorded origin. "
+                                        "Discard it and retry the download.")
+                if meta.get("etag"):
+                    request.add_header("If-Range", meta["etag"])
+            request.add_header("Range", f"bytes={resume_size}-")
 
     try:
         response = opener.open(request, timeout=CONNECT_TIMEOUT)
@@ -472,16 +541,27 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         if resume_size:
             if status == 206:
                 content_range = response.headers.get("Content-Range", "") or ""
-                match = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
-                if not match or int(match.group(1)) != resume_size:
-                    raise DownloadError("Server resume offset does not match the partial file. Retry the download.")
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range)
+                if not match:
+                    raise DownloadError("Server sent a malformed Content-Range for the resumed download.")
+                range_start, range_end = int(match.group(1)), int(match.group(2))
+                range_total = None if match.group(3) == "*" else int(match.group(3))
+                length_header = response.headers.get("Content-Length")
+                if range_start != resume_size or range_end < range_start \
+                        or (range_total is not None and (range_total < resume_size or range_end >= range_total)) \
+                        or (length_header is not None and str(length_header).isdigit()
+                            and int(length_header) != range_end - range_start + 1):
+                    raise DownloadError("Server resume range does not match the partial file. Retry the download.")
                 resume_offset = resume_size
-                if match.group(3) != "*":
-                    total_size = int(match.group(3))
+                if range_total is not None:
+                    total_size = range_total
                 elif total_size is not None:
                     total_size += resume_size
             elif status == 200:
                 resume_offset = 0
+                if resume_fd is not None:
+                    os.close(resume_fd)
+                    resume_fd = None
             else:
                 raise DownloadError(f"Unexpected HTTP {status} for a resumed download. Retry the download.")
 
@@ -510,15 +590,22 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         start = time.monotonic()
         with open(target, "wb") as out:
             if resume_offset:
-                # Seed the staged file and checksum with the verified prefix
-                # (bounded chunks; the prefix came from our own partial).
-                with open(resume_path, "rb") as existing:
+                # Seed from the same descriptor verified above; count the
+                # bytes actually transferred so a racing truncation cannot
+                # misalign size/checksum accounting.
+                seeded = 0
+                with os.fdopen(resume_fd, "rb") as existing:
+                    resume_fd = None
                     while True:
                         block = existing.read(1024 * 1024)
                         if not block:
                             break
                         out.write(block)
                         sha.update(block)
+                        seeded += len(block)
+                if seeded != resume_offset:
+                    raise DownloadError("Partial download changed size while being resumed. Retry the download.")
+                downloaded = seeded
             while True:
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelled()
@@ -556,7 +643,7 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                         "percent": percent,
                         "bytes_per_second": downloaded / elapsed,
                     })
-        if total_size is not None and downloaded < total_size:
+        if total_size is not None and downloaded != total_size:
             raise DownloadError(f"Incomplete download: received {downloaded} of {total_size} bytes. Retry the download.")
         digest = sha.hexdigest()
 
@@ -572,22 +659,36 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
             if digest.lower() != expected:
                 raise ChecksumMismatch(digest, expected)
 
+        if resume_offset and resume_path is not None:
+            # A successful resume consumes the original partial (and sidecar).
+            resume_path.unlink(missing_ok=True)
+            _resume_sidecar_path(resume_path).unlink(missing_ok=True)
         return DownloadResult(target, final_name, downloaded, digest, content_type,
                               detected, final_url,
                               checksum_verified=(True if expected_checksum is not None else None))
     except OSError as error:
-        if keep_partial and temp_dir is not None:
+        if resume_fd is not None:
+            try: os.close(resume_fd)
+            except OSError: pass
+        if keep_partial and temp_dir is not None and 'target' in locals() and Path(target).exists():
+            _write_resume_sidecar(target, url, response.headers,
+                                  locals().get('total_size'))
             partial = DownloadError("Not enough temporary storage to download the package. Free disk space or change TMPDIR.") \
                 if error.errno in (errno.ENOSPC, errno.EDQUOT) else \
                 DownloadError(f"Could not store the download: {error.strerror or 'filesystem error'}. Check temporary-directory permissions.")
-            partial.partial_path = str(target) if 'target' in locals() and Path(target).exists() else None
+            partial.partial_path = str(target)
             raise partial from error
         _remove_tree(temp_dir)
         if error.errno in (errno.ENOSPC, errno.EDQUOT):
             raise DownloadError("Not enough temporary storage to download the package. Free disk space or change TMPDIR.") from error
         raise DownloadError(f"Could not store the download: {error.strerror or 'filesystem error'}. Check temporary-directory permissions.") from error
     except BaseException as error:
+        if resume_fd is not None:
+            try: os.close(resume_fd)
+            except OSError: pass
         if keep_partial and temp_dir is not None and 'target' in locals() and Path(target).exists():
+            _write_resume_sidecar(target, url, response.headers,
+                                  locals().get('total_size'))
             error.partial_path = str(target)
         else:
             _remove_tree(temp_dir)

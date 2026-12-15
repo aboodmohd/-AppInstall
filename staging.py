@@ -60,7 +60,7 @@ def _validate_candidate(candidate):
     user-owned and private, otherwise the candidate is rejected.
     """
     candidate = Path(candidate)
-    if candidate.is_symlink():
+    if candidate.is_symlink() or candidate.parent.is_symlink():
         raise OSError(f'Staging path is a symbolic link: {candidate}')
     created = not candidate.exists()
     if created:
@@ -81,7 +81,14 @@ def _validate_candidate(candidate):
     if stat.st_mode & 0o077:
         if not created:
             raise OSError(f'Staging directory is not private: {candidate}')
-        candidate.chmod(0o700)
+        # fchmod the opened directory descriptor (never a re-resolved
+        # path), so a leaf swapped for a symlink cannot redirect chmod.
+        fd = os.open(candidate, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+                     | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
         if candidate.stat().st_mode & 0o077:
             raise OSError(f'Staging directory is not private: {candidate}')
 
@@ -169,7 +176,11 @@ def usage_report(data_home=None, state_home=None, cache_home=None):
     candidates = []
     staging_root_dir = areas['staging']
     if staging_root_dir.is_dir():
-        for child in sorted(staging_root_dir.iterdir()):
+        try:
+            children = sorted(staging_root_dir.iterdir())
+        except OSError:
+            children = []
+        for child in children:
             if child.is_dir() and not child.is_symlink() and \
                     (child.name.startswith('appinstall-url-')
                      or child.name.startswith('appinstall-inspect-')):

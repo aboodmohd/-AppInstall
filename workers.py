@@ -51,12 +51,20 @@ class BoundedExecutor:
         with self._lock:
             if self._closed:
                 raise RuntimeError('worker pool is shut down')
+            dedup_hit = None
             if key is not None:
                 existing = self._inflight.get(key)
                 if existing is not None and not existing.done():
-                    return existing
-                if existing is not None:
+                    dedup_hit = existing
+                elif existing is not None:
                     self._inflight.pop(key, None)
+            if dedup_hit is not None:
+                future = dedup_hit
+                # Register this caller's deadline too: the first
+                # submitter's timer alone must not define theirs.
+                if timeout is not None:
+                    self._arm_timer(future, timeout)
+                return future
             if not self._slots.acquire(blocking=False):
                 raise RuntimeError('worker queue is full')
             try:
@@ -70,11 +78,15 @@ class BoundedExecutor:
         # already done invokes callbacks inline, and _finish needs the lock.
         future.add_done_callback(lambda done, k=key, f=future: self._finish(k, f))
         if timeout is not None:
-            timer = threading.Timer(timeout, future.cancel)
-            timer.daemon = True
-            future.add_done_callback(lambda done, t=timer: t.cancel())
-            timer.start()
+            self._arm_timer(future, timeout)
         return future
+
+    @staticmethod
+    def _arm_timer(future, timeout):
+        timer = threading.Timer(timeout, future.cancel)
+        timer.daemon = True
+        future.add_done_callback(lambda done, t=timer: t.cancel())
+        timer.start()
 
     def _finish(self, key, future):
         with self._lock:
@@ -96,6 +108,8 @@ class BoundedExecutor:
         return future.cancel()
 
     def shutdown(self, wait=False):
+        if wait and threading.current_thread() in getattr(self._pool, '_threads', set()):
+            wait = False  # cannot join ourselves; downgrade instead of raising mid-state
         with self._lock:
             self._closed = True
             pending = list(self._inflight.values())
@@ -111,4 +125,13 @@ def run_bounded(fn, *args, executor, timeout=120, key=None, **kwargs):
     eventual result is discarded by the caller collecting the future.
     """
     future = executor.submit(fn, *args, key=key, timeout=timeout, **kwargs)
-    return future.result(timeout=timeout)
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        raise
+    except Exception:
+        # A deadline timer cancelling queued work surfaces as
+        # CancelledError; normalize every expiry to TimeoutError.
+        if future.cancelled():
+            raise TimeoutError(f'work did not start within {timeout} seconds') from None
+        raise

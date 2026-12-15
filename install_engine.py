@@ -74,7 +74,29 @@ def _size_and_hash(path):
 
 # ── archive listing (passive; never extracts to a caller-visible tree) ──────
 
+def _zip_entry_count(path):
+    """Central-directory entry count from the EOCD record, read without
+    materializing the whole directory. None when not a plain zip."""
+    import struct as _struct
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, 2)
+            size = handle.tell()
+            tail = min(size, 65557)
+            handle.seek(size - tail)
+            data = handle.read()
+    except OSError:
+        return None
+    index = data.rfind(b'PK\x05\x06')
+    if index < 0 or index + 22 > len(data):
+        return None
+    return _struct.unpack_from('<H', data, index + 10)[0]
+
+
 def _zip_members(path):
+    count = _zip_entry_count(path)
+    if count is not None and count > MAX_MEMBERS:
+        raise ValueError('Archive has too many entries')
     members = []
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist()[:MAX_MEMBERS]:
@@ -105,13 +127,29 @@ def _tar_members(path):
 def _bsdtar_members(path):
     if not shutil.which('bsdtar'):
         raise ValueError('bsdtar is required to list this archive type')
-    result = subprocess.run(['bsdtar', '-tf', str(path)], capture_output=True,
-                            timeout=LIST_TIMEOUT)
-    if result.returncode:
+    # Stream the listing and kill past the cap: a crafted archive must not
+    # be buffered whole in memory before the bound is checked.
+    proc = subprocess.Popen(['bsdtar', '-tf', str(Path(path).resolve())],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    names = []
+    try:
+        for line in proc.stdout:
+            names.append(line.decode(errors='replace').rstrip('\n'))
+            if len(names) > MAX_MEMBERS:
+                proc.kill()
+                proc.wait(timeout=10)
+                raise ValueError('Archive has too many entries')
+        if proc.wait(timeout=LIST_TIMEOUT):
+            raise ValueError('bsdtar could not list the archive')
+    except ValueError:
+        raise
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=10)
+        except Exception:
+            pass
         raise ValueError('bsdtar could not list the archive')
-    names = result.stdout.decode(errors='replace').splitlines()
-    if len(names) > MAX_MEMBERS:
-        raise ValueError('Archive has too many entries')
     return [{'name': n, 'size': None, 'mode': None, 'is_dir': n.endswith('/'),
              'is_link': False} for n in names]
 
@@ -123,7 +161,11 @@ def archive_members(path):
         return _zip_members(path)
     try:
         return _tar_members(path)
-    except (tarfile.TarError, OSError, EOFError, ValueError):
+    except ValueError as error:
+        if 'too many' in str(error):
+            raise  # never re-list an over-cap archive through bsdtar
+        return _bsdtar_members(path)
+    except (tarfile.TarError, OSError, EOFError):
         # zstd-compressed tars and exotic variants: fall back to bsdtar still
         # listing (never extracting) the archive.
         return _bsdtar_members(path)
@@ -146,15 +188,28 @@ def _member_bytes(path, name, limit=MEMBER_READ_LIMIT):
     except (tarfile.TarError, OSError, EOFError, KeyError):
         if not shutil.which('bsdtar'):
             return b''
-        proc = subprocess.Popen(['bsdtar', '-xOf', str(path), name],
+        # Untrusted member names must never reach bsdtar as options
+        # (e.g. --use-compress-program=... executes during inspection).
+        if name.startswith('-'):
+            raise ValueError(f'Unsafe archive member name: {name!r}')
+        proc = subprocess.Popen(['bsdtar', '-xOf', str(Path(path).resolve()), '--', name],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
-            data = proc.stdout.read(limit + 1)
-            proc.terminate()
-            proc.wait(timeout=10)
-            return data
-        except Exception:
+            data, _ = proc.communicate(timeout=LIST_TIMEOUT)
+            return data[:limit + 1]
+        except subprocess.TimeoutExpired:
             proc.kill()
+            try:
+                data, _ = proc.communicate(timeout=10)
+            except Exception:
+                return b''
+            return data[:limit + 1]
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except Exception:
+                pass
             return b''
 
 
@@ -206,7 +261,13 @@ def detect(path, url_hint=None):
         except (ValueError, OSError, zipfile.BadZipFile) as error:
             raise UnknownFormatError(f'{path.name}: archive cannot be listed: {error}')
         names = [m['name'] for m in members]
-        if any((n[2:] if n.startswith('./') else n) == '.PKGINFO' or n.endswith('/.PKGINFO') for n in names):
+        # Arch packages are privileged (pacman): require a root-level
+        # .PKGINFO in a .pkg.tar.{zst,xz} package, never a nested decoy
+        # .PKGINFO inside an arbitrary portable archive.
+        def _root_pkginfo(n):
+            return (n[2:] if n.startswith('./') else n) == '.PKGINFO'
+        if any(_root_pkginfo(n) for n in names) and \
+                path.name.lower().endswith(('.pkg.tar.zst', '.pkg.tar.xz')):
             return found('arch-package', 'archive-listing-pkginfo', 'listed-content')
         if _is_own_portable(members):
             return found('appinstall-portable', 'archive-listing-own-dist', 'listed-content')
@@ -275,10 +336,26 @@ def _inspect_appimage(path, preview):
     if preview:
         import staging as _staging
         import tempfile
+        # Same extracted-size + reserve guard as the install path: a
+        # squashfs bomb must not fill the disk during passive preview.
+        estimate = appimage_backend.extracted_size(path, result.get('squashfs_offset'))
+        needed = (estimate + (16 << 20)) if estimate else 0
         try:
-            root = _staging.staging_root(minimum_free=0)
+            root = _staging.staging_root(minimum_free=needed, expected_bytes=needed // 2)
         except OSError:
-            root = None  # transient preview scratch; system temp is acceptable here
+            # Fall back to system temp only when the free-space guard for
+            # the estimated extraction still passes there.
+            if needed:
+                try:
+                    import tempfile as _tf2
+                    if _staging.free_bytes(_tf2.gettempdir()) < needed:
+                        result['warnings'] = ['Passive preview skipped: not enough free '
+                                              'space for the estimated extracted size.']
+                        return result
+                except OSError:
+                    result['warnings'] = ['Passive preview skipped: free space could not be verified.']
+                    return result
+            root = None
         with tempfile.TemporaryDirectory(prefix='appinstall-inspect-', dir=root) as tmp:
             try:
                 extracted = appimage_backend.preview_contents(Path(path), Path(tmp))
@@ -315,12 +392,23 @@ def _inspect_appimage(path, preview):
                         cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) \
                             / 'appinstall' / 'preview-icons'
                         cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                        icon_bytes = resolved.read_bytes()
+                        digest = hashlib.sha256(icon_bytes).hexdigest()
                         stored = cache / (digest + resolved.suffix.lower())
-                        if not stored.exists():
-                            tmp = stored.with_suffix(stored.suffix + '.tmp')
-                            tmp.write_bytes(resolved.read_bytes())
-                            os.replace(tmp, stored)
+                        # Existence is not proof: revalidate a reused cache
+                        # entry, and publish replacements atomically.
+                        if stored.is_symlink() or not stored.exists() \
+                                or not catalog_artwork.valid_icon_bytes(stored.read_bytes()):
+                            fd, tmpname = tempfile.mkstemp(prefix='.icon-', dir=str(cache))
+                            try:
+                                with os.fdopen(fd, 'wb') as handle:
+                                    handle.write(icon_bytes)
+                                    handle.flush(); os.fsync(handle.fileno())
+                                os.replace(tmpname, stored)
+                            except BaseException:
+                                try: os.unlink(tmpname)
+                                except OSError: pass
+                                raise
                         result['icon'] = str(stored)
                         break
                     break
@@ -329,7 +417,8 @@ def _inspect_appimage(path, preview):
 
 def _inspect_arch(path):
     members = archive_members(path)
-    pkginfo = next(m['name'] for m in members if m['name'].endswith('.PKGINFO'))
+    pkginfo = next(m['name'] for m in members
+                   if (m['name'][2:] if m['name'].startswith('./') else m['name']) == '.PKGINFO')
     fields = {}
     for line in _member_bytes(path, pkginfo).decode(errors='replace').splitlines():
         if '=' in line:
@@ -337,6 +426,8 @@ def _inspect_arch(path):
             fields.setdefault(key.strip(), []).append(value.strip())
     if 'pkgname' not in fields:
         raise ValueError('Invalid Arch package: .PKGINFO has no pkgname')
+    if not re.fullmatch(r'[a-z0-9@._+-]+', fields['pkgname'][0]) or fields['pkgname'][0].startswith(('-', '.')):
+        raise ValueError('Invalid Arch package name in .PKGINFO')
     total = sum(m['size'] or 0 for m in members)
     return {'kind': 'arch-package', 'name': fields['pkgname'][0],
             'package_id': fields['pkgname'][0],
@@ -520,6 +611,29 @@ def _flatpak_appid_after(before, after):
 def _install_flatpak(info, kind):
     if not shutil.which('flatpak'):
         raise RuntimeError('Flatpak is not installed. Install it with your distribution’s package manager, then retry.')
+    # Install the hash-verified staged copy, never the mutable preview path.
+    with _staged_package_copy(info['file'], info.get('sha256'), info.get('size', 0)) as staged:
+        staged_info = dict(info)
+        staged_info['file'] = str(staged)
+        return _install_flatpak_inner(staged_info, kind)
+
+
+def _flatpak_bundle_appid(source):
+    """Best-effort appid from `flatpak info <bundle>` (Ref: app/<id>/...)."""
+    try:
+        result = subprocess.run(['flatpak', 'info', str(source)],
+                                capture_output=True, text=True, timeout=60)
+    except Exception:
+        return ''
+    for line in result.stdout.splitlines():
+        if line.startswith('Ref:'):
+            parts = line.split(':', 1)[1].strip().split('/')
+            if len(parts) >= 2 and parts[0] == 'app' and _APPID.match(parts[1]):
+                return parts[1]
+    return ''
+
+
+def _install_flatpak_inner(info, kind):
     source = info['file']
     if kind == 'flatpakrepo':
         sections = _parse_ini_bytes(_head(Path(source)))
@@ -539,18 +653,24 @@ def _install_flatpak(info, kind):
         if probe.returncode == 0:
             appid = appid  # already installed; verified below
             return {'kind': kind, 'application_id': appid, 'already_installed': True}
+    warnings = []
     _run_flatpak(['install', '--user', '--noninteractive', '-y', source])
     after = _run_flatpak(['list', '--user', '--app', '--columns=application']).stdout.splitlines()
     appid = appid or _flatpak_appid_after(before, after)
-    if kind == 'flatpakref' and appid and appid not in after:
+    if kind == 'flatpak' and not appid:
+        appid = _flatpak_bundle_appid(source)
+    if appid and appid not in after:
         raise VerificationError(f'Flatpak did not install {appid}.')
+    if not appid:
+        warnings.append('Installed bundle’s application id could not be determined; '
+                        'Flatpak accepted the bundle but AppInstall cannot list it by id.')
     if appid:
         try:
             import launch_monitor
             launch_monitor.adopt_flatpak(appid)
-        except Exception:
-            pass  # adoption is integration polish; Flatpak's own export stands alone
-    return {'kind': kind, 'application_id': appid}
+        except Exception as error:
+            warnings.append(f'Flatpak application installed but AppInstall adoption failed: {error}')
+    return {'kind': kind, 'application_id': appid, 'warnings': warnings}
 
 
 MAX_PORTABLE_BYTES = 4 * 1024 * 1024 * 1024
@@ -599,9 +719,13 @@ def _extract_portable(path, destination):
         target.chmod(0o755 if executable else 0o644)
 
     path = Path(path)
+    seen = set()
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
             for member in archive.infolist():
+                if member.filename in seen:
+                    raise RuntimeError(f'Duplicate archive member: {member.filename}')
+                seen.add(member.filename)
                 target = _safe_member_target(destination, member.filename)
                 mode = (member.external_attr >> 16) & 0xFFFF
                 if (mode & 0o170000) == 0o120000:
@@ -615,6 +739,9 @@ def _extract_portable(path, destination):
     else:
         with tarfile.open(path, 'r:*') as archive:
             for member in archive:
+                if member.name in seen:
+                    raise RuntimeError(f'Duplicate archive member: {member.name}')
+                seen.add(member.name)
                 if member.issym() or member.islnk():
                     raise RuntimeError(f'Portable archive contains a link member: {member.name}')
                 target = _safe_member_target(destination, member.name)
@@ -629,6 +756,13 @@ def _extract_portable(path, destination):
                     raise RuntimeError(f'Cannot read archive member: {member.name}')
                 with source:
                     copy_stream(source, target, bool(member.mode & 0o111))
+    for dirpath, _dirs, _files in os.walk(destination, topdown=False):
+        try:
+            dir_fd = os.open(dirpath, os.O_RDONLY)
+            try: os.fsync(dir_fd)
+            finally: os.close(dir_fd)
+        except OSError:
+            pass
     return destination
 
 
@@ -681,7 +815,7 @@ def _install_portable(info, install_dir=None):
                     resolved = candidate.resolve()
                 except OSError:
                     continue
-                if resolved.is_file() and str(resolved).startswith(str(extracted.resolve())):
+                if resolved.is_file() and resolved.is_relative_to(extracted.resolve()):
                     exe = resolved
                     break
         if exe is None:
@@ -689,9 +823,13 @@ def _install_portable(info, install_dir=None):
                 raise RuntimeError('Cannot identify the portable application’s main executable '
                                    f'({len(executables)} executable candidates found).')
             exe = executables[0]
-        # Icon: validated published copy when a matching member exists.
-        icon_value = entry.get('Icon', '')
-        icon_out = icon_value
+        # Icon: validated published copy when a matching member exists;
+        # otherwise only a plain themed name may survive, never raw
+        # untrusted metadata (which could inject desktop-entry lines).
+        import appimage_backend as _aib
+        _dt = _aib.desktop_text
+        icon_value = _dt(entry.get('Icon', ''))
+        icon_out = icon_value if re.fullmatch(r'[A-Za-z0-9_.-]+', icon_value or '') else 'package-x-generic'
         icon_candidates = []
         if icon_value:
             icon_candidates += [p for p in extracted.rglob(Path(icon_value).name + '.*')]
@@ -702,45 +840,117 @@ def _install_portable(info, install_dir=None):
                     and catalog_artwork.valid_icon_file(candidate):
                 icon_out = str(candidate)
                 break
-        args = tokens[1:] if tokens and exe.name == Path(tokens[0].strip('"\'')).name else []
+        # Every value copied from the untrusted archive desktop entry is
+        # sanitized exactly like AppImage metadata: control characters and
+        # newlines flattened (no section/key injection), categories
+        # allow-listed, Terminal whitelisted, Exec tokens desktop-quoted.
+        import shlex as _shlex
+        try:
+            exec_tokens = _shlex.split(exec_value)
+        except ValueError:
+            exec_tokens = []
+        raw_args = exec_tokens[1:] if exec_tokens and exe.name == Path(exec_tokens[0]).name else []
+        quoted_args = []
+        for token in raw_args:
+            if re.fullmatch(r'%[fFuUdDnNickvm]', token):
+                quoted_args.append(token)
+            else:
+                quoted_args.append(launch_monitor.desktop_quote(token))
+        exec_line = launch_monitor.desktop_quote(str(exe)) + ((' ' + ' '.join(quoted_args)) if quoted_args else '')
         lines = ['[Desktop Entry]', 'Type=Application',
-                 'Name=' + (entry.get('Name') or info.get('name') or slug),
-                 'Exec=' + str(exe) + ((' ' + ' '.join(args)) if args else ''),
-                 'Icon=' + (icon_out or 'package-x-generic'),
-                 'Terminal=' + (entry.get('Terminal') or 'false'),
-                 'Categories=' + (entry.get('Categories') or 'Utility;')]
+                 'Name=' + _dt(entry.get('Name') or info.get('name') or slug),
+                 'Exec=' + exec_line,
+                 'Icon=' + _dt(icon_out or 'package-x-generic'),
+                 'Terminal=' + ('true' if _dt(entry.get('Terminal') or '').strip().lower() == 'true' else 'false'),
+                 'Categories=' + _aib.categories(_dt(entry.get('Categories') or ''))]
         if entry.get('Comment'):
-            lines.append('Comment=' + entry['Comment'])
+            lines.append('Comment=' + _dt(entry['Comment']))
         apps_dir = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'applications'
         apps_dir.mkdir(parents=True, exist_ok=True)
         desktop_path = apps_dir / f'appinstall-portable-{ident}.desktop'
-        desktop_path.write_text('\n'.join(lines) + '\n')
+        with open(desktop_path, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(lines) + '\n')
+            handle.flush(); os.fsync(handle.fileno())
+        try:
+            dir_fd = os.open(str(apps_dir), os.O_RDONLY)
+            try: os.fsync(dir_fd)
+            finally: os.close(dir_fd)
+        except OSError:
+            pass
         launch_monitor.wrap_desktop(key, desktop_path, 'portable-archive',
                                     generation=str(generation), target=str(exe))
-    except BaseException:
+        # Verify inside the rollback boundary: a post-commit verification
+        # failure must not leave a registered app the caller was told failed.
+        if not desktop_path.is_file() or not exe.is_file():
+            raise VerificationError('Portable application verification failed after install.')
+    except BaseException as error:
         shutil.rmtree(generation, ignore_errors=True)
         if desktop_path is not None:
             desktop_path.unlink(missing_ok=True)
+        # Remove registry record plus the backup/standalone script this
+        # attempt created; surface (never hide) a rollback failure.
         try:
+            record = launch_monitor.registry().get(key) or {}
+            for field in ('backup', 'standalone_launcher'):
+                created = record.get(field)
+                if created:
+                    Path(created).unlink(missing_ok=True)
             launch_monitor.update_registry(key, None)
-        except Exception:
-            pass
+        except Exception as rollback_error:
+            raise RuntimeError(
+                f'Portable install failed ({error}) and rollback is incomplete: '
+                f'registry record for {key} may remain ({rollback_error}). '
+                'Run appinstall doctor for recovery guidance.') from error
         raise
     return {'kind': 'portable-archive', 'desktop': str(desktop_path),
             'generation': str(generation), 'executable': str(exe),
             'application_id': key}
 
 
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def _staged_package_copy(path, expected_sha256=None, expected_bytes=0):
+    """Copy a package into private staging and re-verify its hash.
+
+    The inspected file is never handed to a privileged tool directly: the
+    exact bytes whose hash was reviewed are what pacman/pkexec/flatpak
+    receive, even if the original path is replaced after the preview.
+    """
+    import staging as _staging
+    import tempfile as _tempfile
+    root = _staging.staging_root(expected_bytes=expected_bytes or 0)
+    tmpdir = Path(_tempfile.mkdtemp(prefix="appinstall-staged-", dir=root))
+    staged = tmpdir / "package"
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as source_handle, open(staged, "wb") as out:
+            for chunk in iter(lambda: source_handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if expected_sha256 and digest.hexdigest() != expected_sha256:
+            raise RuntimeError("Package file changed after review; refusing to install "
+                               "bytes that were not inspected.")
+        yield staged
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _install_arch(info):
     if not shutil.which('pacman'):
         raise RuntimeError('pacman is not available on this distribution; '
                            'Arch packages can only install on Arch-based systems.')
-    argv = ['pacman', '-U', '--noconfirm', info['file']]
-    if os.geteuid() != 0:
-        if not shutil.which('pkexec'):
-            raise RuntimeError('pkexec is required to run pacman as administrator.')
-        argv = ['pkexec', *argv]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=1800)
+    with _staged_package_copy(info['file'], info.get('sha256'),
+                              Path(info['file']).stat().st_size) as staged:
+        argv = ['pacman', '-U', '--noconfirm', str(staged)]
+        if os.geteuid() != 0:
+            if not shutil.which('pkexec'):
+                raise RuntimeError('pkexec is required to run pacman as administrator.')
+            argv = ['pkexec', *argv]
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=1800)
     if result.returncode:
         tail = (result.stdout + result.stderr).strip().splitlines()[-8:]
         raise RuntimeError('pacman reported: ' + ' '.join(tail))
@@ -758,12 +968,16 @@ def _verify(info, outcome):
         if 'X-AppInstall-Manifest=' not in text:
             raise VerificationError('AppImage launcher lacks the managed manifest reference.')
         return {'desktop': str(desktop)}
-    if kind == 'flatpakref':
+    if kind in ('flatpakref', 'flatpak'):
         appid = outcome.get('application_id', '')
         if appid:
             listing = _run_flatpak(['list', '--user', '--app', '--columns=application']).stdout.splitlines()
             if appid not in listing:
                 raise VerificationError(f'{appid} is not in the Flatpak user installation.')
+        else:
+            outcome = {**outcome, 'warnings': outcome.get('warnings', []) + [
+                'Bundle application id unknown; Flatpak accepted the install but '
+                'AppInstall could not verify it by id.']}
         return outcome
     if kind in ('deb', 'rpm'):
         if info['_plan_backend'].startswith('native-'):
@@ -827,9 +1041,11 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
     if kind in ('deb', 'rpm'):
         if planned['backend'].startswith('native-'):
             import native_backend
-            native_backend.install({'file': info['file'], 'manager': _native_manager(kind),
-                                    'installed': '', 'version': info['version'],
-                                    'name': info['name']})
+            with _staged_package_copy(info['file'], info.get('sha256'),
+                                      info.get('size', 0)) as staged:
+                native_backend.install({'file': str(staged), 'manager': _native_manager(kind),
+                                        'installed': '', 'version': info['version'],
+                                        'name': info['name']})
             outcome = {'kind': kind, 'backend': planned['backend']}
             _verify(info, outcome)
             return outcome
@@ -838,7 +1054,11 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
                                '(it selects the launcher to export after the package installs).')
         import container_backend
         full = container_backend.inspect_package(info['file'])
-        outcome = container_backend.Engine().install(full, chooser)
+        engine_obj = container_backend.Engine()
+        try:
+            outcome = engine_obj.install(full, chooser)
+        finally:
+            engine_obj.close()
         _verify(info, outcome)
         return {'kind': kind, 'backend': planned['backend'], 'status': outcome.get('status'),
                 'desktop': outcome.get('desktop', '')}
@@ -884,37 +1104,55 @@ def update_managed(key, new_path):
                            'use the backend update path (Flatpak/native/container).')
     outcome = install_file(new_path, extract=extract,
                            confirmer=lambda planned: True)
+    # Cleanup steps are independent: each failure is reported, never
+    # strands the old registry record (phantom), and the old registry
+    # record is always removed last-attempted so failures degrade to
+    # orphaned files the doctor can see, not stuck records.
     previous_removed = True
-    try:
+
+    def _step(label, action):
+        nonlocal previous_removed
+        try:
+            action()
+        except Exception as error:
+            previous_removed = False
+            warnings.append(f'Previous cleanup step {label} incomplete: {error}')
+
+    def _remove_generation():
+        nonlocal previous_removed
         if fmt == 'appimage':
             root = _default_appimage_dir().resolve()
-            if old_generation.is_dir() and not old_generation.is_symlink() \
-                    and old_generation.resolve().parent == root \
-                    and old_generation.name.startswith('.appinstall-'):
-                shutil.rmtree(old_generation)
-            else:
-                previous_removed = False
-                warnings.append('Previous AppImage generation was not confined to the managed '
-                                'directory and was left in place.')
-            if old_manifest.is_file():
-                old_manifest.unlink(missing_ok=True)
+            confined = old_generation.is_dir() and not old_generation.is_symlink() \
+                and old_generation.resolve().parent == root \
+                and old_generation.name.startswith('.appinstall-')
+            label = 'AppImage generation'
         else:
             base = _portable_destination_default().resolve()
-            if old_generation.is_dir() and not old_generation.is_symlink() \
-                    and base in old_generation.resolve().parents:
-                shutil.rmtree(old_generation)
-            else:
-                previous_removed = False
-                warnings.append('Previous portable generation was not confined to the managed '
-                                'directory and was left in place.')
+            confined = old_generation.is_dir() and not old_generation.is_symlink() \
+                and old_generation.resolve() != base \
+                and base in old_generation.resolve().parents
+            label = 'portable generation'
+        if confined:
+            shutil.rmtree(old_generation)
+        elif old_generation.exists():
+            previous_removed = False
+            warnings.append(f'Previous {label} was not confined to the managed directory '
+                            'and was left in place.')
+
+    _step('generation', _remove_generation)
+    if fmt == 'appimage' and old_manifest is not None:
+        _step('manifest', lambda: old_manifest.unlink(missing_ok=True))
+
+    def _remove_desktop():
         old_desktop = Path(spec.get('desktop', ''))
-        if old_desktop.is_file() and not old_desktop.is_symlink() \
-                and hashlib.sha256(old_desktop.read_bytes()).hexdigest() == spec.get('desktop_hash'):
-            old_desktop.unlink(missing_ok=True)
-        launch_monitor.update_registry(key, None)
-    except Exception as error:
-        previous_removed = False
-        warnings.append(f'Previous generation cleanup incomplete: {error}')
+        if old_desktop.is_file() and not old_desktop.is_symlink():
+            if hashlib.sha256(old_desktop.read_bytes()).hexdigest() == spec.get('desktop_hash'):
+                old_desktop.unlink(missing_ok=True)
+            else:
+                warnings.append('Previous desktop launcher was edited and was left for review.')
+
+    _step('desktop', _remove_desktop)
+    _step('registry', lambda: launch_monitor.update_registry(key, None))
     return {**outcome, 'replaces': key, 'previous_removed': previous_removed,
             'warnings': warnings}
 

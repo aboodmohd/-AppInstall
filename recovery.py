@@ -67,7 +67,10 @@ def journal_report(data_home=None, state_home=None, appimages_dir=None):
                               f'Unreadable journal ({value}); quarantined on next run'))
     quarantine = appinstall_data / '.source-update-quarantine'
     if quarantine.is_dir():
-        preserved = sorted(p.name for p in quarantine.iterdir() if p.is_file())
+        try:
+            preserved = sorted(p.name for p in quarantine.iterdir() if p.is_file())
+        except OSError:
+            preserved = []
         if preserved:
             entries.append(_entry('source-transaction-quarantine', quarantine, 'quarantined',
                                   'Preserved corrupt journals block further source updates',

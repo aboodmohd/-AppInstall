@@ -27,7 +27,7 @@ class IconValidationPolicyTests(unittest.TestCase):
             b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'))
         self.assertFalse(artwork.valid_icon_bytes(
             b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>'))
-        self.assertTrue(artwork.valid_icon_bytes(b'/* XPM */\nstatic char *x[] = {};'))
+        self.assertTrue(artwork.valid_icon_bytes(b'/* XPM */\nstatic char *x[] = {"1 1 1 1", "a c #000000"};'))
         self.assertFalse(artwork.valid_icon_bytes(b'not an image at all'))
         self.assertFalse(artwork.valid_icon_bytes(png[:40]))
 

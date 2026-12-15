@@ -198,6 +198,79 @@ dialect (full `pkgver`, `size` key).
 
 ## M8 — CachyOS/KDE hardening: PENDING
 
-## M9 — Independent security/reliability audit: PENDING
+M7 commit `fc5ecf4`; hosted `tests.yml` 49554401302 success. M8 commit
+`461cb71`; hosted at that commit: Arch lifecycle 49554933060, PyQt6 probe
+49554933390 (PyQt6-only fallback + QML smoke), Dolphin MIME smoke
+49555000424, Wayland (Weston) smoke 49555005559, X11 GUI smoke 49555012953
+and `tests.yml` 49555020226 — all success. These are hosted/headless
+evidences; physical CachyOS/KDE rows in `docs/V2_M8_OWNER_CHECKLIST.md`
+remain NOT TESTED, and Dolphin dispatch stays intermittent/undiagnosed
+(hosted pass does not close it).
+
+## M9 — Independent security/reliability audit: PASS (findings fixed)
+
+Two independent reviews (security + reliability) of the v2 diff produced
+1 CRITICAL, 2 HIGH (security) + 4 HIGH (reliability), 5+9 MEDIUM and
+15 LOW findings. All CRITICAL/HIGH/MEDIUM are fixed and regression-tested:
+
+- **CRITICAL bsdtar option injection**: member names from untrusted
+  packages could be parsed as bsdtar options (`--use-compress-program`)
+  executing during passive inspection. Members starting with `-` are
+  rejected and `--` terminates options in `container_backend.archive`
+  and `install_engine._member_bytes`; regression fixtures assert no
+  marker command runs (`tests/test_m9_hardening.py`).
+- **Portable desktop injection**: all archive desktop metadata now goes
+  through the AppImage-grade sanitizers (flattened control chars,
+  category allowlist, Terminal whitelist, desktop-quoted Exec, validated
+  or themed-only Icon); duplicate archive members refused.
+- **Icon validation**: strict magic dispatch (PNG/WebP never fall through
+  to text checks), SVG parsed as XML with DOCTYPE/entities, scripts,
+  styles, foreignObject, event handlers and external references refused,
+  XPM headers bounded; Qt-unavailable falls back to header bounds only.
+- **Resource bounds**: bsdtar listings stream with entry caps (no
+  over-cap fallback re-list), ZIP entry count pre-checked from EOCD,
+  AppImage preview extraction guarded by the same extracted-size/free
+  check as install.
+- **Arch/native/flatpak trust**: root-level `.PKGINFO` in a real
+  `.pkg.tar.{zst,xz}` name required (no nested decoys), pkgname
+  validated, and privileged installs execute only a staged copy whose
+  re-computed SHA-256 equals the inspected hash.
+- **Resume**: strict Content-Range arithmetic, exact-size completion,
+  partials bound to URL/size/prefix-hash sidecars (If-Range sent),
+  single-fd O_NOFOLLOW seeding with byte counting, source partial
+  consumed on success, empty temp dirs no longer leaked.
+- **Phantom-record family**: uninstall checks launcher ownership and
+  confinement *before* deleting payloads (all formats), tolerates
+  already-removed generations, and always clears the registry record on
+  completed removals; managed-update cleanup steps are independent with
+  registry removal always attempted; doctor only offers executable
+  launcher repair when the payload exists and the format is not a
+  container re-export, and verifies *all* app failures afterwards.
+- **Cache integrity**: registry reads are single-snapshot (fd fstat +
+  bytes + hash), returns are deepcopy-isolated, `manager.repair_launcher`
+  re-reads fresh records; flatpak list memoized (5s, env-scoped).
+- **Workers/catalog**: dedup hits register their own deadline,
+  `run_bounded` normalizes expiry to TimeoutError, shutdown from a
+  worker downgrades instead of raising, icon fetches share one bounded
+  pool with per-chunk deadline checks.
+- **Durability/misc**: staged package/preview-icon caches revalidate
+  content and publish atomically; fsync before replace in AppImage
+  publish, portable extraction directory syncs, temp-file cleanup on
+  launcher write failures, staging ancestors/parent-symlink and fchmod
+  hardening, container Engine close discipline, portable-update staging
+  errors become clean PortableUpdateErrors, doctor sections degrade to
+  findings instead of crashes, GUI job cleanup, bounded shell detection
+  with accurate pre-confirm rejection of unhandled kinds, Flatpak bundle
+  appid derivation with adoption warnings.
+
+Residual accepted limitations (documented, LOW): `inspect_package`
+still reads a selected local package into memory (local file chosen by
+the user; listings are now capped) and update/doctor operations rely on
+single-user GUI serialization rather than cross-process locks beyond
+the existing registry locks.
+
+Local suite at this commit: 1148 tests OK (skipped=2). New regression
+coverage in `tests/test_m9_hardening.py`, `tests/test_workers.py`,
+`tests/test_updates_storage.py`.
 
 ## M10 — Final qualification and release preparation: PENDING

@@ -515,11 +515,16 @@ def standalone_launcher(spec, action=None):
              'fi',
              'exec '+' '.join(shlex.quote(token) for token in tokens)+' "$@"']
     fd, name = tempfile.mkstemp(dir=root, prefix='.launch-', suffix='.tmp')
-    os.chmod(name, 0o700)
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write('\n'.join(lines)+'\n')
-        handle.flush(); os.fsync(handle.fileno())
-    os.replace(name, path)
+    try:
+        os.chmod(name, 0o700)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(lines)+'\n')
+            handle.flush(); os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        try: os.unlink(name)
+        except OSError: pass
+        raise
     _fsync_dir(root)
     return path
 
@@ -556,10 +561,15 @@ def rewrite_launcher(spec):
             lines.extend(['X-AppInstall-LaunchID='+spec['key'],'DBusActivatable=false'])
     path.parent.mkdir(parents=True,exist_ok=True)
     temporary = path.with_name('.'+path.name+'.'+uuid.uuid4().hex+'.tmp')
-    with open(temporary, 'w', encoding='utf-8') as handle:
-        handle.write('\n'.join(lines)+'\n')
-        handle.flush(); os.fsync(handle.fileno())
-    temporary.replace(path)
+    try:
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(lines)+'\n')
+            handle.flush(); os.fsync(handle.fileno())
+        temporary.replace(path)
+    except BaseException:
+        try: temporary.unlink(missing_ok=True)
+        except OSError: pass
+        raise
     _fsync_dir(path.parent)
     spec['desktop_hash']=hashlib.sha256(path.read_bytes()).hexdigest()
     update_registry(spec['key'],spec)

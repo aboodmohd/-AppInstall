@@ -356,11 +356,13 @@ def _install(source, destination, fallback=False):
                                            prefix='.manifest-', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             json.dump(info, handle)
+            handle.flush(); os.fsync(handle.fileno())
         staged_manifest = Path(staged_name)
         fd, staged_name = tempfile.mkstemp(dir=entry.parent,
                                            prefix='.entry-', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(text)
+            handle.flush(); os.fsync(handle.fileno())
         staged_entry = Path(staged_name)
         old_entry = entry.read_bytes() if entry.exists() else None
         old_manifest = manifest.read_bytes() if manifest.exists() else None

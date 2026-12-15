@@ -171,6 +171,36 @@ class DeadlineAndDedupTests(unittest.TestCase):
             gate.set()
             pool.shutdown(wait=True)
 
+    def test_dedup_hit_registers_its_own_deadline(self):
+        pool = workers.BoundedExecutor(max_workers=1, max_pending=4)
+        gate = threading.Event()
+        try:
+            running = pool.submit(lambda: gate.wait(10))
+            queued = pool.submit(lambda: 'late', key='k')
+            again = pool.submit(lambda: 'late', key='k', timeout=0.3)
+            self.assertIs(again, queued)
+            with self.assertRaises(Exception):
+                again.result(timeout=10)
+            self.assertTrue(again.cancelled())
+            gate.set()
+            running.result(timeout=10)
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
+    def test_run_bounded_converts_cancellation_to_timeout(self):
+        pool = workers.BoundedExecutor(max_workers=1, max_pending=4)
+        gate = threading.Event()
+        try:
+            running = pool.submit(lambda: gate.wait(10))
+            with self.assertRaises(TimeoutError):
+                workers.run_bounded(lambda: 'never', executor=pool, timeout=0.3)
+            gate.set()
+            running.result(timeout=10)
+        finally:
+            gate.set()
+            pool.shutdown(wait=True)
+
     def test_cancel_queued_work(self):
         pool = workers.BoundedExecutor(max_workers=1)
         gate = threading.Event()

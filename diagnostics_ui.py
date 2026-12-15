@@ -199,7 +199,10 @@ class Diagnostics(QDialog):
             elif value:QMessageBox.information(self,'AppInstall',str(value))
             self.refresh()
         def failure(message):self.busy=False;QMessageBox.warning(self,'AppInstall',message);self.refresh()
-        job.done.connect(success);job.failed.connect(failure);job.start()
+        def cleanup():
+            if job in self.jobs:self.jobs.remove(job)
+            job.deleteLater()
+        job.done.connect(success);job.failed.connect(failure);job.finished.connect(cleanup);job.start()
     def confirm(self,message):return QMessageBox.question(self,'AppInstall',message)==QMessageBox.StandardButton.Yes
     def launch(self):
         if self.selected():core.open_application(self.selected()['key'])

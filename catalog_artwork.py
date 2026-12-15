@@ -128,32 +128,75 @@ def _decode_valid(data):
         if not size.isValid() or size.width() > MAX_ICON_SIDE or size.height() > MAX_ICON_SIDE:
             return False
         return not reader.read().isNull()
-    except (ImportError, RuntimeError, AttributeError):
+    except ImportError:
+        return None  # Qt unavailable: caller may fall back to header checks
+    except (RuntimeError, AttributeError):
         return False
 
 
 def valid_icon_bytes(data):
-    """Validate PNG/WebP by full decode, SVG by bounded structural checks
-    (no scripts/event handlers), XPM by header. Used for icons extracted
-    from installed packages, which are local files — unlike remote catalog
-    artwork, SVG is acceptable here because it never comes from the network
-    fetch path and Qt/Vent renders it without scripting."""
+    """Validate an icon extracted from an installed package.
+
+    Dispatch is strict by magic: PNG/WebP bytes must fully decode (never
+    fall through to text checks, where a PNG signature with <svg buried in
+    a text chunk would otherwise pass). SVG must parse as XML with no
+    DOCTYPE/entities, no script/style/foreignObject, no event handlers,
+    no non-fragment references, bounded elements and dimensions. XPM must
+    have a parseable, bounded header. Remote catalog artwork never reaches
+    here (PNG/WebP only, see _download)."""
     import re as _re
+    import xml.etree.ElementTree as _ET
     if not isinstance(data, (bytes, bytearray)) or not data or len(data) > 8 * 1024 * 1024:
         return False
-    if _format(bytes(data)):
-        return _decode_valid(bytes(data))
-    head = bytes(data[:4096]).decode(errors='replace').lstrip()
+    data = bytes(data)
+    if data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        decoded = _decode_valid(data)
+        if decoded is None:
+            return bool(_format(data))
+        return decoded
+    head = data[:4096].decode(errors='replace').lstrip()
     if head.startswith('/* XPM */'):
-        return len(data) <= 2 * 1024 * 1024
-    text = bytes(data).decode(errors='replace')
-    lowered = text.lower()
-    if '<svg' not in lowered:
+        match = _re.search(r'"\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*"', data[:65536].decode(errors='replace'))
+        if not match:
+            return False
+        width, height, colors, cpp = (int(group) for group in match.groups())
+        return (0 < width <= 4096 and 0 < height <= 4096 and width * height <= 4 * 1024 * 1024
+                and 0 < colors <= 65536 and 1 <= cpp <= 4 and len(data) <= 2 * 1024 * 1024)
+    if b'<!doctype' in data[:4096].lower():
         return False
-    if '<script' in lowered or 'javascript:' in lowered:
+    try:
+        root = _ET.fromstring(data)
+    except Exception:
         return False
-    if _re.search(r'\son[a-z]+\s*=', lowered):
+
+    def local(tag):
+        return tag.rsplit('}', 1)[-1].lower() if isinstance(tag, str) else ''
+
+    if local(root.tag) != 'svg':
         return False
+    count = 0
+    for element in root.iter():
+        count += 1
+        if count > 4096:
+            return False
+        name = local(element.tag)
+        if name in ('script', 'style', 'foreignobject', 'iframe', 'audio', 'video', 'handler'):
+            return False
+        for attr, value in element.attrib.items():
+            attr_name = local(attr)
+            if attr_name.startswith('on'):
+                return False
+            if attr_name in ('href', 'src'):
+                ref = value.strip()
+                if not (ref.startswith('#') or ref.startswith('data:image/')):
+                    return False
+            if 'javascript:' in value.lower():
+                return False
+    for attr in ('width', 'height', 'viewbox'):
+        raw = root.attrib.get(attr, '')
+        numbers = _re.findall(r'\d+(?:\.\d+)?', raw)
+        if numbers and max(float(n) for n in numbers) > 4096:
+            return False
     return True
 
 
