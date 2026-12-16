@@ -100,3 +100,33 @@ v2.0.0 release and assets are preserved; nothing is merged to `main`.
 - Duplicate-install diagnostics on the owner's own machine were not run
   (live installation untouched by design; fixtures only).
 - Idle RSS and portable-size targets remain as documented for v2.0.0.
+
+## UI direction reset — Qt Quick prototypes (awaiting owner visual approval)
+
+- Owner review rejected the M3/M4 Qt Widgets dialog redesign as still
+  reading as a traditional Qt utility. That work remains on the branch,
+  but it does **not** have visual sign-off and must not be treated as
+  final.
+- Before any production dialog is replaced, three genuinely different
+  Qt Quick/QML directions were built from scratch under
+  `prototypes/v201_ui/` (throwaway, untracked payload, demo data only;
+  no Python backend, security check, confirmation gate or exit-code
+  contract is connected to them):
+  - **A — Ember Split** (940 × 620): artwork rail + content pane,
+    vertical progress checklist.
+  - **B — Halo Focus** (760 × 760): centered column with a halo ring
+    carrying progress/outcome state.
+  - **C — Studio Canvas** (1000 × 660): hero band + tonal control deck
+    that rises upward when technical details expand.
+- Review captures: `evidence/v201-ui-prototypes/` — 36 offscreen Qt
+  Quick software-renderer PNGs (all variants × four stages × dark/light,
+  plus expanded technical details) and `index.html` gallery. Reproduce
+  with `python3 prototypes/v201_ui/run_prototype.py --variant A|B|C
+  --theme dark|light --stage review|installing|success|failure
+  [--details] --screenshot <png>`.
+- Checked offscreen: no Qt warnings for any variant/stage; interactive
+  installing→success animation, variant switching and resize, and
+  theme/details bindings. **NOT TESTED:** physical KDE Wayland
+  appearance, hardware-rendered captures, real window-manager behavior.
+- No merge, tag, signing or publication; work stops at owner visual
+  approval of a direction (or a mix).
