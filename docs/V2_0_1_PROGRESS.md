@@ -4,12 +4,69 @@ Branch `v2.0.1-development` from published v2.0.0 production commit
 `4a2f36fb2f49e6673e552494d0e3adc0ad37a4e3` (signed tag `v2.0.0`). The
 v2.0.0 release and assets are preserved; nothing is merged to `main`.
 
+## Final hardening round: shortcut race close + Exec escaping (`8b1b2de`)
+
+The remaining findings on the shortcut path are closed in two commits on
+top of `5a56d9b`, following the owner's physical acceptance recorded below
+(AppImage installer 7/7; desktop shortcut creation and removal passed):
+
+- `4841507` — `test(shortcuts): add race and Exec-escaping reproducers`:
+  11 failing reproducers. Symlink, customized-file and in-place-edit swaps
+  injected between validation and the atomic write/removal must be refused
+  and preserved; post-write verification must not follow symlinks; Exec
+  arguments must be quoted for all reserved characters, literal percents
+  doubled, and launcher paths with control characters or `=` refused
+  (Desktop Entry Spec 1.5 §7). RED verified before the fix.
+- `8b1b2de` — `fix(shortcuts): close the validation/write race and complete
+  Exec escaping`: writes and removals re-verify the target immediately
+  before the atomic operation — `O_NOFOLLOW` opens with fstat validation,
+  an inode-and-content re-check before rename/unlink, lstat-based
+  post-write verification, and mkstemp-based records writes. A symlink,
+  customized file, or in-place edit swapped in concurrently is refused and
+  preserved instead of clobbered or deleted. Exec escaping now follows the
+  spec: reserved-character quoting, backtick/dollar escaping, doubled
+  literal percents, file-level value escaping, and refusal of launcher
+  paths containing control characters or `=`. The PKGBUILD `b2sums` entry
+  for `desktop_shortcuts.py` is refreshed and the checksum gate passes.
+
+Tests: the shortcut suite is 30/30 green (19 existing + 11 new); the
+affected surfaces (`test_uninstall_shortcut_cleanup`,
+`test_adversarial_hardening`, `test_manager_qml`) are 152/152 green.
+
+### Artwork-provider smoke kit
+
+`tools/smoke_artwork_provider.py` is an isolated physical smoke test for the
+`163bc53` cached-image artwork provider. Run `python3
+tools/smoke_artwork_provider.py` (exit 0 = PASS; needs mksquashfs, bsdtar,
+zstd on PATH). It regenerates every Ember capture with the current tree via
+the proven capture harness as a subprocess (disposable HOME/XDG tree, no
+live-installation contact) and compares each PNG pixel-for-pixel against the
+qualified baselines in `evidence/v201-ember` (captured at `13cf772`, before
+the optimization). Deterministic rows — real AppImage/deb artwork and the
+drawn worker/letter-tile UI — must match exactly and decide the verdict;
+icon-theme-dependent review rows are reported for information only.
+
+### Limitations (final hardening round)
+
+- A residual microsecond window remains between the final inode/bytes
+  re-check and the `rename`/`unlink` itself; this is inherent to POSIX
+  rename/unlink and cannot be closed without a lock the filesystem does not
+  offer. It is documented here, not silent.
+- The owner's physical acceptance predates this race-closing fix. The fix
+  preserves the user-visible creation/removal behaviour and only adds
+  refusal of concurrently-swapped files, so the acceptance stands; the new
+  race-refusal and Exec-escaping paths are verified with fixtures and
+  injected swaps, not on a physical desktop.
+- Physical KDE Wayland rendering of the optimized artwork path remains NOT
+  TESTED offscreen-only; the smoke kit above is the procedure to close that
+  gap on the owner's machine.
+
 ## v2.0.1 production hardening: shortcuts, uninstall, Ember performance
 
-After the owner's physical acceptance (AppImage 7/7 checks; desktop entry
-mode 755; shortcut removal verified) and approval of the Ember Split
-visual design (unchanged by the work below), three commits harden the
-branch on top of the qualified candidate:
+After the owner's physical acceptance (AppImage installer 7/7 checks;
+desktop shortcut creation and removal passed, with the entry created mode
+755) and approval of the Ember Split visual design (unchanged by the work
+below), three commits harden the branch on top of the qualified candidate:
 
 - `e607e1cb2eaad70d7b7d1a5227daeba667829050` —
   `feat(shortcuts): harden desktop shortcut creation`: symlinks are
