@@ -130,6 +130,7 @@ jobs:
           # A missing Qt Quick runtime dependency fails the job right here.
           runuser -u appinstall-ci -- env QT_QPA_PLATFORM=offscreen \
             python3 /usr/lib/abood-appinstall/manager_qml.py --smoke
+          (cd /tmp && runuser -u appinstall-ci -- env -u PYTHONPATH QT_QPA_PLATFORM=offscreen python3 /usr/lib/abood-appinstall/ember_ui.py)
 
           mkdir -p /home/appinstall-ci/Applications
           printf '%s\n' 'preserve user data' > /home/appinstall-ci/Applications/keep

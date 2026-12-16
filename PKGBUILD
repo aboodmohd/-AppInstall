@@ -17,6 +17,10 @@ source=('install.sh'
         'io.github.aboodmohd.AppInstall.desktop'
         'io.github.aboodmohd.AppInstall.AppImageReview.desktop'
         'confirm.py'
+        'ember_ui.py'
+        'install-ui-EmberSplit.qml'
+        'install-ui-Glow.qml'
+        'install-ui-Action.qml'
         'manager.py'
         'manager_qml.py'
         # QML prototype files. Like the icon sources above, the repo keeps
@@ -102,6 +106,10 @@ b2sums=(
         '2563286866698f11d011ead2d590ddfcb124fc4c22eb401a77f23b5b95ca134470023c2d6584092e7cd9524ef3d939044a7b437918c98beb3fcc5bf92e0a3caf'
         'fc142c2b03f263a36ab1d024beaecebccf29af32e15f7ec78b27b21ccdc81675a812b54dba6015601c6b4d57fb4ba00a54f19f5bad4a97e864b4e450a06375a4'
         'd88a92e0604dbbc17ab40e88f96d7027e30b395e647664d9fca624a36ec299e2419e0f9b1d7ab6aab3f73653e4397297d5dfcb9d973cdcd29aa60754fca0733e'
+        '07e68b434a77f68a54e12b7dc7a1a135da84ce4034c7e01698552d20a648adec573b3c02d66a54e1080d4e4c735b7018b1a5a868631373397a42527618135bf2'
+        '93a82dddba3063556e29002bb9b3fff9a484793fccb93d29cf0f6ffa380bd7bfc3dc7cf42b698426a4e877a3ca47ec1cfa660f713b44c9f803ca2cfc21a57c3a'
+        '173f963d2020412cddd153f7ab61b983f504129cbaa5846194039704cd7a85fa6060657a3bf4b4446b7a647b261a80e640b116d82d15a31f95ad608f1c814b70'
+        '48c94e746f0f88aaf334b1ff18c0fe1957952221fcd61a03ced4e96126b016a101efbdb14c6fdd45805f84f87b48f6564f231b65e7f50363cad7ac7e6dfdffa4'
         '3887651dae4ffadfd39dfbcd4cd34b44aec5ab980e691cf31bd90a35ccba985609310d3ae0c91fa42843f635a7fa4b25df405a0525a5b1b9793b777f486bed7e'
         '1ff02125efb5410ac25bcb8c17f711fdfe58469431b643602a91642a4777d5700d18c987c060daa8dfb839c746bdadc6b00e38fab40f10f4eb9d345d6d854a9e'
         '45989cba16c5c75e2350ec185e4a0e86ed4f7646e8a612f6e1d1ef15c9a46a7048e1f47508440f549a2c1f154cdee45d30664de5a92acadae724e58995f0fa32'
@@ -143,7 +151,7 @@ b2sums=(
         '8eb1b5b93f7c5ba778fe9eb931cd747cadb3e275762884589a9d9dd063a09db1076ce421119d0f32bf207fda1db2772e9f4ffa8520342bcc3d6243fec4a49311'
         '2f25cc87d03ca14c8c84cd235c25b67aea54a0c135ba3e75e9e0e2e28170610a0b387552a700e053563a28df5f187cd0996da16c964b4ee217eb874b13323e92'
         '636365e1f4cda3878c863cfc83ba84ddf7f531bd9306d616639e750fe6ab6c704817c580b48b2a528251a84fa5feca4a70d1710bb785dfac22e4cfd28dd4cac6'
-        'ec1cf0494f8efa0bf2cba814ae39d3d0d999d459ac1b96d40d6b8ff770d298cbdb1e75c0f10f543be5617c25fd30c035503422ec2b5f24c420283e6d68d97566'
+        'c50e5e636726eebe8a1048413ee7052bdde941b12365851afedcd45b590bf1b50ccfeb06a243df7ed9f4a7ab6f05f9eaac43103bd583fc7fb5eccc268319e4a9'
         'c8428be68742265c4e5fe78359fb1746fb68be592c7e18c054feba8b1891d087839c26382c19e75990968255b08a55b8a6e6c65a1631cce94a74afd924e3309a'
         'af14461c2b05d9a06a1c5c0b73d2950ac2f22c89c3737f46d9d65b10de8424c7e5fd27ba0a5774451fc038fc207caab12f22822c8223e88bff967852e7c3cbd9'
         'fb989f8ee11448944229f9268b47ac9c645191f1cf58943837b3215dd596decf989bd023d8bf7b1444f5d3be36aa58059e86e8693d192c606d6c3fe43ec47c77'
@@ -156,7 +164,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        'e8037ba90fb9bc0a4dd1dede65abb72d34a7bff9400bb1a53a0c5176e92858677cdd418702ebc5feb102108374f734bc2913e04d8cafc4d066274930a065f937'
+        'ce9f412d85def297b6f970e1e801dc9a4a50015e9f259fd8464f0b1396613773b7035aa41c9ff146e780295684dc9fd2382d4d6562b56b8c1201d56dd8f980f9'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -172,6 +180,10 @@ b2sums=(
         '52d35713d301522f310302200c6dc53d2b79f683002814cc39fcc0667bb1957b27f28d50d0311c07e8a558a02f617a20858d49d7cd4275d7943a69f60bb9601a'
 )
 package() {
+    install -Dm0644 "$srcdir/ember_ui.py" "$pkgdir/usr/lib/$pkgname/ember_ui.py"
+    for scene in EmberSplit Glow Action; do
+        install -Dm0644 "$srcdir/install-ui-$scene.qml" "$pkgdir/usr/lib/$pkgname/install_ui/$scene.qml"
+    done
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
     for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py installation_audit.py desktop_shortcuts.py; do

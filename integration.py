@@ -35,7 +35,7 @@ mimes = [
     'application/zip',
 ]
 modules = (
-    'integration.py', 'source_transaction.py', 'confirm.py',
+    'integration.py', 'source_transaction.py', 'confirm.py', 'ember_ui.py',
     'package_meta.py', 'install_mode.py', 'ui_style.py', 'qt_compat.py', 'settings.py', 'appimage_backend.py', 'appimage_updates.py', 'fuse_probe.py',
     'native_backend.py', 'container_backend.py', 'container_ui.py', 'install_engine.py',
     'launch_monitor.py', 'lazy_imports.py', 'manager.py', 'manager_qml.py', 'result_ui.py',
@@ -56,7 +56,8 @@ icon_destinations = tuple(
 # AppCard.qml, and the qmldir import descriptor. manager_qml.py resolves
 # QML_DIR = Path(__file__).parent / 'manager_ui', so these must land in
 # $state/manager_ui/ alongside the deployed manager_qml.py.
-qml_sources = ('manager_ui/qmldir', 'manager_ui/Theme.qml',
+qml_sources = ('install_ui/EmberSplit.qml', 'install_ui/Action.qml', 'install_ui/Glow.qml',
+               'manager_ui/qmldir', 'manager_ui/Theme.qml',
                'manager_ui/main.qml', 'manager_ui/AppCard.qml')
 qml_destinations = tuple(state / s for s in qml_sources)
 uninstalling = sys.argv[1:] == ['--uninstall']
@@ -188,6 +189,7 @@ def cleanup_manager_directories():
     """
     directories = (
         state / 'manager_ui',
+        state / 'install_ui',
         state / 'launchers',
         state / '__pycache__',
     )

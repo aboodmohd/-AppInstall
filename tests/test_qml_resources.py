@@ -73,7 +73,9 @@ class QmlResourceDeploymentTests(unittest.TestCase):
         self.run_integration().check_returncode()
         for name in ('Glow.qml', 'local.txt'):
             self.state('install_ui', name).write_text('mine')
-        self.run_integration('--uninstall').check_returncode()
+        result = self.run_integration('--uninstall')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Preserved modified', result.stderr)
         self.assertFalse(self.state('install_ui', 'Action.qml').exists())
         for name in ('Glow.qml', 'local.txt'):
             self.assertEqual(self.state('install_ui', name).read_text(), 'mine')

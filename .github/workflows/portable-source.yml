@@ -49,7 +49,7 @@ jobs:
               ;;
             arch)
               pacman -Syu --noconfirm
-              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg
+              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg pyside6 qt6-declarative
               ;;
             alpine)
               apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow gnupg gpgv
@@ -97,6 +97,7 @@ jobs:
               test -x "$HOME/.local/bin/abood-appinstall"
               test "$("$HOME/.local/bin/abood-appinstall" --version)" = "appinstall '"$version"'"
               test -f "$HOME/.local/share/appinstall/manager_ui/main.qml"
+              (cd "$HOME" && env -u PYTHONPATH python3 "$HOME/.local/share/appinstall/ember_ui.py")
               test -f "$HOME/.local/share/appinstall/repository_catalog.py"
               test -f "$HOME/.local/share/appinstall/portable_update.py"
               python3 ../ci_portable_upgrade.py "$PWD"
