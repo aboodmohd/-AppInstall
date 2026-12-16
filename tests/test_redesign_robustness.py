@@ -61,12 +61,12 @@ class RedesignRobustnessTests(unittest.TestCase):
             window = confirm_module.review_window(
                 target, 'flatpakref', {'appid': 'io.example.NoSuchApp'},
                 'No Icon App', 'desc', '', '')
-            labels = window.findChildren(QtWidgets.QLabel)
-            icons = [w for w in labels if w.objectName() == 'appIcon']
-            self.assertEqual(len(icons), 1)
-            pixmap = icons[0].pixmap()
-            self.assertFalse(pixmap.isNull())
-            self.assertGreater(pixmap.width(), 32)
+            icon = window.scene.findChild(QtCore.QObject, 'appIcon')
+            self.assertTrue(icon.property('source').toString().startswith('data:image/png;base64,'))
+            from qt_compat import QtGui
+            import base64
+            image = QtGui.QImage.fromData(base64.b64decode(icon.property('source').toString().split(',')[1]))
+            self.assertGreater(image.width(), 32)
             window.close(); window.deleteLater()
 
     def test_small_screen_minimum_width_is_sane(self):
@@ -79,12 +79,15 @@ class RedesignRobustnessTests(unittest.TestCase):
             target.write_bytes(b'x')
             window = confirm_module.review_window(
                 target, 'deb', {'appid': ''}, 'Deb App', 'desc', '', '{}')
-            texts = {b.text() for b in window.findChildren(QtWidgets.QPushButton)}
+            texts = {window.scene.findChild(QtCore.QObject, key).property('label')
+                     for key in ('primary', 'secondary')}
             self.assertTrue(any('Install' in t for t in texts))
             self.assertTrue(any('Cancel' in t for t in texts))
-            install = window.findChild(QtWidgets.QPushButton, '')
-            toggles = window.findChildren(QtWidgets.QToolButton)
-            self.assertTrue(any(t.objectName() == 'detailToggle' for t in toggles))
+            window.show()
+            self.app.processEvents()
+            self.assertTrue(window.scene.findChild(QtCore.QObject, 'primary').hasActiveFocus())
+            self.assertTrue(window.scene.findChild(QtCore.QObject, 'diagnostics').isVisible())
+            self.assertTrue(window.scene.findChild(QtCore.QObject, 'detailToggle').property('activeFocusOnTab'))
             window.close(); window.deleteLater()
 
     def test_result_dialogs_render(self):
@@ -124,8 +127,10 @@ class RedesignRobustnessTests(unittest.TestCase):
                 target.write_bytes(b'x')
                 window = confirm_module.review_window(
                     target, 'appimage', {'appid': ''}, 'Themed App', 'd', '', '')
-                self.assertTrue(window.styleSheet())
-                self.assertIn('warningBanner', window.styleSheet())
+                self.assertEqual(window.scene.property('dark'), theme == 'dark')
+                notice = window.scene.findChild(QtCore.QObject, 'securityNotice')
+                self.assertIn('sources you trust', notice.property('text'))
+                self.assertEqual(notice.property('color'), window.scene.property('ink'))
                 window.close(); window.deleteLater()
         ui_style.apply_theme(app, 'auto')
 

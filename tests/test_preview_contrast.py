@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PreviewContrastTests(unittest.TestCase):
     def test_package_review_uses_readable_window_text(self):
-        source = (ROOT / "confirm.py").read_text(encoding="utf-8")
-        self.assertIn("subtitle.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("key.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("notice.setStyleSheet('color: palette(window-text);')", source)
+        source = (ROOT / "install_ui/EmberSplit.qml").read_text(encoding="utf-8")
+        self.assertIn('color: root.ink', source)
+        self.assertIn('textFormat: Text.PlainText', source)
+        self.assertIn('objectName: "securityNotice"', source)
         self.assertNotIn("color: palette(mid);", source)
 
     def test_container_review_and_status_use_readable_window_text(self):

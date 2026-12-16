@@ -69,6 +69,18 @@ class EmberDialog(QtWidgets.QDialog):
         self.scene.setProperty("active", False)
         super().hideEvent(event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.view.setFocus()
+        QtCore.QTimer.singleShot(0, self._focus_action)
+
+    def _focus_action(self):
+        for key in ('primary', 'secondary'):
+            button = self.scene.findChild(QtCore.QObject, key)
+            if button.isVisible():
+                button.forceActiveFocus()
+                break
+
     def _request(self, action):
         if action in self._actions:
             self.requested.emit(action)

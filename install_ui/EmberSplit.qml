@@ -59,6 +59,7 @@ Item {
         Glow { anchors.centerIn: art; width: rail.width * 1.5; height: width; glowColor: root.status; intensity: dark ? 0.24 : 0.34 }
         Image {
             id: art
+            objectName: "appIcon"
             anchors.horizontalCenter: parent.horizontalCenter
             y: parent.height * 0.23
             width: Math.min(172, rail.width * 0.68, root.height * 0.28)
@@ -157,6 +158,7 @@ Item {
                     }
                 }
                 Action {
+                    objectName: "detailToggle"
                     visible: !!m.technical && !m.transaction
                     surface: root; link: true
                     label: (expanded ? "▾  " : "▸  ") + (stage === "review" ? "Advanced details" : "Technical details")
@@ -169,17 +171,16 @@ Item {
             id: footer
             anchors { bottom: parent.bottom; left: parent.left; right: parent.right }
             spacing: 8
-            Repeater {
-                model: (m.actions || []).filter(a => ["diagnostics","logs","copy"].indexOf(a) >= 0)
-                Action {
-                    surface: root; link: true
-                    label: ({diagnostics:"Application Diagnostics",logs:"View Logs",copy:"Copy Details"})[modelData]
-                    onClicked: root.requested(modelData)
-                }
+            Action { id: diagnostics; objectName: "diagnostics"; surface: root; link: true; visible: has("diagnostics"); label: "Application Diagnostics"; onClicked: root.requested("diagnostics") }
+            Action { id: logs; surface: root; link: true; visible: has("logs"); label: "View Logs"; onClicked: root.requested("logs") }
+            Action { id: copy; surface: root; link: true; visible: has("copy"); label: "Copy Details"; onClicked: root.requested("copy") }
+            Item {
+                width: Math.max(0, footer.width - 2 - [diagnostics, logs, copy, primary, secondary].reduce((sum, item) => sum + (item.visible ? item.width + 8 : 0), 0))
+                height: 1
             }
-            Item { width: Math.max(0, footer.width - primary.width - secondary.width - (has("diagnostics") ? 185 : has("copy") ? 210 : 18)); height: 1 }
             Action {
                 id: secondary
+                objectName: "secondary"
                 surface: root
                 property string actionId: has("cancel") ? "cancel" : has("close") ? "close" : has("done") ? "done" : ""
                 visible: !!actionId
