@@ -1,0 +1,94 @@
+# AppInstall v2.0.1 — Desktop Reliability & UI Refresh: progress
+
+Branch `v2.0.1-development` from published v2.0.0 production commit
+`4a2f36fb2f49e6673e552494d0e3adc0ad37a4e3` (signed tag `v2.0.0`). The
+v2.0.0 release and assets are preserved; nothing is merged to `main`.
+
+## M0 — Investigation & baseline: PASS (`e976a76`)
+
+- Root causes recorded in `docs/V2_0_1_M0_FINDINGS.md`: user-scope
+  desktop-id shadowing of the native entry, stale Exec targets after
+  partial removal, legacy `appinstall-uninstall` leftovers; KDE
+  symlink/trust overlay behaviour (path-based mitigation, no global
+  setting touched).
+- Before-screenshots: `evidence/v201-before/` — 22 PNGs (confirm review
+  for 7 formats, container preview, URL installer, success/failure;
+  light+dark), captured by `tools/capture_v201_dialogs.py` in isolated
+  profiles. No live installation was modified.
+
+## M1 — Duplicate prevention & migration: PASS (`6ebfd94`)
+
+- `installation_audit.py`: injectable read-only detection of native
+  (pacman/dpkg/rpm), source/portable (launcher + deployment.json),
+  system/user desktop entries, stale/generic Exec targets, version
+  mismatches and the legacy uninstaller.
+- Doctor: `duplicate-installation` check (pass/fail/unknown) with a
+  guided `appinstall migrate-duplicates` repair.
+- Migration: ownership-verified only (deployment.json-recorded files),
+  timestamped backups under state home, trust state/containers/
+  registries/user data untouched; newer-source installs are guided,
+  never auto-removed; repeated installs stay single-entry (tested).
+
+## M2 — Clean desktop shortcuts: PASS (`ea50053`)
+
+- My Apps menu: **Add to Desktop** / **Remove Desktop Shortcut**
+  (visible when a standalone launcher exists; new `hasStandaloneLauncher`
+  model role + bridge slots).
+- `desktop_shortcuts.py`: regular executable `.desktop` files (never
+  symlinks) in `XDG_DESKTOP_DIR` from `user-dirs.dirs` (localized names
+  honored), real icon/name/standalone launcher preserved, content-hash
+  ownership records, duplicate retirement, user-customized shortcuts
+  never overwritten or removed.
+
+## M3 — Installation confirmation UI: PASS (`eb335cb`)
+
+- `confirm.py` redesigned in the shared design system (`ui_style.py`:
+  detail cards, metadata chips, amber security banner, section labels,
+  detail toggles): large icon (real, themed, or letter-tile fallback),
+  prominent name, format/size chips, grouped Installation Details card,
+  visible security warning, collapsible Advanced details, subtle
+  Diagnostics access, one primary Install + ghost Cancel, keyboard
+  focus on Install, accessible names, native accent color (no purple
+  default), palette-derived light/dark.
+- Applied consistently: AppImage, Flatpak bundle/ref/repo, DEB/RPM
+  (confirm + container_ui banner/cards), Arch and portable archive
+  (engine flows already routed through confirmation in v2.0.0).
+  All safeguards retained (exit codes 0/1/2/3, probe mode, strategy and
+  container warnings text unchanged).
+
+## M4 — Progress & results: PASS (`08cbf96`)
+
+- `result_ui.py` redesigned: SuccessDialog (icon+name, green verified
+  banner, Open Application primary + Done), FailureDialog (icon,
+  headline, category chip, red banner, collapsible Technical details,
+  View Logs/Copy Details, Retry only when caller-proved safe).
+- `ProgressPanel`: stage label + determinate-or-indeterminate bar
+  (percentages never faked) + optional real cancel callback; adopted by
+  `container_ui.Workflow` (stage text/bar preserved via compatibility
+  aliases). URL installer progress page shares the design stylesheet.
+  Success shown only after backend verification (unchanged contract).
+
+## M5 — Performance & regression: PASS
+
+- Full isolated suite: **1195 tests OK (skipped=2)** at the M5 test
+  commit set; redesign robustness (`tests/test_redesign_robustness.py`):
+  long names, missing icons (letter tile), small screens, 1.5x scaling,
+  light/dark stylesheet application, progress-panel honesty modes.
+- Measurements (host, `tools/benchmark_m0.py --populated`, 3 runs):
+  CLI warm 0.005 s / 12,608 KiB peak; QML smoke warm 1.117 s / 151,288 KiB;
+  idle CPU 0.1 % (timer enabled); idle RSS 152,172 KiB; first/repeat
+  inventory 26.0 ms / 1.2 ms. No regression vs v2.0.0 baseline
+  (0.0056 s, 1.22 s, 0.1 %, ~150,772 KiB); dialog code paths are not
+  startup hot paths. Raw JSON: `/tmp/opencode/v201-bench.json` (host-local).
+- After-screenshots: `evidence/v201-after/` (22 PNGs, same fixtures).
+- Hosted matrix at the exact M5 candidate commit: recorded below after
+  the run (13 workflows; IDs appended in the closing docs commit).
+
+## Limitations
+
+- Physical KDE trust/menu behaviour for the new shortcuts, and the
+  redesigned dialogs on a real Wayland session, remain **NOT TESTED**
+  pending owner review (offscreen captures only).
+- Duplicate-install diagnostics on the owner's own machine were not run
+  (live installation untouched by design; fixtures only).
+- Idle RSS and portable-size targets remain as documented for v2.0.0.
