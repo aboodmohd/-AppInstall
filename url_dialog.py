@@ -101,7 +101,8 @@ class UrlInstallDialog(QDialog):
         self.worker = None
         self.cancel = threading.Event()
         self._build_ui()
-        self.setStyleSheet(ui_style.primary_button_stylesheet(self)
+        self.setStyleSheet(ui_style.design_stylesheet(self)
+                           + ui_style.primary_button_stylesheet(self)
                            + ui_style.ghost_button_stylesheet(self))
 
     # ── layout ─────────────────────────────────────────────────────────

@@ -116,15 +116,12 @@ class Workflow(QDialog):
         self.description.setAccessibleName('Package details')
         desc_layout.addWidget(self.description)
         layout.addWidget(self.desc_card)
-        status=QHBoxLayout(); status.setSpacing(12)
-        self.stage_label=QLabel('')
-
-        self.stage_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.stage_label.setStyleSheet('color: palette(window-text); font-weight: 600;')
-        status.addWidget(self.stage_label,1)
-        self.bar=QProgressBar(); self.bar.setRange(0,0); self.bar.setTextVisible(False)
-        self.bar.setFixedWidth(200); status.addWidget(self.bar,0); self.bar.hide()
-        layout.addLayout(status)
+        import result_ui as _result_ui
+        self.progress_panel=_result_ui.ProgressPanel(self)
+        # Compatibility aliases for existing call sites/tests.
+        self.stage_label=self.progress_panel.stage_label
+        self.bar=self.progress_panel.bar
+        layout.addWidget(self.progress_panel)
         self.logs=QPlainTextEdit(); self.logs.setReadOnly(True); self.logs.setMaximumBlockCount(5000)
         layout.addWidget(self.logs,1)
         line=QFrame(); line.setFrameShape(QFrame.Shape.HLine); layout.addWidget(line)
@@ -158,7 +155,7 @@ class Workflow(QDialog):
     def work(self,callback,success,label=''):
         if self.job and self.job.isRunning(): return  # duplicate-click guard
         self.action.setEnabled(False); self.close_button.setEnabled(False)
-        self.stage_label.setText(label); self.bar.show()
+        self.progress_panel.start(label)
         self.retry_callback=callback if callback==self.read else None
         self.job=Job(callback, self); self.jobs.append(self.job)
         self.job.progress.connect(self.logs.appendPlainText); self.job.done.connect(success); self.job.failed.connect(self.failure)
@@ -174,7 +171,7 @@ class Workflow(QDialog):
         job.callback=None
         if job in self.jobs: self.jobs.remove(job)
         if self.job is job: self.job=None
-        self.bar.hide(); self.stage_label.setText(''); self.close_button.setEnabled(True)
+        self.progress_panel.stop(); self.close_button.setEnabled(True)
         job.deleteLater()
     def failure(self,message):
         if self.batch_result != 0:
@@ -281,7 +278,7 @@ class Workflow(QDialog):
             open_app=(lambda: engine.launch(app_key)) if app_key is not None else None
             result_ui.SuccessDialog(record.get('application_name',record['name'])+' '+record['version'],
                                     'Installed in its '+('Debian' if record['kind']=='deb' else 'Fedora')+' container.',
-                                    open_app).exec()
+                                    open_app, icon=record.get('icon','') or record.get('icon_name','')).exec()
     def verify_launch(self):
         verified=QMessageBox.question(self,'Verify launch','Did the application window open correctly?')==QMessageBox.StandardButton.Yes
         self.info['launch_verified']=verified

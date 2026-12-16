@@ -1,7 +1,7 @@
 """Shared visual theme for AppInstall dialogs. Follows the system palette."""
 import os
 
-from qt_compat import QtGui
+from qt_compat import QtCore, QtGui
 import settings
 QColor = QtGui.QColor
 QPalette = QtGui.QPalette
@@ -251,6 +251,26 @@ def design_stylesheet(widget):
     return (card_stylesheet(widget) + chip_stylesheet(widget) +
             warning_banner_stylesheet(widget) + section_label_stylesheet(widget) +
             detail_toggle_stylesheet(widget))
+
+
+def letter_tile_pixmap(name, size=96):
+    """Deterministic fallback icon tile when no real icon is available."""
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+    painter.setBrush(QColor('#3d7ea6'))
+    painter.drawRoundedRect(0, 0, size, size, size * 0.22, size * 0.22)
+    painter.setPen(QColor('#ffffff'))
+    font = painter.font()
+    font.setPixelSize(int(size * 0.5))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.drawText(pixmap.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                     (name or '?')[:1].upper())
+    painter.end()
+    return pixmap
 
 
 def choose_package(parent):

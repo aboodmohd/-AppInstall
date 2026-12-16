@@ -158,25 +158,8 @@ SHORT_FORMATS = {'flatpakref': 'Flatpak ref', 'flatpak': 'Flatpak bundle',
 
 def _letter_tile(name, size=96):
     """Deterministic fallback icon tile when no real icon is available."""
-    from qt_compat import QtGui
-    from qt_compat import QtCore
-    pixmap = QtGui.QPixmap(size, size)
-    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
-    painter = QtGui.QPainter(pixmap)
-    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-    color = QtGui.QColor('#3d7ea6')
-    painter.setPen(QtCore.Qt.PenStyle.NoPen)
-    painter.setBrush(color)
-    painter.drawRoundedRect(0, 0, size, size, size * 0.22, size * 0.22)
-    painter.setPen(QtGui.QColor('#ffffff'))
-    font = painter.font()
-    font.setPixelSize(int(size * 0.5))
-    font.setBold(True)
-    painter.setFont(font)
-    painter.drawText(pixmap.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
-                     (name or '?')[:1].upper())
-    painter.end()
-    return pixmap
+    import ui_style
+    return ui_style.letter_tile_pixmap(name, size)
 
 
 def review_window(file, kind, ref, name, description, icon, details):
