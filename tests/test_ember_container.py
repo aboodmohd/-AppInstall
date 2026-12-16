@@ -5,6 +5,15 @@ from pathlib import Path
 
 
 class ContainerScene(unittest.TestCase):
+    def test_real_worker_action_gates(self):
+        for args in ([], ['--open']):
+            proc = subprocess.run([sys.executable, 'tools/ci_container_ui_lifecycle.py', *args],
+                                  cwd=Path(__file__).resolve().parents[1], timeout=50,
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn('Traceback', proc.stderr)
+            self.assertIn('PASS:', proc.stdout)
+
     def test_close_during_job_and_unverified_record(self):
         subprocess.run([sys.executable, '-c', """
 from unittest.mock import patch, Mock

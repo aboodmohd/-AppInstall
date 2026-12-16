@@ -32,7 +32,7 @@ def independent_decode(data):
 
 class OwnerFixtureTests(unittest.TestCase):
     def test_fixture_icon_is_a_decodable_png(self):
-        with tempfile.TemporaryDirectory(prefix='appinstall-owner-fixtures-') as tmp:
+        with tempfile.TemporaryDirectory(prefix='appinstall-owner-fixtures-', dir=Path.home()) as tmp:
             result = subprocess.run(['bash', str(SCRIPT), tmp], cwd=ROOT,
                                     capture_output=True, text=True, timeout=180)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -87,7 +87,7 @@ Item {
             visible: !!m.source && !compact && root.height > 510
             x: 32; y: parent.height - 66; width: parent.width - 64; spacing: 6
             Tag { text: "SOURCE" }
-            Label { text: m.source || ""; font.family: "monospace"; font.pixelSize: 12; color: muted; maximumLineCount: 1; elide: Text.ElideMiddle }
+            Label { objectName: "packageSource"; text: m.source || ""; font.family: "monospace"; font.pixelSize: 12; color: muted; wrapMode: Text.NoWrap; elide: Text.ElideMiddle }
         }
     }
     Item {

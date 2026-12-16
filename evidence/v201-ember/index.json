@@ -1,0 +1,132 @@
+{
+  "AppImage-dark": {
+    "detected": "appimage",
+    "sha256": "4357ef1dbf07873916aed4b5a5e4661cbeca7c8829bceac8d6fba1d49b1a12b6",
+    "filename": "probe.AppImage"
+  },
+  "deb-dark": {
+    "detected": "deb",
+    "sha256": "4ff9b9ddc9435aa7800e074e052fb8321f29b06f2683563348112971111ca3d5",
+    "filename": "owner-probe_1.0_all.deb"
+  },
+  "rpm-dark": {
+    "detected": "rpm",
+    "sha256": "ad64eda44df5151132f3b0479f7fee8b3067094cab9e67bd0f9a75603d360e95",
+    "filename": "example.rpm"
+  },
+  "flatpakref-dark": {
+    "detected": "flatpakref",
+    "sha256": "1bda2b718d6dc69b31be151bfe2718e9d4bbe91546be67d2fa2a995ff0bc78ac",
+    "filename": "ownerprobe.flatpakref"
+  },
+  "flatpakrepo-dark": {
+    "detected": "flatpakrepo",
+    "sha256": "274a221419d41eb92eb544a47fb07d18f1f00040466e58ad1ecd34538e315811",
+    "filename": "ownerprobe.flatpakrepo"
+  },
+  "flatpak-dark": {
+    "detected": "flatpak",
+    "sha256": "054edec1d0211f624fed0cbca9d4f9400b0e491c43742af2c5b0abebf0c990d8",
+    "filename": "ownerprobe.flatpak"
+  },
+  "pkg.tar.xz-dark": {
+    "detected": "arch-package",
+    "sha256": "773718924e0fa146e861dee304d17297abaa301949d7bcaf769a3ecb9fa09f01",
+    "filename": "ownerprobe-1.0-1-x86_64.pkg.tar.xz"
+  },
+  "tar.gz-dark": {
+    "detected": "portable-archive",
+    "sha256": "8b359fd8a62fbd47c9c6b9709c8aca688b5d747193df3c9f06189fcdf857cf06",
+    "filename": "ownerprobe-portable.tar.gz"
+  },
+  "pkg.tar.zst-dark": {
+    "detected": "arch-package",
+    "sha256": "a00e1130ebd6cb1ba6ce063657903b9f336535e0a8601d7870b7416f75ffb7c9",
+    "filename": "ownerprobe.pkg.tar.zst"
+  },
+  "tar.zst-dark": {
+    "detected": "portable-archive",
+    "sha256": "3d49be5ca25cb1399165de378c5b0599f4884cc589c0fd801b36cf18fa4f256e",
+    "filename": "ownerprobe.tar.zst"
+  },
+  "tar.bz2-dark": {
+    "detected": "portable-archive",
+    "sha256": "09313b7fc02a9ad22b46c913215456548b582228dae13709e70834bb98ec8a67",
+    "filename": "ownerprobe.tar.bz2"
+  },
+  "tar.xz-dark": {
+    "detected": "portable-archive",
+    "sha256": "bf5c22cc1ffddae6103a22a2ed4dfe8ec63ff59d72c0d7683d7b569a2d7c7b81",
+    "filename": "ownerprobe.tar.xz"
+  },
+  "zip-dark": {
+    "detected": "portable-archive",
+    "sha256": "19d2890882288360fb13c8d4cdb81eca6e4fd8713b901bca63264afd310444bd",
+    "filename": "ownerprobe.zip"
+  },
+  "AppImage-light": {
+    "detected": "appimage",
+    "sha256": "4357ef1dbf07873916aed4b5a5e4661cbeca7c8829bceac8d6fba1d49b1a12b6",
+    "filename": "probe.AppImage"
+  },
+  "deb-light": {
+    "detected": "deb",
+    "sha256": "4ff9b9ddc9435aa7800e074e052fb8321f29b06f2683563348112971111ca3d5",
+    "filename": "owner-probe_1.0_all.deb"
+  },
+  "rpm-light": {
+    "detected": "rpm",
+    "sha256": "ad64eda44df5151132f3b0479f7fee8b3067094cab9e67bd0f9a75603d360e95",
+    "filename": "example.rpm"
+  },
+  "flatpakref-light": {
+    "detected": "flatpakref",
+    "sha256": "1bda2b718d6dc69b31be151bfe2718e9d4bbe91546be67d2fa2a995ff0bc78ac",
+    "filename": "ownerprobe.flatpakref"
+  },
+  "flatpakrepo-light": {
+    "detected": "flatpakrepo",
+    "sha256": "274a221419d41eb92eb544a47fb07d18f1f00040466e58ad1ecd34538e315811",
+    "filename": "ownerprobe.flatpakrepo"
+  },
+  "flatpak-light": {
+    "detected": "flatpak",
+    "sha256": "054edec1d0211f624fed0cbca9d4f9400b0e491c43742af2c5b0abebf0c990d8",
+    "filename": "ownerprobe.flatpak"
+  },
+  "pkg.tar.xz-light": {
+    "detected": "arch-package",
+    "sha256": "773718924e0fa146e861dee304d17297abaa301949d7bcaf769a3ecb9fa09f01",
+    "filename": "ownerprobe-1.0-1-x86_64.pkg.tar.xz"
+  },
+  "tar.gz-light": {
+    "detected": "portable-archive",
+    "sha256": "8b359fd8a62fbd47c9c6b9709c8aca688b5d747193df3c9f06189fcdf857cf06",
+    "filename": "ownerprobe-portable.tar.gz"
+  },
+  "pkg.tar.zst-light": {
+    "detected": "arch-package",
+    "sha256": "a00e1130ebd6cb1ba6ce063657903b9f336535e0a8601d7870b7416f75ffb7c9",
+    "filename": "ownerprobe.pkg.tar.zst"
+  },
+  "tar.zst-light": {
+    "detected": "portable-archive",
+    "sha256": "3d49be5ca25cb1399165de378c5b0599f4884cc589c0fd801b36cf18fa4f256e",
+    "filename": "ownerprobe.tar.zst"
+  },
+  "tar.bz2-light": {
+    "detected": "portable-archive",
+    "sha256": "09313b7fc02a9ad22b46c913215456548b582228dae13709e70834bb98ec8a67",
+    "filename": "ownerprobe.tar.bz2"
+  },
+  "tar.xz-light": {
+    "detected": "portable-archive",
+    "sha256": "bf5c22cc1ffddae6103a22a2ed4dfe8ec63ff59d72c0d7683d7b569a2d7c7b81",
+    "filename": "ownerprobe.tar.xz"
+  },
+  "zip-light": {
+    "detected": "portable-archive",
+    "sha256": "19d2890882288360fb13c8d4cdb81eca6e4fd8713b901bca63264afd310444bd",
+    "filename": "ownerprobe.zip"
+  }
+}

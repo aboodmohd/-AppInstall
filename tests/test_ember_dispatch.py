@@ -7,6 +7,53 @@ import install_engine as engine
 
 
 class Dispatch(unittest.TestCase):
+    def test_debian_requires_installed_status(self):
+        info = dict(kind='deb', _plan_backend='native-deb', package_id='deb:example', version='1')
+        with patch.object(engine.subprocess,'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '1'
+            with self.assertRaises(engine.VerificationError):
+                engine._verify(info, {})
+            run.return_value.stdout = 'installed\t1'
+            self.assertEqual(engine._verify(info, {}), {})
+
+    def test_native_consumes_approved_bytes(self):
+        for kind in ('deb','rpm'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/('example.'+kind)
+                path.write_bytes(b'approved')
+                info = dict(kind=kind, name='example', version='1', file=str(path), size=8,
+                            sha256=hashlib.sha256(b'approved').hexdigest())
+                planned = dict(inspection=info,backend='native-'+kind,mutating_supported=True)
+                def install(data):
+                    path.write_bytes(b'other')
+                    self.assertEqual(Path(data['file']).read_bytes(),b'approved')
+                    raise StopIteration
+                with patch.object(engine,'plan',return_value=planned), patch('native_backend.install',side_effect=install):
+                    with self.assertRaises(StopIteration):
+                        engine.install_file(path,confirmer=lambda _: True)
+
+    def test_flatpak_consumes_approved_bytes(self):
+        for kind in ('flatpak','flatpakref','flatpakrepo'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/('example.'+kind)
+                data = {'flatpakref':b'[Flatpak Ref]\nName=org.example.App\n',
+                        'flatpakrepo':b'[Flatpak Repo]\nTitle=Example\nUrl=https://example.org/\n'}.get(kind,b'bundle')
+                path.write_bytes(data)
+                def run(args):
+                    if args[0] in ('remote-add','install'):
+                        path.write_bytes(b'other')
+                        self.assertEqual(Path(args[-1]).read_bytes(), data)
+                        raise StopIteration
+                    return engine.subprocess.CompletedProcess(args,0,stdout='x86_64\n')
+                with patch.object(engine.shutil,'which',return_value='/bin/flatpak'), \
+                     patch.object(engine,'_run_flatpak',side_effect=run), \
+                     patch.object(engine,'_flatpak_bundle_ref',return_value='app/org.example.App/x86_64/stable'), \
+                     patch.object(engine.subprocess,'run') as probe:
+                    probe.return_value.returncode = 1
+                    with self.assertRaises(StopIteration):
+                        engine.install_file(path,confirmer=lambda _:True)
+
     def test_missing_user_export_is_partial_success(self):
         info = dict(kind='flatpakref', file='file.flatpakref', package_id='org.example.App',
                     architecture='x86_64', branch='beta')

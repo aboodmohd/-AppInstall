@@ -4,6 +4,15 @@ Branch `v2.0.1-development` from published v2.0.0 production commit
 `4a2f36fb2f49e6673e552494d0e3adc0ad37a4e3` (signed tag `v2.0.0`). The
 v2.0.0 release and assets are preserved; nothing is merged to `main`.
 
+## Ember Split — qualification in progress
+
+The selected A interface supersedes the earlier Widgets visuals. RED → implementation:
+host `2691848` → `8431948`; deployment `f7147dd` → `0eceab2`; review
+`8ecd8ee` → `b01a6b0`; container `aedc306` → `72feadd`; dispatch
+`f8e1962` → `44295d9`; URL `23545fd` → `becc19f`; matrix `d2c38ce`.
+See [captures and measurements](../evidence/v201-ember/README.md).
+Physical owner acceptance remains pending.
+
 ## M0 — Investigation & baseline: PASS (`e976a76`)
 
 - Root causes recorded in `docs/V2_0_1_M0_FINDINGS.md`: user-scope

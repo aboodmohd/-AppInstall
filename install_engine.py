@@ -22,6 +22,7 @@ Usage:
     install_engine.py --install [--extract] [--yes] FILE
 """
 import configparser
+from contextlib import contextmanager as _contextmanager
 import hashlib
 import json
 import os
@@ -692,6 +693,31 @@ def _safe_member_target(root, name):
     return target
 
 
+@_contextmanager
+def _portable_tar(path):
+    try:
+        archive = tarfile.open(path, 'r:*')
+    except tarfile.ReadError:
+        if _head(path, 4) != b'\x28\xb5\x2f\xfd':
+            raise
+        # Python before 3.14 lacks tarfile zstd. Decompress only; the same
+        # Python checks below still control every member and destination.
+        with subprocess.Popen(['zstd', '-dc', '--', str(path)], stdout=subprocess.PIPE) as proc:
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode='r|') as stream:
+                    yield stream
+                while proc.stdout.read(65536):
+                    pass
+                if proc.wait():
+                    raise RuntimeError('Invalid zstd data in portable archive.')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    else:
+        with archive:
+            yield archive
+
+
 def _extract_portable(path, destination):
     """Stream-extract a portable archive with traversal/link/size guards.
 
@@ -736,7 +762,7 @@ def _extract_portable(path, destination):
                 with archive.open(member) as source:
                     copy_stream(source, target, bool(mode & 0o111))
     else:
-        with tarfile.open(path, 'r:*') as archive:
+        with _portable_tar(path) as archive:
             for member in archive:
                 if member.name in seen:
                     raise RuntimeError(f'Duplicate archive member: {member.name}')
@@ -906,9 +932,6 @@ def _install_portable(info, install_dir=None):
             'application_id': key}
 
 
-from contextlib import contextmanager as _contextmanager
-
-
 @_contextmanager
 def _staged_package_copy(path, expected_sha256=None, expected_bytes=0):
     """Copy a package into private staging and re-verify its hash.
@@ -989,11 +1012,14 @@ def _verify(info, outcome):
     if kind in ('deb', 'rpm'):
         if info['_plan_backend'].startswith('native-'):
             name = info.get('package_id', '').split(':', 1)[-1]
+            expected = info.get('version', '')
             if kind == 'deb':
-                probe = subprocess.run(['dpkg-query', '-W', '-f=${Version}', name], capture_output=True, text=True)
+                probe = subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status}\t${Version}', name],
+                                       capture_output=True, text=True)
+                expected = 'installed\t' + expected
             else:
                 probe = subprocess.run(['rpm', '-q', '--queryformat', '%{VERSION}-%{RELEASE}', name], capture_output=True, text=True)
-            if probe.returncode or probe.stdout.strip() != info.get('version', ''):
+            if probe.returncode or probe.stdout.strip() != expected:
                 raise VerificationError(f'{name} {info.get("version")} is not registered with the native package database.')
             return outcome
         record = outcome if isinstance(outcome, dict) else {}

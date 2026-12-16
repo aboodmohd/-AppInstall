@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -31,7 +32,21 @@ class Matrix(unittest.TestCase):
             for ext, path in rows.items():
                 with self.subTest(ext=ext):
                     self.assertEqual(engine.detect(path)['kind'], expected[ext])
+                    import subprocess
+                    detected = subprocess.check_output(['bash',str(capture.ROOT/'appinstall'),'--detect',str(path)],text=True)
+                    self.assertEqual(detected.strip(),expected[ext])
                     with patch.object(engine,'_staged_package_copy') as mutate:
                         with self.assertRaises(engine.InstallationCancelled):
                             engine.install_file(path, confirmer=lambda plan: False)
                         mutate.assert_not_called()
+                    if expected[ext] == 'portable-archive':
+                        native_open = tarfile.open
+                        def legacy_open(*args, **kwargs):
+                            if args and str(args[0]).endswith('.zst'):
+                                raise tarfile.ReadError('No stdlib zstd support')
+                            return native_open(*args, **kwargs)
+                        with patch.object(tarfile,'open',side_effect=legacy_open):
+                            out = engine.install_file(path, confirmer=lambda _:True,
+                                                      install_dir=Path(tmp)/('apps'+ext))
+                        self.assertTrue(Path(out['desktop']).is_file())
+                        self.assertTrue(Path(out['executable']).is_file())

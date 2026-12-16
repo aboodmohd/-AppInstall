@@ -25,6 +25,17 @@ d.present('installing', dict(name='Example'))
 assert d.scene.property('indeterminate')
 d.scene.requested.emit('install')
 assert not events
+d.present('review', dict(name='Example',source='/long/'*20+'Example.AppImage',primaryLabel='Install',actions=['install']))
+from PySide6.QtTest import QTest
+QTest.keyClick(d.view,QtCore.Qt.Key.Key_Return)
+assert events == ['install'], events
+source = d.scene.findChild(QtCore.QObject,'packageSource')
+assert source.property('truncated') and source.property('lineCount') == 1
+d.scene.setProperty('reduceMotion', True)
+assert not d.scene.property('motion')
+d.hide()
+assert not d.scene.property('active')
+assert not d.windowIcon().isNull()
 d.close()
 ember_ui.SCENE = ember_ui.SCENE.with_name('absent.qml')
 try: ember_ui.EmberDialog()

@@ -38,8 +38,8 @@ def build_appimage(directory):
     appdir.mkdir(parents=True, exist_ok=True)
     (appdir / 'probe.desktop').write_text(
         '[Desktop Entry]\nType=Application\nName=Owner Probe App\nExec=AppRun\n'
-        'Icon=probe\nCategories=Utility;\nComment=Before-redesign capture fixture\n')
-    (appdir / 'probe.png').write_bytes(VALID_PNG)
+        'Icon=probe\nCategories=Utility;\nComment=Local application for testing package integration.\n')
+    shutil.copyfile(ROOT/'appinstall-256.png', appdir/'probe.png')
     runner = appdir / 'AppRun'
     runner.write_text('#!/bin/sh\nexit 0\n')
     runner.chmod(0o755)
@@ -49,7 +49,8 @@ def build_appimage(directory):
                    capture_output=True, check=True, timeout=120)
     image = directory / 'probe.AppImage'
     with image.open('wb') as out:
-        out.write(b'\x7fELF\x02\x01\x01\x00AI\x02' + b'\x00' * 504)
+        machine = 183 if os.uname().machine == 'aarch64' else 62
+        out.write(b'\x7fELF\x02\x01\x01\x00AI\x02' + bytes(7) + struct.pack('<H', machine) + bytes(492))
         out.write(squashfs.read_bytes())
     image.chmod(0o755)
     return image
@@ -64,7 +65,7 @@ def _ar_member(name, data):
 
 def build_deb(directory):
     control = (b'Package: owner-probe\nVersion: 1.0\nArchitecture: all\n'
-               b'Maintainer: Owner <owner@localhost>\nDescription: Before-redesign capture fixture\n')
+               b'Maintainer: Owner <owner@localhost>\nDescription: Local application for testing package integration.\n')
     control_tar = io.BytesIO()
     with tarfile.open(fileobj=control_tar, mode='w:gz') as bundle:
         info = tarfile.TarInfo('./control')
@@ -78,7 +79,7 @@ def build_deb(directory):
         for name, payload, mode in (
                 ('./usr/bin/ownerprobe', b'#!/bin/sh\necho probe\n', 0o755),
                 ('./usr/share/applications/ownerprobe.desktop', desktop, 0o644),
-                ('./usr/share/icons/hicolor/256x256/apps/ownerprobe.png', VALID_PNG, 0o644)):
+                ('./usr/share/icons/hicolor/256x256/apps/ownerprobe.png', (ROOT/'appinstall-256.png').read_bytes(), 0o644)):
             info = tarfile.TarInfo(name)
             info.size = len(payload)
             info.mode = mode
@@ -95,7 +96,7 @@ def build_arch(directory):
     archive = directory / 'ownerprobe-1.0-1-x86_64.pkg.tar.xz'
     with tarfile.open(archive, 'w:xz') as bundle:
         for name, payload in (
-                ('.PKGINFO', b'pkgname = ownerprobe\npkgver = 1.0-1\narch = x86_64\n'),
+                ('.PKGINFO', b'pkgname = ownerprobe\npkgver = 1.0-1\narch = any\n'),
                 ('usr/bin/ownerprobe', b'#!/bin/sh\necho probe\n')):
             info = tarfile.TarInfo(name)
             info.size = len(payload)
@@ -143,8 +144,122 @@ def capture(outdir, label, variant_env, cmd):
     return False
 
 
+def fixtures(directory):
+    import gzip
+    import zipfile
+    import runpy
+    rpm = directory/'example.rpm'
+    lead = bytearray(runpy.run_path(str(ROOT/'tests/test_containers.py'))['rpm']())
+    lead[4], lead[79] = 3, 5
+    lead = lead.replace(b'x86_64', b'noarch')
+    payload = subprocess.check_output(['bsdtar','--format=newc','-cf','-','README.md'], cwd=ROOT)
+    rpm.write_bytes(lead + gzip.compress(payload))
+    bundle = directory/'ownerprobe.flatpak'
+    bundle.write_bytes(b'\x00\x01\x02\x03')
+    rows = {'.AppImage':build_appimage(directory), '.deb':build_deb(directory), '.rpm':rpm,
+            '.flatpakref':build_flatpakref(directory), '.flatpakrepo':build_flatpakrepo(directory),
+            '.flatpak':bundle, '.pkg.tar.xz':build_arch(directory), '.tar.gz':build_portable(directory)}
+    for ext, source in [('.pkg.tar.zst','.pkg.tar.xz'),('.tar.zst','.tar.gz'),
+                        ('.tar.bz2','.tar.gz'),('.tar.xz','.tar.gz'),('.zip','.tar.gz')]:
+        target = directory/('ownerprobe'+ext)
+        with tarfile.open(rows[source]) as archive:
+            if ext == '.zip':
+                with zipfile.ZipFile(target,'w') as out:
+                    for item in archive:
+                        entry = zipfile.ZipInfo(item.name)
+                        entry.external_attr = (0o100000 | item.mode) << 16
+                        out.writestr(entry, archive.extractfile(item).read())
+            else:
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode={'.tar.bz2':'w:bz2','.tar.xz':'w:xz'}.get(ext,'w')) as out:
+                    for item in archive:
+                        out.addfile(item, archive.extractfile(item))
+                raw = data.getvalue()
+                target.write_bytes(subprocess.check_output(['zstd','-qc'],input=raw) if ext.endswith('zst') else raw)
+        rows[ext] = target
+    return rows
+
+
+def ember(outdir):
+    from qt_compat import QtWidgets, QtCore
+    import confirm, container_ui, install_engine, package_meta, result_ui, ui_style
+    from unittest.mock import patch
+    app = QtWidgets.QApplication([])
+    outdir.mkdir(parents=True, exist_ok=True)
+    index = {}
+    def save(window, key):
+        window.show()
+        loop = QtCore.QEventLoop()
+        QtCore.QTimer.singleShot(300, loop.quit)
+        loop.exec()
+        image = window.grab().toImage()
+        colors = {image.pixel(x,y) for x in range(0,image.width(),7) for y in range(0,image.height(),7)}
+        if len(colors) < 20 or not image.save(str(outdir/(key+'.png'))):
+            raise RuntimeError(key)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = fixtures(Path(tmp))
+        for theme in ('dark','light'):
+            ui_style.apply_theme(app, theme)
+            for ext, path in rows.items():
+                plan = install_engine.plan(path)
+                info = plan['inspection']
+                kind = info['kind']
+                key = ext[1:]+'-'+theme
+                index[key] = dict(detected=kind,sha256=info['sha256'],filename=path.name)
+                if kind in ('deb','rpm'):
+                    with patch.object(container_ui.Workflow,'work'):
+                        window = container_ui.Workflow([str(path)])
+                    window.preview(container_ui.inspect_package(path))
+                else:
+                    ref = package_meta.display_metadata(path,kind,package_meta.metadata_roots())
+                    ref.update(version=info.get('version'),architecture=info.get('architecture'),
+                               warnings=plan['warnings'])
+                    window = confirm.review_window(path,kind,ref,ref['name'],ref['description'],
+                                                   ref['icon'],plan['explanation']+'\n'+info['sha256'])
+                save(window,key)
+                notice = window.scene.findChild(QtCore.QObject,'securityNotice')
+                if not notice.isVisible() or 'trust' not in notice.property('text'):
+                    raise RuntimeError(key)
+                if ext == '.deb':
+                    import threading
+                    release = threading.Event()
+                    window.work(lambda: release.wait(10), lambda _: None, 'Checking requirements')
+                    try:
+                        save(window,'progress-'+theme)
+                        assert window.job.isRunning()
+                    finally:
+                        release.set()
+                        window.job.wait()
+                        app.processEvents()
+                window.reject()
+                window.deleteLater()
+            outcome = install_engine.install_file(rows['.tar.gz'],confirmer=lambda _:True)
+            assert Path(outcome['desktop']).is_file()
+            success = result_ui.SuccessDialog('Owner Portable Probe','Installed and verified.')
+            save(success,'success-'+theme)
+            success.close()
+            try:
+                install_engine._verify({'kind':'flatpak'}, {})
+            except install_engine.VerificationError as error:
+                failure = result_ui.FailureDialog('ownerprobe','Verification',str(error),
+                                                 technical='Bundle: ownerprobe.flatpak\n'+str(error))
+                save(failure,'failure-'+theme)
+                failure.scene.setProperty('expanded',True)
+                save(failure,'details-'+theme)
+                failure.close()
+    (outdir/'index.json').write_text(json.dumps(index,indent=2)+'\n')
+
+
 def main():
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'evidence' / 'v201-before'
+    if outdir.name == 'v201-ember':
+        with tempfile.TemporaryDirectory() as home:
+            os.environ.update(HOME=home, XDG_RUNTIME_DIR=home, QT_QPA_PLATFORM='offscreen',
+                              QT_QUICK_BACKEND='software', APPINSTALL_APP_RUNTIME=home+'/runtime')
+            for key in ('DATA','CONFIG','CACHE','STATE'):
+                os.environ[f'XDG_{key}_HOME'] = home+'/'+key
+            return ember(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     fixtures = outdir / 'fixtures'
     fixtures.mkdir(exist_ok=True)

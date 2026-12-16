@@ -1,6 +1,6 @@
 import QtQuick
 
-// Throwaway prototype helper: a soft radial wash behind large subject artwork.
+// Repaint only when the artwork geometry or theme changes.
 Item {
     id: root
     property color glowColor: "#FFB35C"
