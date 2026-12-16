@@ -285,6 +285,21 @@ class ContainerTests(unittest.TestCase):
     def test_changed_file(self):
         engine=self.engine(); info=self.inspect(deb()); Path(info['file']).write_bytes(b'changed')
         with self.assertRaisesRegex(RuntimeError,'changed'): engine.install(info,lambda _:None)
+
+    def test_replaced_after_container_confirmation(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        info['sha256'] = hashlib.sha256(b'pkg').hexdigest()
+        consumed = []
+        def enter(_info, args):
+            if 'dnf' in args:
+                Path(info['file']).write_bytes(b'other')
+                consumed.append(Path(args[-1]).read_bytes())
+            return b''
+        with patch.object(engine, 'enter', side_effect=enter), \
+             patch.object(engine, '_installed_version', side_effect=['', info['version']]):
+            engine.install(info, lambda _: None)
+        self.assertEqual(consumed, [b'pkg'])
     def test_uninstall_only_owned(self):
         engine=self.engine(); info=self.inspect(deb()); apps=self.root/'data/applications'; apps.mkdir(); owned=apps/'owned.desktop'; owned.write_bytes(b'owned')
         other=self.root/'other.desktop'; other.write_bytes(b'changed')
