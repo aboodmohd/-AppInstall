@@ -4,7 +4,88 @@ Branch `v2.0.1-development` from published v2.0.0 production commit
 `4a2f36fb2f49e6673e552494d0e3adc0ad37a4e3` (signed tag `v2.0.0`). The
 v2.0.0 release and assets are preserved; nothing is merged to `main`.
 
-## Ember Split — qualified at `13cf772`, awaiting physical owner acceptance
+## v2.0.1 production hardening: shortcuts, uninstall, Ember performance
+
+After the owner's physical acceptance (AppImage 7/7 checks; desktop entry
+mode 755; shortcut removal verified) and approval of the Ember Split
+visual design (unchanged by the work below), three commits harden the
+branch on top of the qualified candidate:
+
+- `e607e1cb2eaad70d7b7d1a5227daeba667829050` —
+  `feat(shortcuts): harden desktop shortcut creation`: symlinks are
+  refused (never written through), paths are traversal-contained,
+  desktop-entry fields are injection-free, Exec quoting handles spaces,
+  writes are atomic with an ownership check; customized shortcuts are
+  preserved. 19 hardening/helper tests.
+- `139a23ac62191a8a3cb9d47702abdb606aaad1d5` —
+  `feat(uninstall): remove the managed desktop shortcut on uninstall`:
+  idempotent, never-raises cleanup wired into the deb/rpm uninstall
+  paths; a customized shortcut is left in place and reported as pointing
+  to a removed app. 3 end-to-end + 2 container tests.
+- `163bc53d5db0286b08744a6e3e0a7502e670bd03` —
+  `perf(ui): deliver Ember artwork as a cached image`: the scene receives
+  the exact pixmap through a QQuickImageProvider (`image://` URL) instead
+  of a base64 PNG data URI — no PNG encode, no base64 round-trip, no
+  QML-side decode; icon lookups are cached (bounded LRU) so the failure
+  path no longer repeats metadata inspection; the platform name is read
+  once per dialog. The approved design is unchanged: identical pixels,
+  layout and motion gating.
+
+### Measurements (host, offscreen software rendering, five runs)
+
+- Re-qualification at the exact candidate (`139a23a` vs v2.0.0 `4a2f36f`):
+  all four dialogs keep the qualified profile — review 545→758 ms paint,
+  70952→116404 KiB peak; progress 559→728 ms; success 498→727 ms;
+  failure 536→709 ms
+  (`evidence/v201-ember/ember-recert-139a23a.json`).
+- Optimization delta (`139a23a` → `163bc53`): first paint improves
+  42–66 ms on every dialog (review 692.7→647.0, progress 682.4→637.7,
+  success 679.3→613.1, failure 673.2→630.9 ms); idle/peak RSS drops
+  ~9.5 MiB on the three static dialogs (review −9656/−9692 KiB, success
+  −9476/−9444, failure −9472/−9400); progress idle is unchanged within
+  noise (+172 KiB); CPU flat or lower
+  (`evidence/v201-ember/ember-opt-163bc53.json`).
+
+### Duplicate-installation verification
+
+`tests/test_duplicate_installation.py` (11 tests) passes with disposable
+fixtures and injected package-manager queries: native+source duplication,
+shadowed and stale entries, the legacy uninstaller, and repeated source
+installs staying single-entry are all detected; migration is
+ownership-verified only, keeps timestamped backups, preserves trust state,
+never removes modified/foreign entries, and guides (never auto-removes)
+when the source is newer. Doctor reports duplicate installations as fail
+with the `migrate-duplicates` repair.
+
+### Hosted matrix (non-publishing) at `163bc53`
+
+All 13 runs report `success` with head SHA `163bc53` (verified per run):
+tests `49869873708`, portable-source `49869882727`, debian-package
+`49869893243`, fedora-rpm `49869905216`, arm64-native `49869915741`,
+release-candidate `49869924652`, stable-readiness `49869934438`,
+dolphin-mime-smoke `49869944558`, wayland-smoke `49869953466`,
+x11-gui-smoke `49869963769`, real-filesystem-recovery `49869974794`,
+arch-package `49869985636`, pyqt6-probe `49869994577`. No release or
+signing job was dispatched; `main`, the signed v2.0.0 tag and the v2.0.0
+release assets are untouched; only `v2.0.1-development` is pushed.
+
+### Local suite at `163bc53`
+
+1240 tests; only the 12 known environmental failures remain (all
+`No disk-backed staging directory with enough free space` — this host's
+`/tmp` is tmpfs; proven pre-existing on the clean tree). No regressions.
+
+### Limitations (post-hardening)
+
+- Physical KDE Wayland, hardware rendering and real window management
+  remain NOT TESTED for the optimized artwork path (offscreen only); the
+  pixels are identical by construction and the QML scene is unchanged.
+- The PyQt6 provider path is exercised by the hosted `pyqt6-probe` run
+  (success); no local PyQt6 install was available.
+- Duplicate-install diagnostics on the owner's own machine were not run
+  (live installation untouched by design; fixtures only).
+
+## Ember Split — qualified at `13cf772`, physical owner acceptance PASSED
 
 The selected A interface supersedes the earlier Widgets visuals. RED → implementation:
 host `2691848` → `8431948`; deployment `f7147dd` → `0eceab2`; review
