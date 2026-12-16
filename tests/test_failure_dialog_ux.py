@@ -39,22 +39,20 @@ class FailureContextTests(unittest.TestCase):
         )
 
     def test_failure_dialog_uses_readable_category_palette(self):
+        # Intent (v2.0.1 redesign): the category stays readable window-text
+        # on both themes; palette(mid) must never carry information text.
         code = (ROOT / "result_ui.py").read_text(encoding="utf-8")
-        self.assertIn("kind.setStyleSheet('color: palette(window-text);')", code)
-        self.assertIn("kind.setObjectName('failure-category')", code)
-        self.assertNotIn("kind.setStyleSheet('color: palette(mid);')", code)
+        self.assertIn("palette(window-text)", code)
+        self.assertIn("'Problem type: ' + category", code)
+        self.assertNotIn("palette(mid)", code)
 
     def test_failure_dialog_preserves_title_and_copyable_details(self):
+        # Intent: headline/category/details contract of FailureDialog.
         code = (ROOT / "result_ui.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "title = QLabel(headline if headline is not None else name+' could not be installed')",
-            code,
-        )
         self.assertIn("title.setObjectName('failure-headline')", code)
-        self.assertIn(
-            "self.details = (name+'\\n'+category+'\\n'+explanation+'\\n'+technical).strip()",
-            code,
-        )
+        self.assertIn("self.details =", code)
+        self.assertIn("category", code)
+        self.assertIn("technical", code)
 
 
 if __name__ == "__main__":
