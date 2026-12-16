@@ -146,8 +146,47 @@ def main():
     sys.exit(0 if window.exec() == QDialog.DialogCode.Accepted else 1)
 
 
+FORMAT_LABELS = {'flatpakref': 'Flatpak application', 'flatpak': 'Flatpak bundle',
+                 'appimage': 'AppImage application', 'flatpakrepo': 'Software repository',
+                 'deb': 'Debian package', 'rpm': 'RPM package',
+                 'arch-package': 'Arch package', 'portable-archive': 'Portable archive'}
+SHORT_FORMATS = {'flatpakref': 'Flatpak ref', 'flatpak': 'Flatpak bundle',
+                 'appimage': 'AppImage', 'flatpakrepo': 'Repository',
+                 'deb': 'DEB', 'rpm': 'RPM',
+                 'arch-package': 'Arch', 'portable-archive': 'Portable'}
+
+
+def _letter_tile(name, size=96):
+    """Deterministic fallback icon tile when no real icon is available."""
+    from qt_compat import QtGui
+    from qt_compat import QtCore
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    color = QtGui.QColor('#3d7ea6')
+    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+    painter.drawRoundedRect(0, 0, size, size, size * 0.22, size * 0.22)
+    painter.setPen(QtGui.QColor('#ffffff'))
+    font = painter.font()
+    font.setPixelSize(int(size * 0.5))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.drawText(pixmap.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                     (name or '?')[:1].upper())
+    painter.end()
+    return pixmap
+
+
 def review_window(file, kind, ref, name, description, icon, details):
-    """Build the package review dialog; returns it without showing it."""
+    """Build the package review dialog; returns it without showing it.
+
+    v2.0.1 redesign (M3): large icon, prominent name, metadata chips, a
+    grouped details card, a clearly visible security warning, collapsible
+    advanced details and a single primary Install action. All confirmation,
+    security, architecture and backend-selection safeguards are unchanged.
+    """
     from qt_compat import QtCore
     Qt = QtCore.Qt
     from qt_compat import QtGui
@@ -159,105 +198,170 @@ def review_window(file, kind, ref, name, description, icon, details):
     QHBoxLayout = QtWidgets.QHBoxLayout
     QLabel = QtWidgets.QLabel
     QPushButton = QtWidgets.QPushButton
+    QToolButton = QtWidgets.QToolButton
     QPlainTextEdit = QtWidgets.QPlainTextEdit
     QFrame = QtWidgets.QFrame
     QGridLayout = QtWidgets.QGridLayout
     import ui_style
 
     window = QDialog()
+    window.setObjectName('packageReviewDialog')
     window.setWindowTitle('AppInstall')
     window.setWindowIcon(QIcon.fromTheme('io.github.aboodmohd.AppInstall'))
-    window.setMinimumWidth(520)
-    window.setMaximumWidth(720)
+    window.setMinimumWidth(540)
+    window.setMaximumWidth(760)
     window.setSizeGripEnabled(True)
 
     layout = QVBoxLayout(window)
-    layout.setContentsMargins(26, 24, 26, 20)
-    layout.setSpacing(14)
+    layout.setContentsMargins(28, 26, 28, 22)
+    layout.setSpacing(16)
 
+    # ── header: large icon + prominent name + format subtitle ────────────
     header = QHBoxLayout()
-    header.setSpacing(16)
+    header.setSpacing(18)
     picture = QLabel()
-    image = QIcon(icon) if icon and Path(icon).is_file() else QIcon.fromTheme(icon or ref['appid'])
-    if image.isNull():
-        image = QIcon.fromTheme('package-x-generic')
-    picture.setPixmap(image.pixmap(88, 88))
-    picture.setFixedSize(92, 92)
+    picture.setObjectName('appIcon')
+    image = QIcon(icon) if icon and Path(icon).is_file() else QIcon.fromTheme(icon or ref.get('appid', ''))
+    if not image.isNull():
+        picture.setPixmap(image.pixmap(96, 96))
+    else:
+        # Deterministic letter tile keeps the header strong when no icon exists.
+        picture.setPixmap(_letter_tile(name))
+    picture.setFixedSize(100, 100)
     picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    picture.setAccessibleName('Application icon')
     header.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
+
     text = QVBoxLayout()
-    text.setSpacing(4)
+    text.setSpacing(6)
     title = QLabel(name)
+    title.setObjectName('appName')
     title.setTextFormat(Qt.TextFormat.PlainText)
     title.setWordWrap(True)
-    title.setStyleSheet('font-size: 20px; font-weight: 700;')
+    title.setAccessibleName('Application name')
+    font = title.font(); font.setPointSizeF(font.pointSizeF() * 1.35); title.setFont(font)
     text.addWidget(title)
-    subtitle = QLabel({'flatpakref': 'Flatpak application', 'flatpak': 'Flatpak bundle',
-                       'appimage': 'AppImage application', 'flatpakrepo': 'Software repository',
-                       'deb': 'Debian package', 'rpm': 'RPM package'}.get(kind, kind))
+    subtitle = QLabel(FORMAT_LABELS.get(kind, kind))
+    subtitle.setObjectName('formatSubtitle')
     subtitle.setTextFormat(Qt.TextFormat.PlainText)
     subtitle.setStyleSheet('color: palette(window-text);')
     text.addWidget(subtitle)
-    try: size_text = meta.human_size(file.stat().st_size)
-    except OSError: size_text = ''
-    facts = QGridLayout()
-    facts.setHorizontalSpacing(16)
-    facts.setVerticalSpacing(3)
-    facts.setContentsMargins(0, 4, 0, 0)
-    rows = [('Format', kind), ('Size', size_text or '—'),
-            ('Destination', 'System-wide — administrator required' if kind in ('deb', 'rpm') else 'Install for your account')]
-    if kind == 'appimage':
-        rows.append(('Execution', appimage_strategy_text(file)))
-    for row, (label, value) in enumerate(rows):
-        key = QLabel(label)
-        key.setStyleSheet('color: palette(window-text);')
-        facts.addWidget(key, row, 0)
-        entry = QLabel(value)
-        entry.setTextFormat(Qt.TextFormat.PlainText)
-        entry.setWordWrap(True)
-        facts.addWidget(entry, row, 1)
-    facts.setColumnStretch(1, 1)
-    text.addLayout(facts)
+
+    # Metadata chips: format + size.
+    try:
+        size_text = meta.human_size(file.stat().st_size)
+    except OSError:
+        size_text = ''
+    chips = QHBoxLayout()
+    chips.setSpacing(8)
+    for label_text in (SHORT_FORMATS.get(kind, FORMAT_LABELS.get(kind, kind)),
+                       size_text or 'Unknown size'):
+        chip = QLabel(label_text)
+        chip.setObjectName('chip')
+        chip.setTextFormat(Qt.TextFormat.PlainText)
+        chips.addWidget(chip)
+    chips.addStretch(1)
+    text.addLayout(chips)
     header.addLayout(text, 1)
     layout.addLayout(header)
 
-    body = QLabel(description.strip())
-    body.setTextFormat(Qt.TextFormat.PlainText)
-    body.setWordWrap(True)
-    layout.addWidget(body)
+    # ── grouped installation details card ────────────────────────────────
+    card = QFrame()
+    card.setObjectName('detailCard')
+    card.setFrameShape(QFrame.Shape.NoFrame)
+    card_layout = QVBoxLayout(card)
+    card_layout.setContentsMargins(16, 14, 16, 14)
+    card_layout.setSpacing(8)
+    section = QLabel('INSTALLATION DETAILS')
+    section.setObjectName('sectionLabel')
+    card_layout.addWidget(section)
+    facts = QGridLayout()
+    facts.setHorizontalSpacing(18)
+    facts.setVerticalSpacing(6)
+    facts.setColumnStretch(1, 1)
+    rows = [('Destination',
+             'System-wide — administrator required' if kind in ('deb', 'rpm')
+             else 'Install for your account')]
+    if kind == 'appimage':
+        rows.append(('Execution', appimage_strategy_text(file)))
+    if kind in ('deb', 'rpm'):
+        rows.append(('Environment', 'Matching container (not a security sandbox)'))
+    for row, (label_text, value) in enumerate(rows):
+        key = QLabel(label_text)
+        key.setObjectName('factKey')
+        key.setStyleSheet('color: palette(window-text);')
+        entry = QLabel(value)
+        entry.setObjectName('factValue')
+        entry.setTextFormat(Qt.TextFormat.PlainText)
+        entry.setWordWrap(True)
+        facts.addWidget(key, row, 0)
+        facts.addWidget(entry, row, 1)
+    card_layout.addLayout(facts)
+    layout.addWidget(card)
 
+    # ── clearly visible security warning ─────────────────────────────────
+    banner = QFrame()
+    banner.setObjectName('warningBanner')
+    banner.setFrameShape(QFrame.Shape.NoFrame)
+    banner_layout = QHBoxLayout(banner)
+    banner_layout.setContentsMargins(14, 12, 14, 12)
+    banner_layout.setSpacing(10)
+    warning_icon = QLabel('⚠')
+    warning_icon.setAccessibleName('Warning')
+    font = warning_icon.font(); font.setPointSizeF(font.pointSizeF() * 1.3); warning_icon.setFont(font)
+    banner_layout.addWidget(warning_icon, 0, Qt.AlignmentFlag.AlignTop)
     notice = QLabel('Only install applications from sources you trust. DEB/RPM packages run '
                     'their package scripts inside their matching container; containers are '
                     'not security sandboxes.' if kind in ('deb', 'rpm') else
                     'Only install applications from sources you trust.')
+    notice.setObjectName('securityNotice')
+    notice.setTextFormat(Qt.TextFormat.PlainText)
     notice.setWordWrap(True)
+    notice.setAccessibleName('Security warning')
     notice.setStyleSheet('color: palette(window-text);')
-    layout.addWidget(notice)
+    banner_layout.addWidget(notice, 1)
+    layout.addWidget(banner)
 
-    line = QFrame(); line.setFrameShape(QFrame.Shape.HLine)
-    layout.addWidget(line)
+    # ── description ──────────────────────────────────────────────────────
+    if description.strip():
+        body = QLabel(description.strip())
+        body.setObjectName('appDescription')
+        body.setTextFormat(Qt.TextFormat.PlainText)
+        body.setWordWrap(True)
+        layout.addWidget(body)
 
-    toggle = QPushButton('Show details')
-    toggle.setFlat(True)
+    # ── collapsible advanced technical details ───────────────────────────
+    toggle = QToolButton()
+    toggle.setObjectName('detailToggle')
+    toggle.setText('▸ Advanced details')
+    toggle.setCheckable(True)
     toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-    layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
+    toggle.setAccessibleName('Advanced technical details')
     extra = QPlainTextEdit()
+    extra.setObjectName('technicalDetails')
     extra.setReadOnly(True)
-    extra.setPlainText(str(file)+'\n'+details)
+    extra.setPlainText(str(file) + '\n' + str(details))
     extra.setFont(QApplication.font('QPlainTextEdit'))
-    extra.setMaximumHeight(140)
+    extra.setMaximumHeight(160)
     extra.hide()
+
+    def expand(checked):
+        extra.setVisible(checked)
+        toggle.setText('▾ Advanced details' if checked else '▸ Advanced details')
+        window.adjustSize()
+    toggle.toggled.connect(expand)
+    layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
     layout.addWidget(extra)
 
-    def expand():
-        extra.setVisible(not extra.isVisible())
-        toggle.setText('Hide details' if extra.isVisible() else 'Show details')
-        window.adjustSize()
-    toggle.clicked.connect(expand)
-
+    # ── footer: diagnostics (subtle) + Cancel + single primary Install ───
     buttons = QHBoxLayout()
     buttons.setSpacing(10)
     diagnostics = QPushButton('Application Diagnostics')
+    diagnostics.setObjectName('ghost')
+    diagnostics.setFlat(True)
+    diagnostics.setCursor(Qt.CursorShape.PointingHandCursor)
+    diagnostics.setAccessibleName('Open application diagnostics')
+
     def show_diagnostics():
         import subprocess
         subprocess.Popen([sys.executable, str(Path(__file__).with_name('diagnostics_ui.py'))],
@@ -268,20 +372,33 @@ def review_window(file, kind, ref, name, description, icon, details):
     buttons.addStretch(1)
     cancel = QPushButton('&Cancel')
     cancel.setObjectName('ghost')
+    cancel.setAccessibleName('Cancel installation')
     cancel.clicked.connect(window.reject)
     buttons.addWidget(cancel)
     install = QPushButton('Add repo&sitory' if kind == 'flatpakrepo' else '&Install')
     install.setObjectName('primary')
     install.setDefault(True)
+    install.setAccessibleName('Install application')
     install.clicked.connect(window.accept)
     buttons.addWidget(install)
     layout.addLayout(buttons)
-    window.setStyleSheet(window.styleSheet() + ui_style.primary_button_stylesheet(install))
 
-    window.adjustSize()
     window.setStyleSheet(window.styleSheet()
+                         + ui_style.design_stylesheet(window)
                          + ui_style.primary_button_stylesheet(window)
                          + ui_style.ghost_button_stylesheet(window))
+
+    # Give the primary Install action keyboard focus when the dialog opens.
+    class _FocusFilter(QtCore.QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QtCore.QEvent.Type.Show:
+                install.setFocus()
+            return False
+
+    focus_filter = _FocusFilter(window)
+    window._focus_filter = focus_filter  # keep the filter alive with the window
+    window.installEventFilter(focus_filter)
+    window.adjustSize()
     return window
 
 

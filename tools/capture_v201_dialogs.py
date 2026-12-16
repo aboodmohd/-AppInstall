@@ -56,7 +56,9 @@ def build_appimage(directory):
 
 
 def _ar_member(name, data):
-    header = f'{name}/'.ljust(16) + f'{len(data):d}'.rjust(16) + '0'.rjust(6) + '0'.rjust(6) + '0644' + '`\n'
+    # ar header: name(16) mtime(12) uid(6) gid(6) mode(8 octal) size(10) magic(2)
+    header = ((name + '/').ljust(16) + '0'.ljust(12) + '0'.ljust(6)
+              + '0'.ljust(6) + '100644'.ljust(8) + str(len(data)).rjust(10) + '`\n')
     return header.encode() + data + (b'\n' if len(data) % 2 else b'')
 
 
@@ -81,7 +83,7 @@ def build_deb(directory):
             info.size = len(payload)
             info.mode = mode
             bundle.addfile(info, io.BytesIO(payload))
-    ar = b'!<arch>\ndebian-binary/000000000000 10000000000 0644 `\n2.0\n'
+    ar = b'!<arch>\n' + _ar_member('debian-binary', b'2.0\n')
     ar += _ar_member('control.tar.gz', control_bytes)
     ar += _ar_member('data.tar.gz', data_tar.getvalue())
     deb = directory / 'owner-probe_1.0_all.deb'
