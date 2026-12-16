@@ -19,13 +19,19 @@ Design rules:
   user-customized shortcuts are never overwritten.
 - Duplicate shortcuts for the same application are avoided: a previous
   record for the same key is retired first when it still matches.
-- Writes are atomic (temporary file + fsync + rename) and the result is
-  verified to be a regular, user-owned 0755 file. Symbolic links at the target
-  path are refused, never followed; the Exec line quotes paths containing
-  spaces; and every field is kept to a single, injection-free line.
+- Writes are atomic (exclusive temporary file + fsync + rename) and the
+  result is verified with lstat to be a regular, user-owned 0755 file.
+  Symbolic links at the target path are refused, never followed; the
+  target is re-verified (same inode, same bytes) immediately before the
+  rename, and removals are conditional the same way, so a file swapped in
+  concurrently is never overwritten or removed. The Exec line follows the
+  Desktop Entry Spec escaping rules (reserved characters, field codes,
+  value escaping), and every field is kept to a single, injection-free
+  line.
 - Uninstalling an application removes its managed shortcut so no broken link
   is left behind, while a customized shortcut is preserved and reported.
 """
+import errno
 import hashlib
 import json
 import os
@@ -38,6 +44,8 @@ import tempfile
 SHORTCUT_TAG = 'X-AppInstall-Shortcut='
 _SHORTCUT_MODE = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
 _CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+# Desktop Entry Spec 1.5 section 7: reserved characters in an Exec argument.
+_EXEC_RESERVED = frozenset(' \t\n"\'\\><~|&;$*?#()`')
 
 
 class ShortcutError(RuntimeError):
@@ -83,10 +91,11 @@ def _load_records(state_home=None):
 def _save_records(records, state_home=None):
     path = records_path(state_home)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(records, indent=2, sort_keys=True))
-    tmp.chmod(0o600)
-    os.replace(tmp, path)
+    # mkstemp (O_CREAT|O_EXCL) instead of a predictable .json.tmp name, so
+    # a pre-planted symlink can never redirect the records write.
+    temporary = _write_temporary(path, json.dumps(records, indent=2,
+                                                  sort_keys=True), 0o600)
+    _atomic_replace(temporary, path)
 
 
 def _hash(path):
@@ -100,15 +109,26 @@ def _sanitize_name(name):
 
 
 def _escape_exec(path):
-    """Escape one Exec argument per the Desktop Entry Spec.
+    """Escape one Exec argument per Desktop Entry Spec 1.5 section 7.
 
-    Backslashes and double quotes are escaped; a path containing whitespace is
-    wrapped in double quotes so a spec-compliant parser recovers it intact.
+    A literal percent sign is doubled (field-code rule). An argument
+    containing any reserved character is quoted, escaping the double quote,
+    backtick, dollar sign and backslash inside the quotes; the file-level
+    value escaping (backslash -> double backslash) is then applied on top,
+    because the spec applies that rule before the quoting rule at parse
+    time (a literal backslash in a quoted argument needs four backslashes
+    in the file, a literal dollar sign needs ``\\$``).
     """
-    escaped = str(path).replace('\\', '\\\\').replace('"', '\\"')
-    if any(character.isspace() for character in escaped):
-        return '"' + escaped + '"'
-    return escaped
+    argument = str(path).replace('%', '%%')
+    if any(character in _EXEC_RESERVED for character in argument):
+        inner = (argument.replace('\\', '\\\\')
+                         .replace('"', '\\"')
+                         .replace('`', '\\`')
+                         .replace('$', '\\$'))
+        quoted = '"' + inner + '"'
+    else:
+        quoted = argument
+    return quoted.replace('\\', '\\\\')
 
 
 def _safe_target(target_dir, name):
@@ -124,8 +144,55 @@ def _safe_target(target_dir, name):
     return target
 
 
-def _atomic_write(target, content, mode):
-    """Write via a temporary file in the same directory, then rename atomically."""
+def _open_no_follow(path):
+    """Open path for reading without following a final symbolic link.
+
+    Verifies via fstat that the opened file is a regular file owned by the
+    current user. Returns (descriptor, stat result). Raises ShortcutError
+    for symlinks, unexpected file types, or foreign ownership; lets
+    FileNotFoundError propagate when the path is missing.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ShortcutError(
+                f'{path} is a symbolic link; AppInstall never writes through '
+                'one.') from error
+        raise
+    try:
+        info = os.fstat(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    if not stat.S_ISREG(info.st_mode):
+        os.close(descriptor)
+        raise ShortcutError(
+            f'{path} is not a regular file; it will not be modified.')
+    if hasattr(os, 'getuid') and info.st_uid != os.getuid():
+        os.close(descriptor)
+        raise ShortcutError(
+            f'{path} is not owned by the current user; it will not be modified.')
+    return descriptor, info
+
+
+def _content_sha256(descriptor):
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(descriptor, 65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_temporary(target, content, mode):
+    """Write content to a fresh exclusive temporary file next to target.
+
+    mkstemp creates with O_CREAT|O_EXCL, so the temporary file can never be
+    a pre-planted symlink. Returns the temporary path; the caller owns the
+    rename (or the cleanup).
+    """
     data = content.encode('utf-8')
     descriptor, temporary = tempfile.mkstemp(prefix='.' + target.name + '.',
                                              suffix='.tmp', dir=str(target.parent))
@@ -135,6 +202,40 @@ def _atomic_write(target, content, mode):
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, mode)
+        return temporary
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _require_unchanged(target, info, expected_sha256):
+    """Re-verify the target immediately before the atomic rename.
+
+    The target must still be the exact regular file that was validated:
+    the same inode (a swap is refused) and the same bytes (an in-place
+    edit is refused). Symbolic links are refused by _open_no_follow;
+    FileNotFoundError propagates when the target is gone.
+    """
+    descriptor, current = _open_no_follow(target)
+    try:
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ShortcutError(
+                f'{target} changed during the shortcut write; it will not be '
+                'overwritten.')
+        if _content_sha256(descriptor) != expected_sha256:
+            raise ShortcutError(
+                f'{target} changed during the shortcut write; it will not be '
+                'overwritten.')
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_replace(temporary, target):
+    """Rename the temporary file into place, cleaning up on failure."""
+    try:
         os.replace(temporary, target)
     except BaseException:
         try:
@@ -153,9 +254,44 @@ def _atomic_write(target, content, mode):
         pass
 
 
+def _unlink_if_managed(candidate, expected_sha256):
+    """Unlink only when the file is still exactly the file we recorded.
+
+    Raises ShortcutError when the file was customized, swapped, or is not a
+    regular user-owned file; FileNotFoundError propagates when it is gone.
+    """
+    info = os.lstat(candidate)
+    if stat.S_ISLNK(info.st_mode):
+        raise ShortcutError(
+            f'{candidate} is a symbolic link; AppInstall never removes through '
+            'one.')
+    if _hash(candidate) != expected_sha256:
+        raise ShortcutError(
+            f'{candidate} was customized after installation; it will not be '
+            'removed.')
+    descriptor, pinned = _open_no_follow(candidate)
+    try:
+        if _content_sha256(descriptor) != expected_sha256:
+            raise ShortcutError(
+                f'{candidate} was customized after installation; it will not '
+                'be removed.')
+    finally:
+        os.close(descriptor)
+    current = os.lstat(candidate)
+    if (not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino)):
+        raise ShortcutError(
+            f'{candidate} changed during removal; it will not be removed.')
+    candidate.unlink()
+
+
 def _verify_owned_regular(target):
-    """Confirm the shortcut is a regular file owned by the current user."""
-    info = os.stat(target)
+    """Confirm the shortcut is a regular file owned by the current user.
+
+    Uses lstat, so a symbolic link swapped in after the rename cannot pass
+    verification by pointing at a regular file.
+    """
+    info = os.lstat(target)
     if not stat.S_ISREG(info.st_mode):
         raise ShortcutError(f'{target} is not a regular file after write.')
     if hasattr(os, 'getuid') and info.st_uid != os.getuid():
@@ -198,6 +334,14 @@ def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
         raise ShortcutError(
             'This application has no standalone launcher; repair or reinstall it '
             'before adding a desktop shortcut.')
+    if _CONTROL_CHARS.search(launcher):
+        raise ShortcutError(
+            'The application launcher path contains control characters; it '
+            'cannot be represented safely in a single Exec line.')
+    if '=' in launcher:
+        raise ShortcutError(
+            'The Desktop Entry Spec forbids "=" in an Exec program path; the '
+            'application launcher path must be changed.')
     icon = record.get('icon') or ''
     if icon and not (Path(icon).is_file() and not Path(icon).is_symlink()):
         icon = ''
@@ -217,28 +361,46 @@ def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
     for path, meta in list(records.items()):
         if meta.get('key') == key and path != str(target):
             candidate = Path(path)
-            if (candidate.is_file() and not candidate.is_symlink()
-                    and _hash(candidate) == meta.get('sha256')):
-                candidate.unlink(missing_ok=True)
+            try:
+                _unlink_if_managed(candidate, meta.get('sha256'))
+            except (ShortcutError, OSError):
+                pass  # not (or no longer) ours: the record is retired regardless
             records.pop(path, None)
-    # Refuse to write through a symbolic link, dangling or not: it could point
-    # anywhere on the filesystem and must never be followed.
-    if target.is_symlink():
-        raise ShortcutError(
-            f'{target} is a symbolic link; AppInstall never writes through one. '
-            'Remove the link and try again.')
-    # Never overwrite a user-customized shortcut or an unexpected file type.
-    if target.exists():
-        if not target.is_file():
-            raise ShortcutError(
-                f'{target} is not a regular file; it will not be modified.')
+    # Never write through a symbolic link and never overwrite a
+    # user-customized shortcut: the target is opened without following
+    # symlinks and re-verified immediately before the atomic rename, so a
+    # file swapped in concurrently is refused instead of clobbered.
+    pinned = None
+    try:
+        descriptor, info = _open_no_follow(target)
+    except FileNotFoundError:
+        pass  # missing: this becomes a fresh create
+    else:
+        try:
+            existing = _content_sha256(descriptor)
+        finally:
+            os.close(descriptor)
         meta = records.get(str(target))
-        ours = meta and meta.get('key') == key and meta.get('sha256') == _hash(target)
-        if not ours:
+        if not (meta and meta.get('key') == key
+                and meta.get('sha256') == existing):
             raise ShortcutError(
                 f'{target} already exists and is not an AppInstall-managed '
                 'shortcut; it will not be overwritten.')
-    _atomic_write(target, content, _SHORTCUT_MODE)
+        pinned = info
+    temporary = _write_temporary(target, content, _SHORTCUT_MODE)
+    try:
+        if pinned is not None:
+            try:
+                _require_unchanged(target, pinned, existing)
+            except FileNotFoundError:
+                pass  # target vanished; a fresh create is safe
+        _atomic_replace(temporary, target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
     _verify_owned_regular(target)
     records[str(target)] = {'key': key, 'sha256': digest}
     _save_records(records, state_home)
@@ -260,10 +422,11 @@ def remove_shortcut(record, *, desktop=None, state_home=None):
         if not candidate.is_file():
             records.pop(path, None)
             continue
-        if _hash(candidate) != meta.get('sha256'):
-            raise ShortcutError(
-                f'{path} was customized after installation; it will not be removed.')
-        candidate.unlink()
+        try:
+            _unlink_if_managed(candidate, meta.get('sha256'))
+        except FileNotFoundError:
+            records.pop(path, None)
+            continue
         records.pop(path, None)
         removed.append(str(candidate))
     if not removed:
