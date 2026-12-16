@@ -247,7 +247,9 @@ def uninstall(key, cleanup=()):
         _remove_cleanup(spec, cleanup, key)
     else:raise RuntimeError('Uninstall is not supported for this entry.')
     monitor.update_registry(key,None)
-    return 'Application removed. Personal application data and diagnostic history were kept.'
+    import desktop_shortcuts
+    note = desktop_shortcuts.remove_shortcut_on_uninstall(key)
+    return ('Application removed. Personal application data and diagnostic history were kept.' + note)
 
 
 def _remove_cleanup(spec, cleanup, key):

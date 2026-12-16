@@ -314,6 +314,27 @@ class ContainerTests(unittest.TestCase):
         engine.registry['deb:example']=dict(info,exports=[dict(path=str(owned),sha256=hashlib.sha256(b'owned').hexdigest()),dict(path=str(other),sha256='old-hash')])
         with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
         self.assertFalse(owned.exists()); self.assertTrue(other.exists()); self.assertFalse(engine.registry)
+    def test_uninstall_removes_the_managed_desktop_shortcut(self):
+        import desktop_shortcuts
+        engine=self.engine(); info=self.inspect(deb())
+        engine.registry['deb:example']=dict(info,exports=[])
+        launcher=self.root/'demo-launcher.sh'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o755)
+        record={'key':'deb:example','name':'Example','description':'d','icon':'','icon_name':'example','raw':{'standalone_launcher':str(launcher)}}
+        desktop=self.root/'Desktop'; desktop.mkdir()
+        shortcut=desktop_shortcuts.add_shortcut(record,desktop=desktop)
+        with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
+        self.assertFalse(shortcut.exists()); self.assertFalse(engine.registry)
+    def test_uninstall_keeps_a_customized_desktop_shortcut(self):
+        import desktop_shortcuts
+        engine=self.engine(); info=self.inspect(deb())
+        engine.registry['deb:example']=dict(info,exports=[])
+        launcher=self.root/'demo-launcher.sh'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o755)
+        record={'key':'deb:example','name':'Example','description':'d','icon':'','icon_name':'example','raw':{'standalone_launcher':str(launcher)}}
+        desktop=self.root/'Desktop'; desktop.mkdir()
+        shortcut=desktop_shortcuts.add_shortcut(record,desktop=desktop)
+        shortcut.write_text('[Desktop Entry]\nName=Customized\n')
+        with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
+        self.assertTrue(shortcut.exists())
     def test_interrupted_registry_recovery(self):
         engine=self.engine(); info=self.inspect(deb())
         engine.registry['deb:example']=dict(info,status='installing'); engine.save(); engine.close()

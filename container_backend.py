@@ -1050,6 +1050,8 @@ class Engine:
             del self.registry[key]; self.save()
             import launch_monitor
             launch_monitor.update_registry(key,None)
+            import desktop_shortcuts
+            desktop_shortcuts.remove_shortcut_on_uninstall(key)
         except BaseException:
             info['status']='needs-repair'; self.save(); raise
 
