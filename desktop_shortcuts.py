@@ -19,6 +19,12 @@ Design rules:
   user-customized shortcuts are never overwritten.
 - Duplicate shortcuts for the same application are avoided: a previous
   record for the same key is retired first when it still matches.
+- Writes are atomic (temporary file + fsync + rename) and the result is
+  verified to be a regular, user-owned 0755 file. Symbolic links at the target
+  path are refused, never followed; the Exec line quotes paths containing
+  spaces; and every field is kept to a single, injection-free line.
+- Uninstalling an application removes its managed shortcut so no broken link
+  is left behind, while a customized shortcut is preserved and reported.
 """
 import hashlib
 import json
@@ -27,8 +33,11 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 
 SHORTCUT_TAG = 'X-AppInstall-Shortcut='
+_SHORTCUT_MODE = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH
+_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
 
 
 class ShortcutError(RuntimeError):
@@ -85,19 +94,85 @@ def _hash(path):
 
 
 def _sanitize_name(name):
-    cleaned = re.sub(r'[/\x00-\x1f]', '-', str(name)).strip()
+    """A single safe filename component: no separators, no control characters."""
+    cleaned = re.sub(r'[/\x00-\x1f\x7f]', '-', str(name)).strip()
     return cleaned or 'Application'
+
+
+def _escape_exec(path):
+    """Escape one Exec argument per the Desktop Entry Spec.
+
+    Backslashes and double quotes are escaped; a path containing whitespace is
+    wrapped in double quotes so a spec-compliant parser recovers it intact.
+    """
+    escaped = str(path).replace('\\', '\\\\').replace('"', '\\"')
+    if any(character.isspace() for character in escaped):
+        return '"' + escaped + '"'
+    return escaped
+
+
+def _safe_target(target_dir, name):
+    """Resolve the shortcut path and refuse anything that leaves the desktop."""
+    target = target_dir / (name + '.desktop')
+    try:
+        resolved_dir = target_dir.resolve()
+        resolved = target.resolve()
+    except OSError as error:
+        raise ShortcutError(f'Cannot resolve the shortcut path: {error}') from error
+    if resolved.parent != resolved_dir:
+        raise ShortcutError('The shortcut name would escape the desktop directory.')
+    return target
+
+
+def _atomic_write(target, content, mode):
+    """Write via a temporary file in the same directory, then rename atomically."""
+    data = content.encode('utf-8')
+    descriptor, temporary = tempfile.mkstemp(prefix='.' + target.name + '.',
+                                             suffix='.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    try:  # Best-effort: make the rename itself durable across a crash.
+        directory = os.open(str(target.parent),
+                            os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        pass
+
+
+def _verify_owned_regular(target):
+    """Confirm the shortcut is a regular file owned by the current user."""
+    info = os.stat(target)
+    if not stat.S_ISREG(info.st_mode):
+        raise ShortcutError(f'{target} is not a regular file after write.')
+    if hasattr(os, 'getuid') and info.st_uid != os.getuid():
+        raise ShortcutError(f'{target} is not owned by the current user after write.')
 
 
 def _desktop_content(record, exec_target, icon):
     description = (record.get('description') or '').strip()
     comment = description.splitlines()[0] if description else 'Installed with AppInstall'
+    comment = _CONTROL_CHARS.sub(' ', comment).strip() or 'Installed with AppInstall'
+    icon = _CONTROL_CHARS.sub('', str(icon))
     lines = ['[Desktop Entry]',
              'Type=Application',
              'Version=1.0',
              'Name=' + _sanitize_name(record.get('name') or record['key']),
              'Comment=' + comment,
-             'Exec=' + exec_target + ' %U',
+             'Exec=' + _escape_exec(exec_target) + ' %U',
              'Icon=' + icon,
              'Terminal=false',
              'Categories=Utility;',
@@ -114,6 +189,9 @@ def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
     """
     if not isinstance(record, dict) or 'key' not in record:
         raise ShortcutError('Invalid application record.')
+    key = record['key']
+    if not isinstance(key, str) or not key or _CONTROL_CHARS.search(key):
+        raise ShortcutError('Invalid application key for a desktop shortcut.')
     raw = record.get('raw') or {}
     launcher = raw.get('standalone_launcher') or ''
     if not launcher or not Path(launcher).is_file():
@@ -129,30 +207,40 @@ def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
     target_dir = Path(desktop) if desktop else desktop_dir()
     if not target_dir.is_dir():
         raise ShortcutError(f'Desktop directory not found: {target_dir}')
-    name = _sanitize_name(record.get('name') or record['key'])
-    target = target_dir / f'{name}.desktop'
+    name = _sanitize_name(record.get('name') or key)
+    target = _safe_target(target_dir, name)
     content = _desktop_content(record, launcher, icon)
     digest = hashlib.sha256(content.encode()).hexdigest()
 
     records = _load_records(state_home)
     # Avoid duplicates: retire our own older records for this key first.
     for path, meta in list(records.items()):
-        if meta.get('key') == record['key'] and path != str(target):
+        if meta.get('key') == key and path != str(target):
             candidate = Path(path)
-            if candidate.is_file() and _hash(candidate) == meta.get('sha256'):
+            if (candidate.is_file() and not candidate.is_symlink()
+                    and _hash(candidate) == meta.get('sha256')):
                 candidate.unlink(missing_ok=True)
             records.pop(path, None)
-    # Never overwrite a user-customized shortcut.
+    # Refuse to write through a symbolic link, dangling or not: it could point
+    # anywhere on the filesystem and must never be followed.
+    if target.is_symlink():
+        raise ShortcutError(
+            f'{target} is a symbolic link; AppInstall never writes through one. '
+            'Remove the link and try again.')
+    # Never overwrite a user-customized shortcut or an unexpected file type.
     if target.exists():
+        if not target.is_file():
+            raise ShortcutError(
+                f'{target} is not a regular file; it will not be modified.')
         meta = records.get(str(target))
-        ours = meta and meta.get('key') == record['key'] and meta.get('sha256') == _hash(target)
+        ours = meta and meta.get('key') == key and meta.get('sha256') == _hash(target)
         if not ours:
             raise ShortcutError(
                 f'{target} already exists and is not an AppInstall-managed '
                 'shortcut; it will not be overwritten.')
-    target.write_text(content)
-    target.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)  # 0o755
-    records[str(target)] = {'key': record['key'], 'sha256': digest}
+    _atomic_write(target, content, _SHORTCUT_MODE)
+    _verify_owned_regular(target)
+    records[str(target)] = {'key': key, 'sha256': digest}
     _save_records(records, state_home)
     return target
 
@@ -182,6 +270,26 @@ def remove_shortcut(record, *, desktop=None, state_home=None):
         raise ShortcutError('No AppInstall-managed desktop shortcut for this application.')
     _save_records(records, state_home)
     return removed
+
+
+def remove_shortcut_on_uninstall(key, *, desktop=None, state_home=None):
+    """Best-effort removal of the managed desktop shortcut during uninstall.
+
+    A customized shortcut is never modified. Returns a short note when one was
+    intentionally left behind, otherwise an empty string. The expected
+    "nothing to remove" and "customized" outcomes never raise, so uninstall
+    cleanup can call this safely after the application is already removed.
+    """
+    try:
+        remove_shortcut({'key': key}, desktop=desktop, state_home=state_home)
+        return ''
+    except ShortcutError as error:
+        if 'customized' in str(error):
+            return (' Its customized desktop shortcut was left in place; the '
+                    'application it launched is gone, so you can delete it.')
+        return ''
+    except OSError:
+        return ''
 
 
 def list_shortcuts(state_home=None):
