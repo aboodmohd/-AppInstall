@@ -557,11 +557,19 @@ Destination: current user
 $details
 Only install files from sources you trust."
   if [ "$ASSUME_YES" = 0 ]; then
+    local reviewed digest
+    digest=$(sha256sum < "$f") || return 1
     if [ -f "$ui" ]; then
-      python3 "$ui" "$f" "$t" "$details"
+      reviewed=$(python3 "$ui" "$f" "$t" "$details" --review-record)
       rc=$?
       case "$rc" in
-        0) : ;;
+        0)
+          [ -n "$reviewed" ] || return 2
+          case "$t" in flatpak*) ensure_flatpak || return 1 ;; esac
+          python3 "${ui%/*}/install_ui_flow.py" "$f" "$t" "$INSTALL_DIR" "$reviewed" "$NO_OPEN" "$digest"
+          rc=$?
+          if [ "$rc" = 75 ]; then batch_cancelled; return $?; fi
+          return "$rc" ;;
         1) batch_cancelled; return $? ;;
         3) dialog_confirm "$confirm_text" || { batch_cancelled; return $?; } ;;
         *) error_dialog 'The package details window could not open, so installation was cancelled. Install PySide6 or PyQt6 for graphical package details.'; return "$rc" ;;
@@ -569,7 +577,23 @@ Only install files from sources you trust."
     else
       dialog_confirm "$confirm_text" || { batch_cancelled; return $?; }
     fi
+    # Explicit non-Qt approval: consume a private copy of the reviewed bytes.
+    (
+      local staging_dir staged
+      staging_dir=$(mktemp -d) || exit 1
+      trap 'rm -rf -- "$staging_dir"' EXIT
+      staged="$staging_dir/${f##*/}"
+      cp -- "$f" "$staged" || exit 1
+      [ "$(sha256sum < "$staged")" = "$digest" ] || exit 1
+      install_reviewed "$staged" "$t"
+    )
+    return $?
   fi
+  install_reviewed "$f" "$t"
+}
+
+install_reviewed() {
+  local f=$1 t=$2
   case "$t" in
     appimage) install_appimage_pkg "$f" ;;
     arch-package|portable-archive)
@@ -577,6 +601,7 @@ Only install files from sources you trust."
       # re-verifies the inspected hash on its staged copy before pacman.
       local engine
       engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
+      [ -f "$engine" ] || engine="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/install_engine.py"
       [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
       python3 "$engine" --install --yes "$f" ;;
     flatpak|flatpakref) install_flatpak_pkg "$f" ;;

@@ -497,6 +497,8 @@ def inspect(path, *, preview=False):
                        'package_id': display.get('appid') or section.get('Name', ''),
                        'description': display.get('description') or section.get('Comment', ''),
                        'icon_name': display.get('icon') or section.get('Icon', ''),
+                       'url': section.get('Url', ''),
+                       'architecture': section.get('Arch', ''),
                        'branch': section.get('Branch', 'stable')})
     elif kind == 'flatpak':
         result.update({'kind': kind, 'name': Path(path).stem,
@@ -603,11 +605,6 @@ def _run_flatpak(args, **kwargs):
     return result
 
 
-def _flatpak_appid_after(before, after):
-    added = sorted(set(after) - set(before))
-    return added[0] if len(added) == 1 else ''
-
-
 def _install_flatpak(info, kind):
     if not shutil.which('flatpak'):
         raise RuntimeError('Flatpak is not installed. Install it with your distribution’s package manager, then retry.')
@@ -618,19 +615,16 @@ def _install_flatpak(info, kind):
         return _install_flatpak_inner(staged_info, kind)
 
 
-def _flatpak_bundle_appid(source):
-    """Best-effort appid from `flatpak info <bundle>` (Ref: app/<id>/...)."""
+def _flatpak_bundle_ref(source):
+    """Read the local bundle itself; flatpak info only queries installed refs."""
     try:
-        result = subprocess.run(['flatpak', 'info', str(source)],
-                                capture_output=True, text=True, timeout=60)
-    except Exception:
-        return ''
-    for line in result.stdout.splitlines():
-        if line.startswith('Ref:'):
-            parts = line.split(':', 1)[1].strip().split('/')
-            if len(parts) >= 2 and parts[0] == 'app' and _APPID.match(parts[1]):
-                return parts[1]
-    return ''
+        import gi
+        gi.require_version('Flatpak', '1.0')
+        from gi.repository import Flatpak, Gio
+    except (ImportError, ValueError) as error:
+        raise VerificationError('Bundle review requires PyGObject and Flatpak introspection data.') from error
+    bundle = Flatpak.BundleRef.new(Gio.File.new_for_path(str(source)))
+    return bundle.format_ref() if bundle.get_kind() == Flatpak.RefKind.APP else ''
 
 
 def _install_flatpak_inner(info, kind):
@@ -639,38 +633,43 @@ def _install_flatpak_inner(info, kind):
         sections = _parse_ini_bytes(_head(Path(source)))
         section = sections.get('Flatpak Repo') or {}
         title = re.sub(r'[^A-Za-z0-9_.-]+', '-', section.get('Title') or section.get('Name') or 'remote')
+        if not info.get('url') or not title or title.startswith('-'):
+            raise VerificationError('Missing repository URL or invalid remote name.')
         remotes = _run_flatpak(['remotes', '--user', '--columns=name']).stdout.splitlines()
         if title not in remotes:
             _run_flatpak(['remote-add', '--user', '--from', title, source])
-        return {'kind': kind, 'remote': title}
-    before = _run_flatpak(['list', '--user', '--app', '--columns=application']).stdout.splitlines()
+        return {'kind': kind, 'remote': title, 'already_installed': title in remotes}
     appid = info.get('package_id') or ''
+    ref = _flatpak_bundle_ref(source) if kind == 'flatpak' else ''
+    if ref:
+        appid = ref.split('/')[1]
     if kind == 'flatpakref' and appid:
-        arch = subprocess.run(['flatpak', '--default-arch'], capture_output=True, text=True).stdout.strip()
+        arch = info.get('architecture') or _run_flatpak(['--default-arch']).stdout.strip()
         branch = info.get('branch') or 'stable'
-        probe = subprocess.run(['flatpak', 'info', '--user', f'app/{appid}/{arch}/{branch}'],
-                               capture_output=True)
-        if probe.returncode == 0:
-            appid = appid  # already installed; verified below
-            return {'kind': kind, 'application_id': appid, 'already_installed': True}
+        ref = f'app/{appid}/{arch}/{branch}'
+    if not ref or not _APPID.fullmatch(appid):
+        raise VerificationError('Could not verify the Flatpak application identity.')
+    probe = subprocess.run(['flatpak', 'info', '--user', ref], capture_output=True)
+    already = probe.returncode == 0
     warnings = []
-    _run_flatpak(['install', '--user', '--noninteractive', '-y', source])
-    after = _run_flatpak(['list', '--user', '--app', '--columns=application']).stdout.splitlines()
-    appid = appid or _flatpak_appid_after(before, after)
-    if kind == 'flatpak' and not appid:
-        appid = _flatpak_bundle_appid(source)
-    if appid and appid not in after:
-        raise VerificationError(f'Flatpak did not install {appid}.')
-    if not appid:
-        warnings.append('Installed bundle’s application id could not be determined; '
-                        'Flatpak accepted the bundle but AppInstall cannot list it by id.')
-    if appid:
-        try:
-            import launch_monitor
-            launch_monitor.adopt_flatpak(appid)
-        except Exception as error:
-            warnings.append(f'Flatpak application installed but AppInstall adoption failed: {error}')
-    return {'kind': kind, 'application_id': appid, 'warnings': warnings}
+    if not already:
+        _run_flatpak(['install', '--user', '--noninteractive', '-y', source])
+    _verify(info, dict(application_id=appid, ref=ref))
+    try:
+        import launch_monitor
+        export = launch_monitor.native_flatpak_export(appid)
+        data = launch_monitor.data_root().parent
+        if not export or not export.is_relative_to(data / 'flatpak'):
+            raise RuntimeError('No user desktop export found.')
+        link = data / 'applications' / export.name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(export)
+        launch_monitor.adopt_flatpak(appid)
+    except Exception as error:
+        warnings.append(f'Flatpak application installed but AppInstall adoption failed: {error}')
+    return {'kind': kind, 'application_id': appid, 'ref': ref,
+            'already_installed': already, 'warnings': warnings}
 
 
 MAX_PORTABLE_BYTES = 4 * 1024 * 1024 * 1024
@@ -922,7 +921,7 @@ def _staged_package_copy(path, expected_sha256=None, expected_bytes=0):
     import tempfile as _tempfile
     root = _staging.staging_root(expected_bytes=expected_bytes or 0)
     tmpdir = Path(_tempfile.mkdtemp(prefix="appinstall-staged-", dir=root))
-    staged = tmpdir / "package"
+    staged = tmpdir / Path(path).name
     try:
         digest = hashlib.sha256()
         with open(path, "rb") as source_handle, open(staged, "wb") as out:
@@ -970,14 +969,22 @@ def _verify(info, outcome):
         return {'desktop': str(desktop)}
     if kind in ('flatpakref', 'flatpak'):
         appid = outcome.get('application_id', '')
-        if appid:
-            listing = _run_flatpak(['list', '--user', '--app', '--columns=application']).stdout.splitlines()
-            if appid not in listing:
-                raise VerificationError(f'{appid} is not in the Flatpak user installation.')
-        else:
-            outcome = {**outcome, 'warnings': outcome.get('warnings', []) + [
-                'Bundle application id unknown; Flatpak accepted the install but '
-                'AppInstall could not verify it by id.']}
+        if not _APPID.fullmatch(appid) or (info.get('package_id') and info['package_id'] != appid):
+            raise VerificationError('Could not verify the Flatpak application identity.')
+        ref = outcome.get('ref') or f"app/{appid}/{info.get('architecture','')}/{info.get('branch','')}"
+        fields = ref.split('/')
+        listing = _run_flatpak(['info', '--user', '--show-ref', ref]).stdout.strip()
+        if (len(fields) != 4 or fields[:2] != ['app', appid] or not all(fields)
+                or info.get('architecture') and fields[2] != info['architecture']
+                or info.get('branch') and fields[3] != info['branch']
+                or ref != listing):
+            raise VerificationError(f'Could not verify {ref} in the Flatpak user installation.')
+        return outcome
+    if kind == 'flatpakrepo':
+        rows = _run_flatpak(['remotes','--user','--columns=name,url']).stdout.splitlines()
+        if not info.get('url') or not any(
+                row.split() == [outcome.get('remote'), info['url']] for row in rows):
+            raise VerificationError('Could not verify the Flatpak user repository name and URL.')
         return outcome
     if kind in ('deb', 'rpm'):
         if info['_plan_backend'].startswith('native-'):
@@ -1030,7 +1037,8 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
     if kind == 'appimage':
         import appimage_backend
         destination = Path(install_dir) if install_dir else _default_appimage_dir()
-        entry = appimage_backend.install(info['file'], str(destination), fallback=extract)
+        with _staged_package_copy(info['file'], info['sha256'], info['size']) as staged:
+            entry = appimage_backend.install(str(staged), str(destination), fallback=extract)
         outcome = {'kind': kind, 'desktop': str(entry)}
         _verify(info, outcome)
         return outcome
@@ -1053,7 +1061,9 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
             raise RuntimeError('A chooser callback is required for container DEB/RPM installation '
                                '(it selects the launcher to export after the package installs).')
         import container_backend
-        full = container_backend.inspect_package(info['file'])
+        with _staged_package_copy(info['file'], info['sha256'], info['size']) as staged:
+            full = container_backend.inspect_package(staged)
+        full['source'] = info['file']
         engine_obj = container_backend.Engine()
         try:
             outcome = engine_obj.install(full, chooser)
@@ -1067,7 +1077,8 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
         _verify(info, outcome)
         return outcome
     if kind == 'portable-archive':
-        outcome = _install_portable(info, install_dir=install_dir)
+        with _staged_package_copy(info['file'], info['sha256'], info['size']) as staged:
+            outcome = _install_portable(dict(info, file=str(staged)), install_dir=install_dir)
         _verify(info, outcome)
         return outcome
     raise RuntimeError(f'Unhandled installation backend for {kind}')

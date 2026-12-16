@@ -35,7 +35,7 @@ mimes = [
     'application/zip',
 ]
 modules = (
-    'integration.py', 'source_transaction.py', 'confirm.py', 'ember_ui.py',
+    'integration.py', 'source_transaction.py', 'confirm.py', 'ember_ui.py', 'install_ui_flow.py',
     'package_meta.py', 'install_mode.py', 'ui_style.py', 'qt_compat.py', 'settings.py', 'appimage_backend.py', 'appimage_updates.py', 'fuse_probe.py',
     'native_backend.py', 'container_backend.py', 'container_ui.py', 'install_engine.py',
     'launch_monitor.py', 'lazy_imports.py', 'manager.py', 'manager_qml.py', 'result_ui.py',

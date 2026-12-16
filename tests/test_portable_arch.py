@@ -186,9 +186,13 @@ class ArchWiringTests(unittest.TestCase):
             self.skipTest('fixture arch is x86_64')
         archive = self.fixture_pkg()
         calls = []
+        approved = archive.read_bytes()
 
         def fake_run(argv, **kwargs):
             calls.append(list(argv))
+            if '-U' in argv:
+                archive.write_bytes(b'replacement')
+                self.assertEqual(Path(argv[-1]).read_bytes(), approved)
             if argv[-2:] == ['-Q', 'cool'] or '-Q' in argv:
                 return subprocess.CompletedProcess(argv, 0, stdout='cool 1.2-1\n', stderr='')
             return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
@@ -202,7 +206,7 @@ class ArchWiringTests(unittest.TestCase):
         upgrade = calls[0]
         self.assertIn('-U', upgrade)
         self.assertIn('--noconfirm', upgrade)
-        self.assertTrue(any(a.endswith('/package') for a in upgrade))
+        self.assertEqual(Path(upgrade[-1]).name, archive.name)
         self.assertNotIn(str(archive), upgrade)  # hash-verified staged copy only
         self.assertNotIn('-Syu', upgrade)
         self.assertNotIn('-S', upgrade)

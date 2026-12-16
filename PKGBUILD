@@ -10,6 +10,7 @@ license=('MIT')
 depends=('bash' 'coreutils' 'xdg-utils' 'python' 'pyside6' 'curl'
          'qt6-declarative')
 optdepends=('polkit: graphical update authentication' 'flatpak: Flatpak installation' 'kdialog: KDE dialogs' 'zenity: GNOME and Xfce dialogs' 'libnotify: notifications' 'fuse2: AppImage mounting' 'squashfs-tools: passive AppImage preview' 'podman: rootless DEB/RPM containers' 'distrobox: DEB/RPM integration' 'libarchive: package inspection' 'binutils: optional static ELF dependency checks')
+optdepends+=('python-gobject: Flatpak bundle identity verification')
 backup=()
 
 source=('install.sh'
@@ -18,6 +19,7 @@ source=('install.sh'
         'io.github.aboodmohd.AppInstall.AppImageReview.desktop'
         'confirm.py'
         'ember_ui.py'
+        'install_ui_flow.py'
         'install-ui-EmberSplit.qml'
         'install-ui-Glow.qml'
         'install-ui-Action.qml'
@@ -102,11 +104,12 @@ source=('install.sh'
 )
 b2sums=(
         'fd82e97762c04c022d7695dac98d3e37bef164d11b69c00281856a47de0fd72913936bac9be6cfb80a1411c36e8a68a94d7a2d62d164b2508ec475bb489f6c27'
-        '8c45b3ed89f741392d5fdd9b46039eb6c6c427b8a16c2bd51d168546b35fbf0551b85e0e438de642802e8def431e3bdbbdd6f977e01868421cf3d50a642f0c97'
+        'f60c6bc5b8b41d3b1e18480b39ecac57a66269a98cbdda9fa5b3e2b31736eb675b216a038e89c51f4958a4c760af86b6ae669c90a34ab2f06bd158df9e986681'
         '2563286866698f11d011ead2d590ddfcb124fc4c22eb401a77f23b5b95ca134470023c2d6584092e7cd9524ef3d939044a7b437918c98beb3fcc5bf92e0a3caf'
         'fc142c2b03f263a36ab1d024beaecebccf29af32e15f7ec78b27b21ccdc81675a812b54dba6015601c6b4d57fb4ba00a54f19f5bad4a97e864b4e450a06375a4'
-        '244204760b99e8d45b7b4663aa5cb4026988289ed610663eeb0c6776acb1ad69351ad3658c4eedebeaf80d1ab8be8ae851212868faa816d68a67c3357decd268'
+        '4ecf96ecd475524b607f7860093b2fd8b8b7f96c1e5280d55bb562f43ca48215543ebbdd71b17ce6e097fc0918df53d9092c4742f50b1bd8f62340f47b08c3b1'
         '979a29cc8a8a541fc3287f23dbe8e7cc3d458125e028634f76ac6df071315dfa36313942337d645741cf563a480029a08572f83c57dd6a6ffa389c0a1931c730'
+        '22b07354afe0bba9441dbd553cad65a747d2156b6c59b2a5d8dc8ea1ff70edfb30c651fcdcbe24c582df376ed82ca75fd15a2b368596e53f2ea5c35f321fab50'
         '9dfa523b5909efdebb31b6b42cf5807ad47e54cc1c77d6daf870650ac6bb72d3f12635f8cf30a7c0efe85faf8c0c31c46358cc41d6ea1c9f78eaa4e4376565ea'
         '173f963d2020412cddd153f7ab61b983f504129cbaa5846194039704cd7a85fa6060657a3bf4b4446b7a647b261a80e640b116d82d15a31f95ad608f1c814b70'
         '48c94e746f0f88aaf334b1ff18c0fe1957952221fcd61a03ced4e96126b016a101efbdb14c6fdd45805f84f87b48f6564f231b65e7f50363cad7ac7e6dfdffa4'
@@ -134,7 +137,7 @@ b2sums=(
         '29d67c943730a12d002b3cd5e7694c9d83acd36dad78c87c234134e05d922bc91c5a5381eed0f95211d7c0c5a4910f8c224944665e94b6524abc69df0110a923'
         '02c82eadb52902632d8a07b0c427740fd51f03313d0ae72e1b494093d65215046ee49701b5b2c8e5186e62586ed4c876893c96006e532fe2027e0163a709c030'
         'c17325350ce6a9cf87efa3c72a04faf2ca8ceab41262a9f2033700d4cfa4280802a06da0c08a855b1fb4823133d9af9985804f42080ed3e76148c8301b647e89'
-        'b6cc969d7a1d88b2c4010f9898f5c0122e2658b84d0ff16dfb024b09a807b2a2817763143b3148d5a84104b5029d491ea6cd1c33143bd65d3d4cef8b62c0c26d'
+        'faa08398b6b5f62bef883e2c57c4c2a7270924651eb0a86f53a0b7366689cf8d62e8da3f064167be66f62dc844ff725240d564a4159ae5981c7bcb6573035575'
         '80dbfa3aa8cb890840f6156160709b4805af265a926626ca3fb99b6b0f5529276d2d5e95f9cf9085414864e2f3b1304498ffe6cf9565ebf0b715466fc72eb87b'
         '2c15c4bd181e4498e638e9ca22c7a6b98b3e20938256dea7aeaedf87c8880b9f8f6a12b800e6ae8fc002d1f7c7135db48cbc5a31251600c7d98abc9e78a68020'
         'd556c2c72acbf777f2e348b90afca21f89c2baa34e1b9662fa0f98401d2c031d03c3db271184a57f0f45cbf5711847db7d696a2725fef2bcb6a95d4a385899c7'
@@ -164,7 +167,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        'ce9f412d85def297b6f970e1e801dc9a4a50015e9f259fd8464f0b1396613773b7035aa41c9ff146e780295684dc9fd2382d4d6562b56b8c1201d56dd8f980f9'
+        '85a110ae8a594180cf6d266e2792541b244ad2f09faaf5d0282933982d4b66a6f8d49db09714c8a99f7d9fb79136244cd0b780abfb36a4e3e7361c6d4b428037'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -181,6 +184,7 @@ b2sums=(
 )
 package() {
     install -Dm0644 "$srcdir/ember_ui.py" "$pkgdir/usr/lib/$pkgname/ember_ui.py"
+    install -Dm0644 "$srcdir/install_ui_flow.py" "$pkgdir/usr/lib/$pkgname/install_ui_flow.py"
     for scene in EmberSplit Glow Action; do
         install -Dm0644 "$srcdir/install-ui-$scene.qml" "$pkgdir/usr/lib/$pkgname/install_ui/$scene.qml"
     done

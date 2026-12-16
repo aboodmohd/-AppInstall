@@ -85,6 +85,18 @@ def main():
 
     file = Path(sys.argv[1])
     kind, details = sys.argv[2:4]
+    if '--review-record' in sys.argv[4:]:
+        import install_engine as engine
+        with engine._staged_package_copy(file, expected_bytes=file.stat().st_size) as snapshot:
+            planned = engine.plan(snapshot)
+            info = planned['inspection']
+            if info['kind'] != kind or not planned['mutating_supported']:
+                raise ValueError('Review does not match a supported installation plan')
+            return _review(snapshot, kind, details, planned, file)
+    return _review(file, kind, details)
+
+
+def _review(file, kind, details, planned=None, original=None):
     probe = '--probe' in sys.argv[4:]
 
     local = meta.display_metadata(file, kind, meta.metadata_roots())
@@ -120,7 +132,12 @@ def main():
         'flatpakrepo': 'Add this software repository for your account.',
         'deb': 'Install this native Debian package on this distribution.',
         'rpm': 'Install this native RPM package on this distribution.'}.get(kind, '')
-    icon = ref['icon']
+    icon = ref['icon'] or ref.get('icon_name', '')
+    if planned:
+        info = planned['inspection']
+        ref = dict(ref, source=str(original), version=info.get('version'),
+                   architecture=info.get('architecture'), warnings=planned['warnings'])
+        details += '\n' + planned['explanation'] + '\nSHA-256: ' + info['sha256']
     roots = meta.metadata_roots()
 
     app = QApplication(sys.argv[:1])
@@ -141,7 +158,18 @@ def main():
         window.show()
         sys.exit(app.exec())
 
-    sys.exit(0 if window.exec() == QDialog.DialogCode.Accepted else 1)
+    if window.exec() != QDialog.DialogCode.Accepted:
+        sys.exit(1)
+    if planned:
+        if engine_digest(file) != info['sha256'] or engine_digest(original) != info['sha256']:
+            raise ValueError('Package changed during review.')
+        print(json.dumps(dict(kind=kind, backend=planned['backend'], sha256=info['sha256'])))
+    sys.exit(0)
+
+
+def engine_digest(path):
+    import install_engine
+    return install_engine._size_and_hash(path)[1]
 
 
 FORMAT_LABELS = {'flatpakref': 'Flatpak application', 'flatpak': 'Flatpak bundle',
@@ -175,11 +203,13 @@ def review_data(file, kind, ref, name, description, icon, details):
     if ref.get('architecture'):
         facts.append(('Architecture', ref['architecture']))
     repo = kind == 'flatpakrepo'
-    return dict(name=name, description=description, source=str(file),
+    source = ref.get('source', str(file))
+    warning = '\n'.join([warning, *ref.get('warnings', [])])
+    return dict(name=name, description=description, source=source,
                 version=ref.get('version') or '', warning=warning,
                 headline=f'Add {name}?' if repo else f'Install {name}?',
                 facts=[dict(label=k, value=str(v)) for k, v in facts],
-                technical='\n'.join((name, str(file), str(details), description)),
+                technical='\n'.join((name, source, str(details), description)),
                 primaryLabel='Add repository' if repo else 'Install',
                 actions=['diagnostics', 'cancel', 'install'])
 
