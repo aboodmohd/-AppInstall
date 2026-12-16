@@ -1,4 +1,5 @@
 """Native installer host. The scene can request actions, never authorize them."""
+import itertools
 import os
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from qt_compat import QtCore, QtGui, QtWidgets, Signal, quick_widgets
 SCENE = Path(__file__).resolve().with_name("install_ui") / "EmberSplit.qml"
 
 _PROVIDER_CLASS = None
+_ARTWORK_KEY = itertools.count(1)
 
 
 def _art_provider_class():
@@ -118,8 +120,14 @@ class EmberDialog(QtWidgets.QDialog):
             self.requested.emit(action)
 
     def artwork_url(self, pixmap):
-        """Deliver a pixmap to the scene as a cached image, never a data URI."""
-        key = "art%d" % len(self._artwork)
+        """Deliver a pixmap to the scene as a cached image, never a data URI.
+
+        Keys are unique for the lifetime of the process: the scene graph
+        caches image:// responses per URL, so a reused key would serve a
+        previous, still-alive dialog's artwork to the next one (review ->
+        result flows reject without draining deleteLater).
+        """
+        key = "art%d" % next(_ARTWORK_KEY)
         self._artwork[key] = pixmap
         return "image://appinstall-art/" + key
 
