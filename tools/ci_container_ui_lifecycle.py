@@ -5,6 +5,7 @@ Run in a real desktop session, or inside Xvfb. A non-zero process exit (such
 as SIGSEGV / 139) fails CI even if Qt's event loop returned 0.
 """
 import gc
+import contextlib
 import sys
 import time
 from pathlib import Path
@@ -17,6 +18,10 @@ import container_ui as ui
 
 class FakeEngine:
     launches = 0
+    installs = 0
+
+    def close(self):
+        pass
 
     def __init__(self):
         self.registry = {}
@@ -25,6 +30,8 @@ class FakeEngine:
         return "SIMULATED TRANSACTION: no containers or packages changed."
 
     def install(self, info, choose):
+        type(self).installs += 1
+        assert self.installs == 1
         return dict(info, status="installed",
                     candidates=["/usr/share/applications/mock.desktop"],
                     exports=[{"path": "SIMULATED-ONLY"}])
@@ -38,6 +45,7 @@ class FakeEngine:
 
 
 ui.Engine = FakeEngine
+ui.private_package = lambda info: contextlib.nullcontext("SIMULATED-TEST.deb")
 ui.inspect_package = lambda path: {
     "name": "appinstall-ui-test",
     "application_name": "AppInstall UI Test",
@@ -108,28 +116,28 @@ def drive():
         print(f"FAIL: UI workflow timed out in phase={phase}, stage={window.stage}", flush=True)
         app.exit(2)
         return
-    if phase == 0 and window.stage == "preview" and window.action.isEnabled():
+    if phase == 0 and window.stage == "preview" and window.info and not window.jobs:
         phase = 1
         # QMessageBox.question starts a nested event loop inside click().
         # Arm the next poll BEFORE opening that modal window.
         QTimer.singleShot(20, drive)
-        window.action.click()  # Prepare and review (fake transaction)
+        window.scene.requested.emit("install")
         return
-    elif phase == 1 and window.stage == "transaction" and window.action.isEnabled():
+    elif phase == 1 and window.stage == "transaction" and not window.jobs:
         phase = 2
         QTimer.singleShot(20, drive)
-        window.action.click()  # Install (fake)
+        window.scene.requested.emit("install")
+        window.scene.requested.emit("install")
         return
     elif phase == 2:
         for dialog in app.topLevelWidgets():
             if isinstance(dialog, ui.result_ui.SuccessDialog) and dialog.isVisible():
                 target = "Open Application" if open_requested else "Done"
-                buttons = [button for button in dialog.findChildren(QPushButton)
-                           if button.text().replace("&", "") == target]
-                if len(buttons) != 1:
+                button = dialog.scene.findChild(ui.QtCore.QObject, "primary" if open_requested else "secondary")
+                if not button.isVisible() or button.property("label") != target:
                     raise RuntimeError(f"Expected exactly one {target!r} button")
                 phase = 3
-                buttons[0].click()  # Exercise the production Qt button connection.
+                button.clicked.emit()
                 break
     elif phase == 3 and window.stage == "open":
         # The workflow can only close once its QThread has actually stopped.
@@ -144,6 +152,8 @@ def drive():
 
 QTimer.singleShot(20, drive)
 rc = app.exec()
+if phase == 3 and not open_requested and not window.isVisible() and not window.jobs:
+    phase = 4  # Done closes the complete workflow.
 if rc != 0 or phase != 4:
     raise SystemExit(f"FAIL: event loop exit {rc}, phase {phase}")
 expected_launches = 1 if open_requested else 0

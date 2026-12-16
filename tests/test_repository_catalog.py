@@ -316,6 +316,7 @@ class RepositoryBackendTests(unittest.TestCase):
         engine.ensure = Mock()
         engine._checked_repository_info = Mock()
         engine.enter = Mock(side_effect=[b"installed", b""])
+        engine._installed_version = Mock(return_value=self.info()['version'])
         engine.visible_entries = Mock(return_value=[])
         engine.save = Mock()
         record = engine.install_repository(self.info(), lambda entries: None)

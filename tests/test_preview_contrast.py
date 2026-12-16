@@ -20,8 +20,8 @@ class PreviewContrastTests(unittest.TestCase):
 
     def test_container_review_and_status_use_readable_window_text(self):
         source = (ROOT / "container_ui.py").read_text(encoding="utf-8")
-        self.assertIn("self.subtitle.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("ProgressPanel", source)
+        self.assertIn("containers are not security sandboxes", source)
+        self.assertIn("self.present('installing'", source)
         self.assertNotIn("color: palette(mid);", source)
 
     def test_result_dialogs_use_readable_window_text(self):

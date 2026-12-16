@@ -91,6 +91,8 @@ class ContainerTests(unittest.TestCase):
         def enter(_info, args, **kwargs):
             calls.append(args)
             if args[:1] == ['rpm'] and '-q' in args:
+                if any('dnf' in argv for argv in calls):
+                    return b'2.4.3-1\n'
                 raise RuntimeError('package opencode is not installed')
             if args[:1] == ['rpm'] and '-ql' in args:
                 return b'/usr/share/applications/ai.opencode.desktop\n'
@@ -268,8 +270,13 @@ class ContainerTests(unittest.TestCase):
                 return b'/tmp/appinstall-apt-sources.test'
             if args[0]=='cat' and args[1].endswith('debian.sources'):
                 return b'URIs: http://deb.debian.org/debian\n'
+            if args[:2] == ['dpkg-query', '-s'] and installed:
+                return b'Status: install ok installed\nVersion: 1.0\n'
+            if 'install' in args:
+                installed.append(True)
             if args[0]=='dpkg-query': return b'/usr/share/applications/example.desktop\n'
             return b''
+        installed = []
         with patch.object(engine,'enter',side_effect=enter), \
              patch.object(engine,'write_container_file'), \
              patch.object(engine,'export',return_value=[{'path':'example.desktop','sha256':'hash'}]):

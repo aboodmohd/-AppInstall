@@ -43,13 +43,13 @@ class FailureContextTests(unittest.TestCase):
         # on both themes; palette(mid) must never carry information text.
         code = (ROOT / "result_ui.py").read_text(encoding="utf-8")
         self.assertIn("palette(window-text)", code)
-        self.assertIn("'Problem type: ' + category", code)
+        self.assertIn('"Problem type: " + m.category', (ROOT / 'install_ui/EmberSplit.qml').read_text())
         self.assertNotIn("palette(mid)", code)
 
     def test_failure_dialog_preserves_title_and_copyable_details(self):
         # Intent: headline/category/details contract of FailureDialog.
         code = (ROOT / "result_ui.py").read_text(encoding="utf-8")
-        self.assertIn("title.setObjectName('failure-headline')", code)
+        self.assertIn("headline=headline or name + ' could not be installed'", code)
         self.assertIn("self.details =", code)
         self.assertIn("category", code)
         self.assertIn("technical", code)

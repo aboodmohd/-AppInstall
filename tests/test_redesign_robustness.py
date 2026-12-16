@@ -96,12 +96,12 @@ class RedesignRobustnessTests(unittest.TestCase):
         failure = result_ui.FailureDialog('Probe App', 'network',
                                           'Could not download.', 'HTTP 503',
                                           logs='log line')
-        titles = {w.objectName() for w in failure.findChildren(QtWidgets.QLabel)}
-        self.assertIn('failure-headline', titles)
-        toggles = [t for t in failure.findChildren(QtWidgets.QToolButton)
-                   if t.objectName() == 'detailToggle']
-        self.assertEqual(len(toggles), 1)
-        self.assertFalse(toggles[0].isChecked())
+        title = failure.scene.findChild(QtCore.QObject, 'headline')
+        self.assertEqual(title.property('text'), 'Probe App could not be installed')
+        toggle = failure.scene.findChild(QtCore.QObject, 'detailToggle')
+        self.assertFalse(failure.scene.property('expanded'))
+        toggle.clicked.emit()
+        self.assertTrue(failure.scene.property('expanded'))
         success.close(); success.deleteLater()
         failure.close(); failure.deleteLater()
 
