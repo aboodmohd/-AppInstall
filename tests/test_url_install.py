@@ -654,6 +654,16 @@ class CliConfirmationTests(unittest.TestCase):
         self.assertIn("install --yes", self.install_log.read_text())
         self.assertIn("confirm", self.confirm_log.read_text())
 
+    def test_unreviewed_container_never_gets_yes(self):
+        self.result.detected_format = 'deb'
+        self._run(["--install-url", "https://example.com/f"])
+        self.assertNotIn('--yes', self.install_log.read_text())
+
+    def test_download_replacement_blocks_cli_install(self):
+        self.result.path.write_bytes(b'changed')
+        self.assertNotEqual(self._run(["--install-url", "https://example.com/f"]), 0)
+        self.assertFalse(self.install_log.exists())
+
     def test_confirm_cancelled_stops_before_install(self):
         rc = self._run(["--install-url", "https://example.com/f"], confirm_rc=1)
         self.assertEqual(rc, 1)
