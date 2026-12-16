@@ -41,7 +41,6 @@ try:
     QLabel = QtWidgets.QLabel
     QLineEdit = QtWidgets.QLineEdit
     QMessageBox = QtWidgets.QMessageBox
-    QProgressBar = QtWidgets.QProgressBar
     QPushButton = QtWidgets.QPushButton
     QVBoxLayout = QtWidgets.QVBoxLayout
 except ImportError as error:  # pragma: no cover - import guard
@@ -99,6 +98,7 @@ class UrlInstallDialog(QDialog):
         self._download_result = None
         self._closing = False
         self.worker = None
+        self.dispatch = None
         self.cancel = threading.Event()
         self._build_ui()
         self.setStyleSheet(ui_style.design_stylesheet(self)
@@ -175,29 +175,12 @@ class UrlInstallDialog(QDialog):
         layout.addWidget(note)
 
         # ── download progress page ─────────────────────────────────────
-        self.progress_page = QFrame()
-        ppage = QVBoxLayout(self.progress_page)
-        ppage.setSpacing(10)
-        self.pg_name = QLabel("")
-        self.pg_name.setTextFormat(Qt.TextFormat.PlainText)
-        self.pg_name.setStyleSheet("font-weight: 600;")
-        ppage.addWidget(self.pg_name)
-        self.pg_stats = QLabel("")
-        self.pg_stats.setTextFormat(Qt.TextFormat.PlainText)
-        self.pg_stats.setStyleSheet("color: palette(window-text); font-size: 12px;")
-        ppage.addWidget(self.pg_stats)
-        self.pg_bar = QProgressBar()
-        self.pg_bar.setRange(0, 100)
-        self.pg_bar.setValue(0)
-        self.pg_bar.setTextVisible(True)
-        ppage.addWidget(self.pg_bar)
-        self.pg_cancel = QPushButton("&Cancel Download")
-        self.pg_cancel.setObjectName("ghost")
-        self.pg_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pg_cancel.clicked.connect(self._cancel_download)
-        ppage.addWidget(self.pg_cancel)
+        from ember_ui import EmberDialog
+        self.progress_page = EmberDialog(self)
+        self.progress_page.setWindowFlags(Qt.WindowType.Widget)
+        self.progress_page.requested.connect(lambda _: self._cancel_download())
         self.progress_page.hide()
-        layout.addWidget(self.progress_page)
+        layout.addWidget(self.progress_page, 4)
 
         # ── download complete page ─────────────────────────────────────
         self.complete_page = QFrame()
@@ -264,8 +247,6 @@ class UrlInstallDialog(QDialog):
             return
         self.cancel.clear()
         self.download_btn.setText("&Download")
-        self.pg_cancel.setEnabled(True)
-        self.pg_cancel.setText("&Cancel Download")
         self.worker = DownloadWorker(url, checksum, self.cancel)
         self.worker.progress.connect(self._on_progress)
         self.worker.downloaded.connect(self._download_finished)
@@ -273,31 +254,33 @@ class UrlInstallDialog(QDialog):
         self.worker.failed.connect(self._download_failed)
         self.url_page.hide()
         self.progress_page.show()
-        self.pg_bar.setValue(0)
-        self.pg_name.setText("Starting download…")
-        self.pg_stats.setText("")
+        self._progress("Starting download…")
         self.review_btn.setEnabled(False)
         self.worker.start()
 
+    def _progress(self, text, percent=None):
+        data = dict(name="Download", source=self.url_edit.text(), stageText=text,
+                    actions=[] if self.cancel.is_set() else ['cancel'])
+        if percent is not None:
+            data['fraction'] = percent / 100
+        self.progress_page.present('installing', data)
+
     def _on_progress(self, info):
+        if self.cancel.is_set():
+            return
         bytes_downloaded = info["bytes_downloaded"]
         total_size = info["total_size"]
         percent = info["percent"]
         speed = info["bytes_per_second"]
-        self.pg_name.setText("Downloading…")
-        self.pg_bar.setValue(0 if percent is None else int(percent))
         parts = [url_install.human_size(bytes_downloaded)]
         if total_size:
             parts.append("of " + url_install.human_size(total_size))
-        if percent is not None:
-            parts.append("(" + f"{percent:.0f}%" + ")")
         parts.append("@ " + url_install.human_size(int(speed)) + "/s")
-        self.pg_stats.setText("  ".join(parts))
+        self._progress("  ".join(parts), percent)
 
     def _cancel_download(self):
         self.cancel.set()
-        self.pg_cancel.setEnabled(False)
-        self.pg_cancel.setText("Cancelling…")
+        self._progress("Cancelling…")
 
     def _download_finished(self, result):
         if self._closing or self.cancel.is_set():
@@ -305,6 +288,8 @@ class UrlInstallDialog(QDialog):
             # finishing: discard the completed download together with its
             # temporary files instead of showing the review page.
             self._download_result = result
+            if self.worker and self.worker.isRunning():
+                return
             self._discard_download()
             if not self._closing:
                 self._reset_to_url_page()
@@ -337,71 +322,24 @@ class UrlInstallDialog(QDialog):
         self.download_btn.setEnabled(False)
 
     def _download_worker_stopped(self):
+        if self.cancel.is_set():
+            self._reset_to_url_page()
         if not self._closing:
             self.download_btn.setEnabled(True)
 
     # ── review / install ───────────────────────────────────────────────
 
     def _review_and_install(self):
-        if self._download_result is None:
+        if self._download_result is None or self.dispatch or self._closing:
             return
         result = self._download_result
         kind = result.detected_format
 
-        # Run the existing package preview/confirmation. AppImage and Flatpak
-        # kinds use confirm.py; DEB/RPM use container_ui.py which has its own
-        # preview, mirroring install_one() in the appinstall entry point.
-        if kind in CONFIRM_KINDS_WITH_PREVIEW:
-            checksum_note = ""
-            if result.checksum_verified is True:
-                checksum_note = "\nSHA-256 verified against expected checksum: yes"
-            elif result.checksum_verified is False:
-                checksum_note = "\nSHA-256 verified against expected checksum: no (mismatch)"
-            elif result.checksum_verified is None:
-                checksum_note = "\nSHA-256 verified against expected checksum: not provided"
-            details = ("Source: " + result.final_url + "\n"
-                       "Format: " + kind + "\n"
-                       "Size: " + url_install.human_size(result.size) + "\n"
-                       "SHA-256: " + result.sha256 + checksum_note + "\n"
-                       "Downloaded file: " + str(result.path))
-            ui = self._locate("confirm.py")
-            if not ui:
-                QMessageBox.warning(self, "AppInstall", "The package review module is missing.")
-                self._reset_to_url_page()
-                return
-            try:
-                rc = subprocess.run([sys.executable, str(ui), str(result.path), kind, details],
-                                    capture_output=True, text=True)
-            except Exception as error:  # noqa: BLE001
-                QMessageBox.warning(self, "AppInstall",
-                                    "Could not open the package review: " + str(error))
-                self._reset_to_url_page()
-                return
-            if rc.returncode == 0:
-                pass  # approved in the graphical review
-            elif rc.returncode == 1:
-                # User cancelled the review: drop the downloaded file together
-                # with its per-download temp directory and start over.
-                self._reset_to_url_page()
-                return
-            elif rc.returncode == 3:
-                # The review window could not open (usually PySide6 missing).
-                # Fail closed: installation never proceeds without explicit
-                # user approval.
-                QMessageBox.warning(
-                    self, "AppInstall",
-                    "The package review window could not open, so installation "
-                    "was cancelled. Install PySide6 or PyQt6 to review packages "
-                    "graphically.")
-                self._reset_to_url_page()
-                return
-            else:
-                QMessageBox.warning(self, "AppInstall", "The package review did not complete.")
-                self._reset_to_url_page()
-                return
-
-        # Hand the downloaded file to the existing installation dispatch, which
-        # routes each format to its normal backend (AppImage, Flatpak, DEB/RPM).
+        if (result.checksum_verified is False or kind not in CONFIRM_KINDS_WITH_PREVIEW + ('deb','rpm')
+                or (kind in CONFIRM_KINDS_WITH_PREVIEW and not self._locate('confirm.py'))):
+            QMessageBox.warning(self, "AppInstall", "Cannot verify this download or open its review.")
+            self._reset_to_url_page()
+            return
         self._install_file(result.path, Path(result.path).parent)
 
     def _install_file(self, path, temp_dir=None):
@@ -410,24 +348,29 @@ class UrlInstallDialog(QDialog):
             QMessageBox.warning(self, "AppInstall", "The AppInstall entry point is missing.")
             self._remove_temp_dir(temp_dir)
             return
-        try:
-            rc = subprocess.run([str(appinstall), "--yes", str(path)],
-                                capture_output=True, text=True)
-        except Exception as error:  # noqa: BLE001
-            QMessageBox.warning(self, "AppInstall", "Installation could not start: " + str(error))
-            self._remove_temp_dir(temp_dir)
-            return
-        # Clean up the temporary download once the backend has consumed it.
-        # Only per-download directories (prefix ``appinstall-url-``) may be
-        # removed — never a broader parent such as the system temp root.
-        self._remove_temp_dir(temp_dir)
-        if rc.returncode == 0:
-            QMessageBox.information(self, "AppInstall", "Installation completed successfully.")
+        from container_ui import Job
+        result = self._download_result
+        env = dict(os.environ, APPINSTALL_BATCH='1', APPINSTALL_URL_SHA256=result.sha256,
+                   APPINSTALL_URL_KIND=result.detected_format, APPINSTALL_URL_SOURCE=result.final_url,
+                   APPINSTALL_URL_CHECKSUM='verified' if result.checksum_verified else 'not provided')
+        self.review_btn.setEnabled(False)
+        self.dispatch = Job(lambda: subprocess.run([str(appinstall), str(path)],
+                            env=env, capture_output=True, text=True), self)
+        self.dispatch.finished.connect(self._dispatched)
+        self.dispatch.start()
+
+    def _dispatched(self):
+        job, self.dispatch = self.dispatch, None
+        job.deleteLater()
+        self._reset_to_url_page()
+        if job.error:
+            QMessageBox.warning(self, "AppInstall", "Installation could not start: " + str(job.error))
+        elif job.value.returncode == 0:
             self.installed.emit()
             self.accept()
-        else:
+        elif job.value.returncode != 75:
             QMessageBox.warning(self, "AppInstall",
-                                url_install.installation_failure(rc))
+                                url_install.installation_failure(job.value))
 
     @staticmethod
     def _locate(name):
@@ -471,6 +414,9 @@ class UrlInstallDialog(QDialog):
     # ── window closure ─────────────────────────────────────────────────
 
     def closeEvent(self, event):
+        if self.dispatch:
+            event.ignore()
+            return
         self._closing = True
         if self.worker is not None and self.worker.isRunning():
             # A download is running: ask it to stop and keep the dialog (and
@@ -490,6 +436,8 @@ class UrlInstallDialog(QDialog):
             self.close()
 
     def reject(self):
+        if self.dispatch:
+            return
         if self.worker is not None and self.worker.isRunning():
             # Keep the dialog open while the worker stops; the worker removes
             # its own partial file, and the completed download is discarded

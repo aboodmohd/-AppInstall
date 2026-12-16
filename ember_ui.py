@@ -62,11 +62,12 @@ class EmberDialog(QtWidgets.QDialog):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if hasattr(self, "scene"):
+        if hasattr(self, "scene") and not QtCore.QCoreApplication.closingDown():
             self._theme()
 
     def hideEvent(self, event):
-        self.scene.setProperty("active", False)
+        if not QtCore.QCoreApplication.closingDown():
+            self.scene.setProperty("active", False)
         super().hideEvent(event)
 
     def showEvent(self, event):

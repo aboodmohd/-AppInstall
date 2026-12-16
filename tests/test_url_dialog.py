@@ -121,6 +121,8 @@ class UrlDialogTests(_DialogTestBase, unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(self.dialog.progress_page.isVisible())
         self.assertFalse(self.dialog.url_page.isVisible())
+        fake_worker.isRunning.return_value = False
+        fake_worker.finished.emit()
 
     def test_download_finished_shows_complete_page(self):
         fake_result = MagicMock()

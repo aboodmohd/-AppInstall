@@ -530,6 +530,9 @@ install_one() { # file
   fi
   f=$(realpath -- "$f") || return 1
   t=$(detect_type "$f")
+  if [[ -n ${APPINSTALL_URL_KIND:-} ]]; then
+    [[ "$t" == "$APPINSTALL_URL_KIND" && ${APPINSTALL_URL_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || return 2
+  fi
   case "$t" in deb|rpm) install_native "$f"; return $? ;; esac
   [ "$t" != unknown ] || { error_dialog "Unsupported file: $f"; return 1; }
   # Newer engine kinds are rejected here, before any confirmation dialog,
@@ -559,6 +562,10 @@ Only install files from sources you trust."
   if [ "$ASSUME_YES" = 0 ]; then
     local reviewed digest
     digest=$(sha256sum < "$f") || return 1
+    if [[ -n ${APPINSTALL_URL_KIND:-} ]]; then
+      [[ "${digest%% *}" == "$APPINSTALL_URL_SHA256" && -f "$ui" ]] || return 2
+      details+=$'\n'"Downloaded from: $APPINSTALL_URL_SOURCE"$'\n'"Expected checksum: $APPINSTALL_URL_CHECKSUM"
+    fi
     if [ -f "$ui" ]; then
       reviewed=$(python3 "$ui" "$f" "$t" "$details" --review-record)
       rc=$?
@@ -571,7 +578,8 @@ Only install files from sources you trust."
           if [ "$rc" = 75 ]; then batch_cancelled; return $?; fi
           return "$rc" ;;
         1) batch_cancelled; return $? ;;
-        3) dialog_confirm "$confirm_text" || { batch_cancelled; return $?; } ;;
+        3) [[ -z ${APPINSTALL_URL_KIND:-} ]] || return 3
+           dialog_confirm "$confirm_text" || { batch_cancelled; return $?; } ;;
         *) error_dialog 'The package details window could not open, so installation was cancelled. Install PySide6 or PyQt6 for graphical package details.'; return "$rc" ;;
       esac
     else

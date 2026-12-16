@@ -170,7 +170,13 @@ class Workflow(result_ui.EmberDialog):
         if self.args[0].startswith('--'):
             self._release_engine()
             self.engine=Engine(); return self.engine.registry[self.args[1]]
-        return inspect_package(self.args[0])
+        info = inspect_package(self.args[0])
+        if os.getenv('APPINSTALL_URL_KIND'):
+            if info['sha256'] != os.getenv('APPINSTALL_URL_SHA256'):
+                raise ValueError('Downloaded package changed before review.')
+            info['source'] = (os.environ['APPINSTALL_URL_SOURCE'] + '\nExpected checksum: '
+                              + os.environ['APPINSTALL_URL_CHECKSUM'] + '\n' + self.args[0])
+        return info
     def preview(self, info):
         self.info = info
         name = info.get('application_name') or info['name']
