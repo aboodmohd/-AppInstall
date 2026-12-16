@@ -4,14 +4,63 @@ Branch `v2.0.1-development` from published v2.0.0 production commit
 `4a2f36fb2f49e6673e552494d0e3adc0ad37a4e3` (signed tag `v2.0.0`). The
 v2.0.0 release and assets are preserved; nothing is merged to `main`.
 
-## Ember Split — qualification in progress
+## Ember Split — qualified at `13cf772`, awaiting physical owner acceptance
 
 The selected A interface supersedes the earlier Widgets visuals. RED → implementation:
 host `2691848` → `8431948`; deployment `f7147dd` → `0eceab2`; review
 `8ecd8ee` → `b01a6b0`; container `aedc306` → `72feadd`; dispatch
-`f8e1962` → `44295d9`; URL `23545fd` → `becc19f`; matrix `d2c38ce`.
-See [captures and measurements](../evidence/v201-ember/README.md).
-Physical owner acceptance remains pending.
+`f8e1962` → `44295d9`; URL `23545fd` → `becc19f`; matrix `d2c38ce` → `13cf772`.
+Candidate: `13cf7727d0b4c7f69ecb678e60696926537fe77d`.
+
+### Hosted matrix (non-publishing) at the candidate
+
+All 13 runs report `success` with head SHA `13cf772` (verified per run). Run
+IDs: tests `49810427570`, portable-source `49810520437`, debian-package
+`49810520767`, fedora-rpm `49810520244`, arm64-native `49810519897`,
+release-candidate `49810520424`, stable-readiness `49810520449`,
+dolphin-mime-smoke `49810520189`, wayland-smoke `49810520071`, x11-gui-smoke
+`49810525045`, real-filesystem-recovery `49810525409`, arch-package
+`49810520292`, pyqt6-probe `49810527104`. No release or signing job was
+dispatched. `main`, `origin/main`, the signed v2.0.0 tag, sequence 101 and the
+v2.0.0 release assets are untouched; only `v2.0.1-development` is pushed.
+
+### Evidence and measurements
+
+- Captures: [evidence/v201-ember](../evidence/v201-ember/README.md) — review for
+  all 13 formats plus worker, verified result, missing-identity failure and
+  expanded details, dark and light, PySide6 6.12.1 software-rendered offscreen
+  940×620 at scale 1; [index.json](../evidence/v201-ember/index.json) pairs each
+  PNG with its fixture hashes. No prototype strings, no hidden warnings.
+- Benchmarks: [dialogs.json](../evidence/v201-ember/dialogs.json), baseline
+  `4a2f36f` (v2.0.0) vs candidate; five alternating paired runs. All four dialogs
+  regressed first-paint latency and idle/peak RSS (e.g. review 594→1136 ms,
+  71292→116628 KiB idle); progress used less CPU (2.543→1.890 %); static dialogs
+  stayed below 0.1 % CPU. Recorded at `becc19f`, before the `13cf772`
+  qualification fixes (zstd portable extraction, deb installed-status
+  verification, a source-label accessibility/elide tweak, a Glow comment); those
+  changes do not touch the dialog paint path, so the figures represent the
+  candidate's UI cost. Re-run on request.
+
+### Limitations
+
+- Physical KDE Wayland, hardware rendering, real window management and real
+  HiDPI/fractional scaling remain **NOT TESTED** (offscreen captures only).
+- Duplicate-install diagnostics on the owner's own machine were not run
+  (live installation untouched by design; fixtures only).
+- Idle RSS and portable-size targets remain as documented for v2.0.0.
+
+### Physical owner acceptance checklist
+
+- [ ] Install/launch each of the 13 package formats on a real desktop; confirm
+      review → progress → verified result, and that declined, unknown-identity or
+      unverified-remote paths never show success.
+- [ ] Ember Split matches Prototype A (artwork rail, glow, amber action, warning
+      and footer, typography, visible focus) in light and dark.
+- [ ] Keyboard traversal, Enter/Space, Escape via host policy, focus movement on
+      stage change, and reduced-motion (animations stop when inactive).
+- [ ] My Applications, duplicate detection/migration and desktop shortcuts intact.
+- [ ] No continuous rendering / idle CPU on older Intel integrated graphics.
+- [ ] No merge, tag, signing or publication occurred; branch-only work.
 
 ## M0 — Investigation & baseline: PASS (`e976a76`)
 
@@ -110,7 +159,7 @@ Physical owner acceptance remains pending.
   (live installation untouched by design; fixtures only).
 - Idle RSS and portable-size targets remain as documented for v2.0.0.
 
-## UI direction reset — Qt Quick prototypes (awaiting owner visual approval)
+## UI direction reset — Qt Quick prototypes (resolved: A selected, shipped as Ember Split)
 
 - Owner review rejected the M3/M4 Qt Widgets dialog redesign as still
   reading as a traditional Qt utility. That work remains on the branch,
@@ -137,5 +186,6 @@ Physical owner acceptance remains pending.
   installing→success animation, variant switching and resize, and
   theme/details bindings. **NOT TESTED:** physical KDE Wayland
   appearance, hardware-rendered captures, real window-manager behavior.
-- No merge, tag, signing or publication; work stops at owner visual
-  approval of a direction (or a mix).
+- No merge, tag, signing or publication. Owner selected direction A, which
+  is implemented as Ember Split (see the qualification record at the top of
+  this log); physical owner acceptance of the shipped UI remains pending.
