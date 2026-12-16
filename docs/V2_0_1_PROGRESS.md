@@ -81,8 +81,16 @@ v2.0.0 release and assets are preserved; nothing is merged to `main`.
   (0.0056 s, 1.22 s, 0.1 %, ~150,772 KiB); dialog code paths are not
   startup hot paths. Raw JSON: `/tmp/opencode/v201-bench.json` (host-local).
 - After-screenshots: `evidence/v201-after/` (22 PNGs, same fixtures).
-- Hosted matrix at the exact M5 candidate commit: recorded below after
-  the run (13 workflows; IDs appended in the closing docs commit).
+- Hosted matrix at exact candidate `305263c85b399ec29f3d066d3d5ad5753b7ccec1`
+  — all 13 success: tests 49788506425, portable 49788512355, debian
+  49788517179, fedora 49788522340, arm64 49788527499, release-candidate
+  49788531997, stable-readiness 49788537155, dolphin 49788541164,
+  wayland 49788545652, x11 49788551019, real-filesystem 49788556884,
+  arch 49788562876, pyqt6 49788568317. (An earlier matrix at `847352b`
+  exposed a host-dependent `which()` gate in native detection and a
+  dialog-subclass signature mismatch in the lifecycle tool; both fixed
+  and the full matrix rerun at `305263c`.)
+  Local suite at `305263c`: 1195 tests OK (skipped=2).
 
 ## Limitations
 
