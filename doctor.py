@@ -55,6 +55,35 @@ def _registry_checks(checks):
                                     'or reinstall affected applications. Nothing was changed.'))
 
 
+def _duplicate_installation_check(checks, run=None, roots=None):
+    """Duplicate/legacy installation detection (v2.0.1 M1).
+
+    Read-only. Migration stays explicit: `appinstall migrate-duplicates`
+    (plan) and `--migrate --yes` (apply) in installation_audit.py.
+    """
+    import installation_audit
+    try:
+        if roots is not None:
+            report = installation_audit.detect(run=run, **roots)
+        else:
+            report = installation_audit.detect(run=run)
+    except Exception as error:
+        _finding(checks, 'duplicate-installation', 'system', 'unknown',
+                 f'Duplicate-installation audit unavailable: {error.__class__.__name__}.')
+        return
+    if report['healthy']:
+        _finding(checks, 'duplicate-installation', 'system', 'pass',
+                 'No duplicate AppInstall installations detected.')
+        return
+    details = '; '.join(f"{c['kind']}: {c['detail']}" for c in report['conflicts'])
+    _finding(checks, 'duplicate-installation', 'system', 'fail',
+             details,
+             repair=_guided('Run `appinstall migrate-duplicates` to review the plan and '
+                            '`appinstall migrate-duplicates --migrate --yes` to apply the '
+                            'ownership-verified cleanup (backups are kept for rollback). '
+                            'Trust state, containers and user data are never touched.'))
+
+
 def _journal_checks(checks):
     import recovery
     report = recovery.journal_report()
@@ -191,6 +220,7 @@ def run_doctor(app_id=None, include_storage=False):
 
     section('registry', lambda: _registry_checks(checks))
     section('journals', lambda: _journal_checks(checks))
+    section('duplicate-installation', lambda: _duplicate_installation_check(checks))
     inventory = []
     try:
         import manager
