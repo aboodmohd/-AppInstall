@@ -6,6 +6,7 @@ collapsible technical details, one primary action. Success is only ever
 shown by callers after installation verification, and progress is either
 real (measurable fractions) or honestly indeterminate.
 """
+from functools import lru_cache
 from pathlib import Path
 import sys
 
@@ -28,9 +29,10 @@ QFrame = QtWidgets.QFrame
 QProgressBar = QtWidgets.QProgressBar
 QWidget = QtWidgets.QWidget
 import ui_style
-from ember_ui import EmberDialog, artwork
+from ember_ui import EmberDialog
 
 
+@lru_cache(maxsize=8)
 def icon_pixmap_for(name='', icon='', size=80):
     """Real icon file/themed icon when available, else a letter tile."""
     if icon and Path(icon).is_file() and not Path(icon).is_symlink():
@@ -60,7 +62,7 @@ class SuccessDialog(EmberDialog):
         self.setWindowTitle('AppInstall — Installation Complete')
         self._open_action = open_action
         self.present('success', dict(name=name, description=description,
-            headline=name + ' is ready.', iconSource=artwork(icon_pixmap_for(name, icon, 344)),
+            headline=name + ' is ready.', iconSource=self.artwork_url(icon_pixmap_for(name, icon, 344)),
             actions=['done', 'open'] if open_action else ['done'],
             primaryLabel='Open Application' if open_action else '', primaryAction='open'))
         self.requested.connect(self._select)
@@ -84,7 +86,7 @@ class FailureDialog(EmberDialog):
         self.present('failure', dict(name=name, category=category,
             headline=headline or name + ' could not be installed',
             description=explanation or 'Review the technical details before trying again.',
-            technical=technical or logs, iconSource=artwork(icon_pixmap_for(name, icon, 344)),
+            technical=technical or logs, iconSource=self.artwork_url(icon_pixmap_for(name, icon, 344)),
             actions=['copy', 'close'] + (['logs'] if logs else []) + (['retry'] if retry else []),
             primaryLabel='Retry' if retry else '', primaryAction='retry'))
         self.requested.connect(self._select)

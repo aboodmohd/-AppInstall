@@ -216,12 +216,12 @@ def review_data(file, kind, ref, name, description, icon, details):
 
 def review_window(file, kind, ref, name, description, icon, details):
     import subprocess
-    from ember_ui import EmberDialog, artwork
+    from ember_ui import EmberDialog
     from result_ui import icon_pixmap_for
     window = EmberDialog()
     window.setObjectName('packageReviewDialog')
     data = review_data(file, kind, ref, name, description, icon, details)
-    data['iconSource'] = artwork(icon_pixmap_for(name, icon or ref.get('appid', ''), 344))
+    data['iconSource'] = window.artwork_url(icon_pixmap_for(name, icon or ref.get('appid', ''), 344))
     window.present('review', data)
 
     def handle(action):

@@ -62,11 +62,11 @@ class RedesignRobustnessTests(unittest.TestCase):
                 target, 'flatpakref', {'appid': 'io.example.NoSuchApp'},
                 'No Icon App', 'desc', '', '')
             icon = window.scene.findChild(QtCore.QObject, 'appIcon')
-            self.assertTrue(icon.property('source').toString().startswith('data:image/png;base64,'))
-            from qt_compat import QtGui
-            import base64
-            image = QtGui.QImage.fromData(base64.b64decode(icon.property('source').toString().split(',')[1]))
-            self.assertGreater(image.width(), 32)
+            source = icon.property('source').toString()
+            self.assertTrue(source.startswith('image://appinstall-art/'))
+            # The scene receives the cached tile pixmap itself, never a data URI.
+            artwork = window._artwork[source.rsplit('/', 1)[1]]
+            self.assertGreater(artwork.width(), 32)
             window.close(); window.deleteLater()
 
     def test_small_screen_minimum_width_is_sane(self):

@@ -10,7 +10,7 @@ import install_engine as engine
 import package_meta
 from qt_compat import QtWidgets, QtCore
 from container_ui import Job, classify
-from ember_ui import EmberDialog, artwork
+from ember_ui import EmberDialog
 from result_ui import FailureDialog, icon_pixmap_for
 import ui_style
 
@@ -114,8 +114,9 @@ def run_approved(path, kind, destination, review, extract, no_open):
     meta = package_meta.display_metadata(path, kind, package_meta.metadata_roots())
     name = meta['name']
     icon = meta.get('icon') or meta.get('icon_name') or meta.get('appid', '')
+    dialog = Installation()
     data = dict(name=name, source=str(path), icon=icon,
-                iconSource=artwork(icon_pixmap_for(name, icon, 344)))
+                iconSource=dialog.artwork_url(icon_pixmap_for(name, icon, 344)))
     def install():
         result = consume(path, kind, destination, review, extract)
         for program in ('update-desktop-database', 'kbuildsycoca6'):
@@ -124,7 +125,7 @@ def run_approved(path, kind, destination, review, extract, no_open):
                     str(Path(os.getenv('XDG_DATA_HOME', Path.home()/'.local/share'))/'applications')]
                 subprocess.run([program, *args], check=False)
         return result
-    return Installation().run(data, install, no_open)
+    return dialog.run(data, install, no_open)
 
 
 def main():

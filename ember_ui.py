@@ -6,13 +6,40 @@ from qt_compat import QtCore, QtGui, QtWidgets, Signal, quick_widgets
 
 SCENE = Path(__file__).resolve().with_name("install_ui") / "EmberSplit.qml"
 
+_PROVIDER_CLASS = None
 
-def artwork(pixmap):
-    buffer = QtCore.QBuffer()
-    buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
-    if not pixmap.save(buffer, "PNG"):
-        return ""
-    return "data:image/png;base64," + bytes(buffer.data().toBase64()).decode()
+
+def _art_provider_class():
+    """Pixmap provider for scene artwork, resolved once on first dialog.
+
+    QtQuick is only imported when an Ember dialog actually exists, so
+    non-Quick entry points never pay for it.
+    """
+    global _PROVIDER_CLASS
+    if _PROVIDER_CLASS is None:
+        pyside = QtCore.__name__.startswith("PySide6.")
+        if pyside:
+            from PySide6.QtQml import QQmlImageProviderBase
+            from PySide6.QtQuick import QQuickImageProvider
+        else:
+            from PyQt6.QtQml import QQmlImageProviderBase
+            from PyQt6.QtQuick import QQuickImageProvider
+
+        class _Provider(QQuickImageProvider):
+            def __init__(self, artwork):
+                super().__init__(QQmlImageProviderBase.ImageType.Pixmap)
+                self.artwork = artwork
+
+            def requestPixmap(self, image_id, size, requested_size=None):
+                # Read-only dict access keeps this reentrant for the
+                # loader threads the engine may call it from.
+                pixmap = self.artwork.get(image_id)
+                if pixmap is None:
+                    pixmap = QtGui.QPixmap()
+                return pixmap if pyside else (pixmap, size)
+
+        _PROVIDER_CLASS = _Provider
+    return _PROVIDER_CLASS
 
 
 class EmberDialog(QtWidgets.QDialog):
@@ -25,13 +52,17 @@ class EmberDialog(QtWidgets.QDialog):
         if icon.isNull():
             icon = QtGui.QIcon(str(SCENE.parent.parent / "appinstall-256.png"))
         self.setWindowIcon(icon)
-        if QtGui.QGuiApplication.platformName() in ("offscreen", "minimal", "vnc"):
+        platform = QtGui.QGuiApplication.platformName()
+        if platform in ("offscreen", "minimal", "vnc"):
             os.environ.setdefault("QT_QUICK_BACKEND", "software")
         if not SCENE.is_file():
             raise RuntimeError("Missing AppInstall scene")
         Quick = quick_widgets().QQuickWidget
         self.view = Quick(self)
         self.view.setResizeMode(Quick.ResizeMode.SizeRootObjectToView)
+        self._artwork = {}
+        self._art_provider = _art_provider_class()(self._artwork)
+        self.view.engine().addImageProvider("appinstall-art", self._art_provider)
         self.view.setSource(QtCore.QUrl.fromLocalFile(str(SCENE)))
         self.scene = self.view.rootObject()
         if self.scene is None:
@@ -45,7 +76,7 @@ class EmberDialog(QtWidgets.QDialog):
         self.view.setFocus()
         bounds = self.screen().availableGeometry().size()
         # Virtual screens have no decorations or physical size limit.
-        if QtGui.QGuiApplication.platformName() == "offscreen":
+        if platform == "offscreen":
             bounds = QtCore.QSize(940, 620)
         self.resize(QtCore.QSize(940, 620).boundedTo(bounds))
         self.setMinimumSize(QtCore.QSize(560, 420).boundedTo(bounds))
@@ -85,6 +116,12 @@ class EmberDialog(QtWidgets.QDialog):
     def _request(self, action):
         if action in self._actions:
             self.requested.emit(action)
+
+    def artwork_url(self, pixmap):
+        """Deliver a pixmap to the scene as a cached image, never a data URI."""
+        key = "art%d" % len(self._artwork)
+        self._artwork[key] = pixmap
+        return "image://appinstall-art/" + key
 
     def present(self, stage, data):
         if stage not in ("review", "installing", "success", "failure"):

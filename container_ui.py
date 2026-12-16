@@ -188,7 +188,7 @@ class Workflow(result_ui.EmberDialog):
         details = '\n'.join(f'{k}: {info.get(k,"")}' for k in
                             ('source','architecture','maintainer','dependencies','description','sha256'))
         self.data = dict(name=name, version=info['version'], source=info.get('source',''),
-            iconSource=result_ui.artwork(result_ui.icon_pixmap_for(name, self.icon_name(), 344)),
+            iconSource=self.artwork_url(result_ui.icon_pixmap_for(name, self.icon_name(), 344)),
             facts=[dict(label='Format', value=info['kind'].upper()),
                    dict(label='Architecture', value=info['architecture']),
                    dict(label='Container', value=distro)])
