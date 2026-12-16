@@ -28,7 +28,22 @@ Rows split into two groups:
   with a different icon theme. They are reported for information and do not
   fail the smoke test on their own.
 
-Exit status: 0 when every core row matches and nothing errored; 1 otherwise.
+Two harness inputs are not byte-reproducible across runs, so diffs confined
+to those regions are reported as ``TEXT`` and still pass:
+
+* the fixture's absolute path (a random temp directory name) drawn in the
+  rail's SOURCE label, and
+* the installing stage's indeterminate progress indicator, which loops
+  forever (``EmberSplit.qml`` ``SequentialAnimation``) and is grabbed at an
+  arbitrary phase 300 ms after the scene opens.
+
+Both regions sit outside the artwork; every other pixel — the entire artwork
+region included — is compared strictly. The baseline rerun at ``13cf772``
+shows the same two bands differing against the stored baseline, confirming
+they are harness inputs, not rendering.
+
+Exit status: 0 when every core row matches (or differs only in those input
+regions) and nothing errored; 1 otherwise.
 
 Usage: tools/smoke_artwork_provider.py [--baseline evidence/v201-ember]
                                       [--keep]
@@ -56,6 +71,26 @@ CORE_ROWS = (
 
 # Statuses.
 MATCH, DIFF, SIZE, MISSING, ERROR = 'MATCH', 'DIFF', 'SIZE', 'MISSING', 'ERROR'
+TEXT = 'TEXT'  # differs only in non-reproducible harness input regions
+
+# Two harness inputs cannot be byte-reproduced across runs (measured on the
+# fixed 940x620 offscreen capture; the 13cf772 baseline rerun shows the same
+# two bands, so they are inputs, not rendering):
+#
+# 1. SOURCE label — the review/progress dialogs draw the fixture's absolute
+#    path (a random temp directory name) at the rail bottom. Measured text
+#    band y 577-589, x from the rail's left padding up to < the rail width.
+#    Anchored to the bottom, so expressed as a distance from the bottom edge.
+# 2. Indeterminate progress track — the installing stage's amber indicator
+#    loops forever and is grabbed at an arbitrary phase. Measured diff band
+#    y 192-207; the track spans the content column right of the rail.
+#
+# Both regions are outside the artwork (rail, y ~143-315, x < 340), which is
+# compared strictly. Diffs confined to these regions pass as TEXT; anything
+# else keeps full pixel strictness.
+SOURCE_BAND_BOTTOM_MARGIN = (22, 48)  # (from bottom edge) around the label
+TRACK_BAND_TOP, TRACK_BAND_BOTTOM = 185, 215
+RAIL_RIGHT = 340                      # rail is 35% of 940 plus padding
 
 
 def load_rgba(path):
@@ -81,6 +116,55 @@ def count_diff_pixels(a, b):
     return diff
 
 
+def in_tolerated_region(x, y, height):
+    """True when (x, y) lies in a non-reproducible harness input region.
+
+    Left of the rail: the SOURCE label band near the bottom (the fixture
+    path text). Right of the rail: the indeterminate progress track band.
+    """
+    if x < RAIL_RIGHT:
+        return height - SOURCE_BAND_BOTTOM_MARGIN[1] <= y <= height - SOURCE_BAND_BOTTOM_MARGIN[0]
+    return TRACK_BAND_TOP <= y <= TRACK_BAND_BOTTOM
+
+
+def count_diff_outside_tolerated(base, cand):
+    """Count differing pixels that fall outside the tolerated input regions."""
+    height = base.height()
+    outside = 0
+    for y in range(height):
+        row_base = bytes(base.scanLine(y))
+        row_cand = bytes(cand.scanLine(y))
+        if row_base == row_cand:
+            continue
+        for x in range(base.width()):
+            i = x * 4
+            if row_base[i:i + 4] != row_cand[i:i + 4] and not in_tolerated_region(x, y, height):
+                outside += 1
+    return outside
+
+
+def disk_backed_tmpdir():
+    """Create a temp directory on a non-RAM-backed filesystem, or raise.
+
+    The capture harness performs a real portable install, and
+    ``staging.staging_root`` skips RAM-backed candidates, so on hosts where
+    ``/tmp`` is tmpfs the subprocess would fail with "No disk-backed staging
+    directory". Pick the first disk-backed candidate and return a fresh temp
+    directory under it to use as ``TMPDIR``.
+    """
+    import staging
+    candidates = [Path('/tmp'), Path('/var/tmp'), Path.home() / '.cache']
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if not staging.is_ram_backed(candidate):
+                return tempfile.mkdtemp(prefix='appinstall-smoke-tmp-',
+                                        dir=str(candidate))
+        except OSError:
+            continue
+    raise RuntimeError('no disk-backed temporary location available for TMPDIR')
+
+
 def compare_row(baseline_png, candidate_png):
     """Return (status, diff_pixels, total_pixels) for one row."""
     if not candidate_png.exists():
@@ -95,8 +179,11 @@ def compare_row(baseline_png, candidate_png):
     base_bytes, cand_bytes = rgba_bytes(base), rgba_bytes(cand)
     if base_bytes == cand_bytes:
         return MATCH, 0, base.width() * base.height()
-    # Fast pre-check on the decoded bytes; only count pixels when they differ.
-    return DIFF, count_diff_pixels(base_bytes, cand_bytes), base.width() * base.height()
+    # Fast pre-check on the decoded bytes; only classify when they differ.
+    total = base.width() * base.height()
+    if count_diff_outside_tolerated(base, cand) == 0:
+        return TEXT, count_diff_pixels(base_bytes, cand_bytes), total
+    return DIFF, count_diff_pixels(base_bytes, cand_bytes), total
 
 
 def main():
@@ -123,8 +210,18 @@ def main():
     from qt_compat import QtWidgets
     app = QtWidgets.QApplication([])  # noqa: F841 (kept alive for QImage)
 
-    workdir = tempfile.mkdtemp(prefix='appinstall-smoke-')
-    regen = Path(workdir) / 'v201-ember'
+    # The capture harness runs a real portable install, which needs a
+    # disk-backed staging directory; point TMPDIR at one (host /tmp may be
+    # tmpfs). The subprocess inherits it.
+    try:
+        smoke_tmp = disk_backed_tmpdir()
+    except RuntimeError as error:
+        print(f'FAIL {error}')
+        return 2
+    os.environ['TMPDIR'] = smoke_tmp
+    workdir = Path(smoke_tmp) / 'captures'
+    workdir.mkdir(parents=True)
+    regen = workdir / 'v201-ember'
     print(f'Regenerating Ember captures with the current tree into {regen} ...')
     capture = subprocess.run(
         [sys.executable, str(ROOT / 'tools' / 'capture_v201_dialogs.py'), str(regen)],
@@ -135,7 +232,7 @@ def main():
         print('\n'.join(tail[-25:]))
         if not args.keep:
             import shutil
-            shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(smoke_tmp, ignore_errors=True)
         return 2
 
     results = {}
@@ -143,16 +240,23 @@ def main():
         key = baseline_png.stem
         results[key] = compare_row(baseline_png, regen / (key + '.png'))
 
-    core_fail, review_diff, errors = [], [], []
+    core_fail, review_diff, text_rows, errors = [], [], [], []
     print(f'\n{"row":<24}{"status":<9}{"diff":>10}{"of":>9}{"pct":>8}')
     print('-' * 60)
     for key in sorted(results):
         status, diff, total = results[key]
-        pct = f'{100.0 * diff / total:.3f}%' if total and status == DIFF else ''
-        marker = '' if status == MATCH else '  <-- ' + (
-            'core row must match' if key in CORE_ROWS else 'icon-theme dependent')
+        pct = f'{100.0 * diff / total:.3f}%' if total and status in (DIFF, TEXT) else ''
+        if status == MATCH:
+            marker = ''
+        elif status == TEXT:
+            marker = '  <-- input-text/animation band only'
+        else:
+            marker = '  <-- ' + (
+                'core row must match' if key in CORE_ROWS else 'icon-theme dependent')
         print(f'{key:<24}{status:<9}{diff:>10}{total:>9}{pct:>8}{marker}')
-        if status != MATCH:
+        if status == TEXT:
+            text_rows.append(key)
+        elif status != MATCH:
             if key in CORE_ROWS:
                 core_fail.append(key)
             else:
@@ -164,7 +268,10 @@ def main():
     unexpected = [k for k in extra if k not in results]
 
     print('\nSummary')
-    print(f'  core rows matched : {len(CORE_ROWS) - len(core_fail)}/{len(CORE_ROWS)}')
+    print(f'  core rows matched : {len(CORE_ROWS) - len(core_fail)}/{len(CORE_ROWS)}'
+          + (f' ({len([k for k in text_rows if k in CORE_ROWS])} with input-text/animation-only diffs)'
+             if any(k in CORE_ROWS for k in text_rows) else ''))
+    print(f'  text-only rows    : {len(text_rows)} (SOURCE path / progress animation bands)')
     print(f'  review rows differ: {len(review_diff)} (icon-theme dependent)')
     if errors:
         print(f'  errors            : {errors}')
@@ -175,7 +282,7 @@ def main():
         print(f'  regenerated captures kept in {regen}')
     else:
         import shutil
-        shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(smoke_tmp, ignore_errors=True)
 
     if core_fail or errors or unexpected:
         print('\nVERDICT: FAIL — core artwork pixels changed or capture errored.')
@@ -185,6 +292,10 @@ def main():
 
     print('\nVERDICT: PASS — the optimized artwork provider renders the qualified')
     print('pixels exactly on every deterministic row.')
+    if text_rows:
+        print(f'Note: {len(text_rows)} rows differ only inside the non-reproducible')
+        print('input bands (fixture source-path text, indeterminate progress phase);')
+        print('the artwork and all other pixels matched the baseline exactly.')
     if review_diff:
         print('Note: icon-theme-dependent review rows differ '
               f'({", ".join(review_diff)}); this is expected when the host icon')

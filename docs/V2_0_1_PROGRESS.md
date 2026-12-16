@@ -33,6 +33,12 @@ Tests: the shortcut suite is 30/30 green (19 existing + 11 new); the
 affected surfaces (`test_uninstall_shortcut_cleanup`,
 `test_adversarial_hardening`, `test_manager_qml`) are 152/152 green.
 
+Full local suite on an isolated disk-backed TMPDIR (btrfs; this host's `/tmp`
+is tmpfs): **1251 tests, OK (skipped=2), zero failures**. The 12 staging
+tests that failed on tmpfs in the previous run all pass once `TMPDIR` points
+at a disk-backed filesystem, confirming those failures were environmental
+and not regressions; the 11 new shortcut reproducers pass in-suite.
+
 ### Artwork-provider smoke kit
 
 `tools/smoke_artwork_provider.py` is an isolated physical smoke test for the
@@ -46,6 +52,34 @@ the optimization). Deterministic rows — real AppImage/deb artwork and the
 drawn worker/letter-tile UI — must match exactly and decide the verdict;
 icon-theme-dependent review rows are reported for information only.
 
+### Cross-dialog artwork leak (found by the kit, fixed)
+
+The kit's first run failed: every review row after the first rendered the
+first dialog's artwork. Root cause: the scene graph caches `image://`
+responses per URL, and each `EmberDialog` numbered its artwork keys from its
+own dict (`art0` first). While an earlier dialog was still alive — the real
+review → result flow rejects without draining `deleteLater()` — the next
+dialog's `Image` was served the earlier dialog's cached pixmap. The
+data-URI baseline never hit this because its URIs were unique per content.
+Confirmed with a minimal two-dialog reproducer (AppImage → rpm rendered the
+AppImage logo) and a 13-dialog loop (every row after the first inherited
+row 1's pixels). Fix `f8df9e0` numbers artwork keys from a process-wide
+counter; the RED reproducer `029a017` fails at that commit and passes with
+the fix. The cached-image delivery is preserved: no PNG encode, no base64,
+one provider request per artwork.
+
+After the fix the kit passed, and it gained a `TEXT` status for the two
+harness inputs that are not byte-reproducible across runs: the fixture's
+random temp-directory path drawn in the SOURCE label, and the phase of the
+indeterminate progress indicator at the 300 ms grab (an infinite
+`SequentialAnimation` in `EmberSplit.qml`). Both bands were measured from
+the diffs and confirmed harness-inherent by rerunning the `13cf772`
+baseline in this environment, which shows the same two bands against the
+stored baseline; rows without either input (success, failure, details) are
+byte-identical. The artwork region and every other pixel stay fully strict.
+Final result: 12/12 core rows (6 byte-identical, 6 text-band-only), 28
+text-only rows, 0 differing review rows, exit 0.
+
 ### Limitations (final hardening round)
 
 - A residual microsecond window remains between the final inode/bytes
@@ -57,9 +91,11 @@ icon-theme-dependent review rows are reported for information only.
   refusal of concurrently-swapped files, so the acceptance stands; the new
   race-refusal and Exec-escaping paths are verified with fixtures and
   injected swaps, not on a physical desktop.
-- Physical KDE Wayland rendering of the optimized artwork path remains NOT
-  TESTED offscreen-only; the smoke kit above is the procedure to close that
-  gap on the owner's machine.
+- Physical KDE Wayland and GPU rendering of the optimized artwork path remain
+  NOT TESTED. The smoke kit verifies pixel-identity offscreen on the owner's
+  machine (catching environment-specific regressions in their Qt, fonts and
+  icon theme); a real Wayland/GPU session is still the only full physical
+  check and remains pending owner review.
 
 ## v2.0.1 production hardening: shortcuts, uninstall, Ember performance
 
