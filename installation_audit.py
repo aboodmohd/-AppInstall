@@ -49,33 +49,27 @@ def _version_from_package_output(manager, output):
 
 
 def detect_native(run):
-    """Return a list of NativeInstall dicts from every available query."""
+    """Return a list of NativeInstall dicts from every package query.
+
+    Queries are attempted unconditionally: a missing tool surfaces as
+    OSError from the runner (or a non-zero exit from an injected runner)
+    and is treated as "not installed". Gating on shutil.which would make
+    detection host-dependent and untestable with injected runners.
+    """
     installs = []
-    which = shutil.which
-    if which('pacman'):
+    queries = (
+        ('pacman', ['pacman', '-Q', PACKAGE]),
+        ('dpkg', ['dpkg-query', '-W', '-f=${Version}', PACKAGE]),
+        ('rpm', ['rpm', '-q', '--queryformat', '%{VERSION}-%{RELEASE}', PACKAGE]),
+    )
+    for manager, command in queries:
         try:
-            result = run(['pacman', '-Q', PACKAGE])
-            if result.returncode == 0:
-                installs.append({'manager': 'pacman', 'version':
-                                 _version_from_package_output('pacman', result.stdout)})
+            result = run(command)
         except (OSError, subprocess.SubprocessError):
-            pass
-    if which('dpkg-query'):
-        try:
-            result = run(['dpkg-query', '-W', '-f=${Version}', PACKAGE])
-            if result.returncode == 0:
-                installs.append({'manager': 'dpkg', 'version':
-                                 _version_from_package_output('dpkg', result.stdout)})
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if which('rpm'):
-        try:
-            result = run(['rpm', '-q', '--queryformat', '%{VERSION}-%{RELEASE}', PACKAGE])
-            if result.returncode == 0:
-                installs.append({'manager': 'rpm', 'version':
-                                 _version_from_package_output('rpm', result.stdout)})
-        except (OSError, subprocess.SubprocessError):
-            pass
+            continue
+        if result.returncode == 0:
+            installs.append({'manager': manager, 'version':
+                             _version_from_package_output(manager, result.stdout)})
     return installs
 
 

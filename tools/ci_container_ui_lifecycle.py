@@ -62,10 +62,10 @@ if no_open_action:
     OriginalSuccessDialog = ui.result_ui.SuccessDialog
 
     class NoOpenActionSuccessDialog(OriginalSuccessDialog):
-        def __init__(self, name, description="", open_action=None, parent=None):
+        def __init__(self, name, description="", open_action=None, parent=None, icon=""):
             # Diagnostic only: test the exact Done path without an unused
             # action callback that otherwise captures the Workflow instance.
-            super().__init__(name, description, open_action=None, parent=parent)
+            super().__init__(name, description, open_action=None, parent=parent, icon=icon)
 
     ui.result_ui.SuccessDialog = NoOpenActionSuccessDialog
 
