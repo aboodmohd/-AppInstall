@@ -266,6 +266,20 @@ Item {
                     visible: model.canUpdate
                     onTriggered: bridge.updateApp(model.key)
                 }
+                MenuSeparator {
+                    visible: model.hasStandaloneLauncher
+                    contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border }
+                }
+                MenuItem {
+                    text: qsTr("Add to Desktop")
+                    visible: model.hasStandaloneLauncher
+                    onTriggered: bridge.addDesktopShortcut(model.key)
+                }
+                MenuItem {
+                    text: qsTr("Remove Desktop Shortcut")
+                    visible: model.hasStandaloneLauncher
+                    onTriggered: bridge.removeDesktopShortcut(model.key)
+                }
                 MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border } }
                 MenuItem {
                     text: qsTr("Uninstall")

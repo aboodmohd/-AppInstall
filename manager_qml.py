@@ -169,6 +169,7 @@ class AppModel(QtCore.QAbstractListModel):
     LastLaunchRole = QtCore.Qt.ItemDataRole.UserRole + 19
     DescriptionRole = QtCore.Qt.ItemDataRole.UserRole + 20
     LibrarySectionRole = QtCore.Qt.ItemDataRole.UserRole + 21
+    HasStandaloneLauncherRole = QtCore.Qt.ItemDataRole.UserRole + 22
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -215,6 +216,7 @@ class AppModel(QtCore.QAbstractListModel):
             self.LastLaunchRole: b'lastLaunch',
             self.DescriptionRole: b'description',
             self.LibrarySectionRole: b'librarySection',
+            self.HasStandaloneLauncherRole: b'hasStandaloneLauncher',
         }
 
     def rowCount(self, parent=QtCore.QModelIndex()):
@@ -280,6 +282,10 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.LibrarySectionRole:
             return ('attention' if app['key'] in self._attention_keys else 'installed') \
                 if self._group_library and self._status is None else ''
+        if role == self.HasStandaloneLauncherRole:
+            raw = app.get('raw') or {}
+            launcher = raw.get('standalone_launcher') or ''
+            return bool(launcher) and Path(launcher).is_file()
         return None
 
     def app_record(self, key):
@@ -2207,6 +2213,26 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def repairApp(self, key):
         self._guard(manager.repair_launcher, key, 'Repair failed', refresh=True)
+
+    @QtCore.Slot(str)
+    def addDesktopShortcut(self, key):
+        self._guard(self._desktop_shortcut_add, key,
+                    'Adding desktop shortcut failed')
+
+    def _desktop_shortcut_add(self, app):
+        import desktop_shortcuts
+        path = desktop_shortcuts.add_shortcut(app)
+        return f'Desktop shortcut added: {path}'
+
+    @QtCore.Slot(str)
+    def removeDesktopShortcut(self, key):
+        self._guard(self._desktop_shortcut_remove, key,
+                    'Removing desktop shortcut failed')
+
+    def _desktop_shortcut_remove(self, app):
+        import desktop_shortcuts
+        removed = desktop_shortcuts.remove_shortcut(app)
+        return 'Desktop shortcut removed: ' + ', '.join(removed)
 
     @QtCore.Slot(str)
     def openDiagnostics(self, key):

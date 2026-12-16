@@ -49,6 +49,7 @@ source=('install.sh'
         'recovery.py'
         'doctor.py'
         'installation_audit.py'
+        'desktop_shortcuts.py'
         'runtime_probe.py'
         'diagnostics_core.py'
         'diagnostics_ui.py'
@@ -129,6 +130,7 @@ b2sums=(
         '80dbfa3aa8cb890840f6156160709b4805af265a926626ca3fb99b6b0f5529276d2d5e95f9cf9085414864e2f3b1304498ffe6cf9565ebf0b715466fc72eb87b'
         '2c15c4bd181e4498e638e9ca22c7a6b98b3e20938256dea7aeaedf87c8880b9f8f6a12b800e6ae8fc002d1f7c7135db48cbc5a31251600c7d98abc9e78a68020'
         'd7887643af57faca9e20a4d1b4e0809378c219f8e5ebccd648c7584b502ae279acacbb7302e77578173a9d46989e2cf631192b7bceaf543719487e00153fc80d'
+        '0190ef08ea82a51a1266a70741ca5285b004cf875111b8a619dbcad7cbe574a5db21156b5bc6fd6c5fd553ff6a0894d1767663d9ce329f56e53b7eb20b8169f1'
         '917e526225a8f4fae9eb5d9d88449280b071f99e6d76d198cb8e1540b6de6283cd1d1f92c63ada4d7313cf98eed4041b6f3a1dedff087a7fed8a0b3b5f53436f'
         '3e91e3d6c5a241df2f84f5e5f13f0a051a6af8145d9a6069aca982804cf3478461273c30f7da37670015be08799ac6d1a189fbe91ce1536e3aebe41c5edc6419'
         'cd9e2b3626f165bf9e081cbce003d967e4618d63337d48213086677efb7358ab50484f139e8142da479e299b3b8da47f3273385f5c3cf42b92919f0a0d70ca93'
@@ -154,7 +156,7 @@ b2sums=(
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        'f70a47c37045e911a93f3af0a964de33087d5b6523e87aab92b6c4d125cca3ac27653e8db07f2a3dca582623932bb1660b73929950e6b38a99c2826b9ee7b7e9'
+        'e8037ba90fb9bc0a4dd1dede65abb72d34a7bff9400bb1a53a0c5176e92858677cdd418702ebc5feb102108374f734bc2913e04d8cafc4d066274930a065f937'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -172,7 +174,7 @@ b2sums=(
 package() {
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
-    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py installation_audit.py; do
+    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py installation_audit.py desktop_shortcuts.py; do
         install -Dm0644 "$srcdir/$helper" "$pkgdir/usr/lib/$pkgname/$helper"
     done
     # QML prototype of the My Applications screen (manager_qml.py loads it
