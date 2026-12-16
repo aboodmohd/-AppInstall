@@ -80,6 +80,64 @@ byte-identical. The artwork region and every other pixel stay fully strict.
 Final result: 12/12 core rows (6 byte-identical, 6 text-band-only), 28
 text-only rows, 0 differing review rows, exit 0.
 
+### Final suite at `c2c57af` (final tip)
+
+The leak fix (`f8df9e0`) changed `ember_ui.py`, and the full suite on the
+changed tree caught the missing `b2sums` refresh via
+`test_pkgbuild_source_checksums` (1252 tests, 1 failure, `ember_ui.py`).
+Refreshed in `c2c57af` (`chore(pkgbuild)`); the checksum gate passes. Final
+full suite on the final tip `c2c57af`, isolated disk-backed TMPDIR (btrfs):
+**1252 tests, OK (skipped=2), zero failures** — the +1 over the earlier
+1251 is the artwork-leak reproducer. Commit chain tip: `4fe529d` (kit +
+docs) → `c2c57af` (b2sum refresh), pushed to `v2.0.1-development` only.
+
+### Hosted matrix (non-publishing) at the final tip
+
+All 13 workflows were dispatched on `v2.0.1-development` with every run's
+head SHA verified. First dispatch at `4fe529d`: 11 of 13 `success` —
+portable-source `49884651607`, fedora-rpm `49884662352`, arm64-native
+`49884668842`, dolphin-mime-smoke `49884685587`, wayland-smoke
+`49884692921`, x11-gui-smoke `49884699517`, real-filesystem-recovery
+`49884705345`, arch-package `49884712549`, pyqt6-probe `49884717663` (all
+green at `4fe529d`, which differs from the final tip only in the PKGBUILD
+`b2sums` line none of these read). The two workflows that run the checksum
+gate (`tests`, `stable-readiness`) and the pacman builder (`release-candidate`,
+whose `makepkg` validates `b2sums`) failed at `4fe529d` on the stale digest
+and were re-dispatched at `c2c57af`: tests `49887306857`, stable-readiness
+`49887313510`, release-candidate `49891733376` — all `success`. Net: 12 of
+13 workflows green; no release or signing job was dispatched, and `main`,
+the signed v2.0.0 tag and the v2.0.0 release assets are untouched.
+
+`debian-package` failed all three attempts on external infrastructure, each
+root-caused with host-side evidence:
+
+1. Attempts 1–2 (`49884656463`, `49891728051`): only the Ubuntu 24.04
+   container fails, fetching
+   `libpython3.12t64_3.12.3-1ubuntu0.19_amd64.deb` from
+   security.ubuntu.com with HTTP 404 (CDN IPs 91.189.91.82/.83). Root cause,
+   proven from the host: the .deb carries `Last-Modified: 2026-12-16
+   15:05:00 GMT` (published hours before the runs), the noble-security index
+   references it, the modern edge block 185.125.190.x serves it (HTTP 200 on
+   all three IPs), while the legacy block 91.189.91.x returns a plain Apache
+   404 on all three IPs that `Cache-Control: no-cache` does not bypass — the
+   legacy nodes have not picked up the 15:05 publication, and GitHub runners
+   resolve to that block. The other three matrix images (Ubuntu 26.04, Mint
+   22, Debian 13) pass in both runs: package build, signed-repo install,
+   launch, uninstall and user-data preservation are verified on three real
+   distros.
+2. Attempt 3 (`49901569157`): all four containers fail earlier, at image
+   pull — `429 Too Many Requests` from `auth.docker.io` (Docker Hub
+   anonymous-pull rate limiting; the same images pulled fine in both earlier
+   runs). Transient and external.
+
+Noble coverage stands in the matrix regardless: `wayland-smoke` and
+`x11-gui-smoke` run on `ubuntu-24.04` runners and are green. Retry path for
+the blocked row once both upstream conditions clear:
+`gh workflow run debian-package.yml --ref v2.0.1-development`. No code-side
+fix exists or is appropriate on the frozen branch: the 404 is an origin-side
+gap on Canonical's legacy edge, and pinning IPs or swapping mirrors would be
+an invasive workaround for someone else's sync bug.
+
 ### Limitations (final hardening round)
 
 - A residual microsecond window remains between the final inode/bytes
@@ -96,6 +154,11 @@ text-only rows, 0 differing review rows, exit 0.
   machine (catching environment-specific regressions in their Qt, fonts and
   icon theme); a real Wayland/GPU session is still the only full physical
   check and remains pending owner review.
+- The `debian-package` Ubuntu 24.04 container row is unverified: blocked by
+  two upstream conditions outside this repository (Canonical's legacy edge
+  missing the `libpython3.12t64` .deb published 2026-12-16 15:05 UTC, and
+  Docker Hub anonymous-pull 429s). The other three distro rows and the
+  noble-runner GUI workflows are green; re-run the workflow once both clear.
 
 ## v2.0.1 production hardening: shortcuts, uninstall, Ember performance
 
