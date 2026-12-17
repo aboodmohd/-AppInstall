@@ -547,13 +547,15 @@ registered apps).
    Release-metadata gate and `test_release_version` pass. Live-host
    doctor on the final tree: 9 pass / 0 warn / 0 fail across the four
    owner applications; no live application data was modified at any
-   point. Hosted CI re-dispatched on `v2.0.1-development` after these
-   commits (arch-package lifecycle, tests, stable-readiness,
-   installer-tests, release-candidate, release-metadata; debian-package
-   retried). The disposable-container package lifecycle is qualified by
-   the hosted arch-package run, which executes `ci_arch_package.py`
-   (v1 → 2.0.1 upgrade, removal audit) — that tool is CI-container-only
-   by design and was never run on the owner device.
+   point. Hosted CI re-dispatched on `v2.0.1-development` at `c7ed217`
+   and **all seven runs green**: arch-package lifecycle, tests,
+   stable-readiness, installer-tests, release-candidate (four formats),
+   release-metadata, and the previously externally-blocked
+   debian-package (upstream sync gap cleared; the retry passed). The
+   disposable-container package lifecycle is qualified by the hosted
+   arch-package run, which executes `ci_arch_package.py` (v1 → 2.0.1
+   upgrade, removal audit) — that tool is CI-container-only by design
+   and was never run on the owner device.
 
 No merge, tag, signing or publication performed; the branch stops at
 owner review.
