@@ -1,6 +1,43 @@
-# AppInstall v2.0.0 — Unified Engine, Recovery & Diagnostics (published stable release)
+# AppInstall v2.0.1 — Ember Split Install Experience & Hardening (published stable release)
 
-AppInstall v2.0.0 is the current published stable release. (Candidate
+AppInstall v2.0.1 is the current published stable release. It rebuilds the
+installation experience around the approved Ember Split design: every native
+stage — review and approval, progress, success and failure — is hosted in a
+Qt Quick dialog, and no success is ever reported before the installed version
+is verified. It adds duplicate-installation detection with a safe migration,
+hardened desktop-shortcut management whose shortcuts are removed again on
+uninstall, and a faster, leak-free Ember artwork path. The approved design is
+preserved exactly; all package formats and security safeguards are unchanged.
+
+- Ember Split install flow in native Qt Quick dialogs: literal package
+  metadata and approval are presented before anything is installed, container
+  stages are guarded, and results report the verified installed version.
+- URL downloads run through the same verified Ember workflow, including
+  approval, replacement and cleanup handling; all thirteen format routes are
+  qualified with paired benchmark samples.
+- Duplicate-installation detection with a doctor check and safe migration of
+  existing records.
+- Desktop shortcuts are created through the XDG desktop directory with
+  ownership safety, atomic writes and complete Exec escaping; uninstalling an
+  application removes its managed shortcut.
+- Ember artwork is delivered as a cached image: first paint improves by
+  42–66 ms per dialog and idle/peak memory drops by roughly 9.5 MiB on the
+  static dialogs; unique artwork keys stop cross-dialog pixel leaks.
+
+## Release assets
+
+- Arch Linux / CachyOS: `abood-appinstall-2.0.1-1-any.pkg.tar.zst`
+- Debian / Ubuntu: `abood-appinstall_2.0.1-1_all.deb`
+- Fedora 44: `abood-appinstall-2.0.1-1.noarch.rpm`
+- Portable: `appinstall-2.0.1-portable.tar.gz`
+- `appinstall-release.json`, `appinstall-release.json.asc` and `SHA256SUMS`
+  verify the four artifacts
+
+---
+
+# Historical: AppInstall v2.0.0 — Unified Engine, Recovery & Diagnostics (published stable release)
+
+AppInstall v2.0.0 is the previous published stable release. (Candidate
 status and qualification evidence: `docs/V2_RELEASE_CANDIDATE.md`.) It adds the unified content-detected
 installation engine (including Arch packages and portable archives),
 canonical application identity with validated icons, transactional
@@ -8,7 +45,7 @@ recovery, `appinstall doctor`/`repair` diagnostics, resumable downloads
 and managed updates — on the unchanged signed-release trust foundation
 (pinned production key, monotonic anti-replay sequence, launch independence).
 
-Install the current release artifacts (`appinstall-2.0.0-portable.tar.gz`
+Install the v2.0.0 release artifacts (`appinstall-2.0.0-portable.tar.gz`
 and the native Arch/DEB/RPM packages) from the owner-verified
 v2.0.0 publication.
 

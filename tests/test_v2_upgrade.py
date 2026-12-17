@@ -1,7 +1,7 @@
-"""Genuine v1.10.4 -> v2.0.0 portable upgrade with a disposable signing key.
+"""Genuine v1.10.4 -> current-tree portable upgrade with a disposable key.
 
 Builds a real signed v1.10.4 archive (downgraded VERSION/pkgver in a copied
-checkout) and a real signed v2.0.0 archive (current tree), installs the
+checkout) and a real signed current-tree archive, installs the
 former at sequence 100, plants user application data, then upgrades through
 the real signed installer at sequence 101 and verifies the floor advanced
 while registries and user files survive byte-identical.
@@ -22,7 +22,7 @@ from tests.test_fresh_portable_install import FreshPortableInstallTests
 
 
 class V2UpgradeTests(FreshPortableInstallTests):
-    # Reuse the harness setUp (builds the current-tree = v2.0.0 archive).
+    # Reuse the harness setUp (builds the current-tree archive).
     def _build_variant(self, version, label):
         checkout = self.case / f'checkout-{label}'
         shutil.copytree(ROOT, checkout,
@@ -32,9 +32,9 @@ class V2UpgradeTests(FreshPortableInstallTests):
             path = checkout / name
             text = path.read_text()
             if name == 'appinstall':
-                text = text.replace('VERSION="2.0.0"', pattern)
+                text = text.replace(f'VERSION="{self.version}"', pattern)
             else:
-                text = text.replace('pkgver=2.0.0', pattern)
+                text = text.replace(f'pkgver={self.version}', pattern)
             path.write_text(text)
         temporary = checkout / 'install-user.sh.new'
         substitute_installer(checkout / 'install-user.sh', temporary,
@@ -100,7 +100,7 @@ class V2UpgradeTests(FreshPortableInstallTests):
         # installer rightly refuses over an existing install), exactly as
         # a production portable update runs: verify-before-parse, sequence
         # check, transactional publication, then floor advance.
-        manifest_v2, signature_v2 = self._release_for('2.0.0', self.archive, 101, 'v2')
+        manifest_v2, signature_v2 = self._release_for(self.version, self.archive, 101, 'v2')
         from tools.signed_release_fixture import sha256sums
         sums_v2 = self.case / 'SHA256SUMS'
         sums_v2.write_text(sha256sums(json.loads(manifest_v2.read_text())))
@@ -109,6 +109,7 @@ class V2UpgradeTests(FreshPortableInstallTests):
             'from pathlib import Path\n'
             'state, archive, manifest, signature, sums = map(Path, sys.argv[1:6])\n'
             'fingerprint = sys.argv[6]\n'
+            'version = sys.argv[8]\n'
             'sys.path.insert(0, str(state))\n'
             'import portable_update as updater\n'
             'updater.release_manifest.KEY_FINGERPRINT = fingerprint  # test-only anchor (mirrors ci_portable_upgrade)\n'
@@ -116,10 +117,10 @@ class V2UpgradeTests(FreshPortableInstallTests):
             'signed = manifest.read_bytes(); sig = signature.read_bytes(); sums_data = sums.read_bytes()\n'
             'def asset(name, data):\n'
             '    return {"name": name, "size": len(data), "browser_download_url": '
-            '"https://github.com/" + updater.REPO + "/releases/download/v2.0.0/" + name}\n'
+            '"https://github.com/" + updater.REPO + "/releases/download/v" + version + "/" + name}\n'
             'assets = [asset(archive.name, archive.read_bytes()), asset("SHA256SUMS", sums_data),\n'
             '          asset("appinstall-release.json", signed), asset("appinstall-release.json.asc", sig)]\n'
-            'release = updater.parse_release({"tag_name": "v2.0.0", "draft": False, "prerelease": False, "assets": assets})\n'
+            'release = updater.parse_release({"tag_name": "v" + version, "draft": False, "prerelease": False, "assets": assets})\n'
             'by_url = {a["browser_download_url"]: a for a in assets}\n'
             'def downloader(url, destination=None, limit=None):\n'
             '    name = Path(by_url[url]["name"]).name\n'
@@ -130,7 +131,7 @@ class V2UpgradeTests(FreshPortableInstallTests):
             '            "appinstall-release.json.asc": sig}[name]\n'
             '    return data, hashlib.sha256(data).hexdigest(), len(data)\n'
             'installation = updater.require_user_install()\n'
-            'print(updater.apply_update("v2.0.0", installation, release, downloader))\n'
+            'print(updater.apply_update("v" + version, installation, release, downloader))\n'
         )
         # The updater stages on disk (RAM-backed /tmp is rejected by
         # design); point TMPDIR at a private disk-backed directory.
@@ -139,15 +140,16 @@ class V2UpgradeTests(FreshPortableInstallTests):
         self.addCleanup(shutil.rmtree, disk_tmp, True)
         result = subprocess.run(
             [sys.executable, '-c', runner, str(data_root), str(self.archive),
-             str(manifest_v2), str(signature_v2), str(sums_v2), self.fingerprint, self.public],
+             str(manifest_v2), str(signature_v2), str(sums_v2), self.fingerprint, self.public,
+             str(self.version)],
             env={**self.env, 'TMPDIR': str(disk_tmp)},
             capture_output=True, text=True, timeout=300)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         shown = subprocess.run([str(launcher), '--version'], capture_output=True, text=True, timeout=60)
-        self.assertEqual(shown.stdout.strip(), 'appinstall 2.0.0')
+        self.assertEqual(shown.stdout.strip(), f'appinstall {self.version}')
         floor = json.loads(self.trust_state().read_text())
-        self.assertEqual((floor['release'], floor['sequence']), ('2.0.0', 101))
+        self.assertEqual((floor['release'], floor['sequence']), (self.version, 101))
         for path, content in snapshots.items():
             if path.name == 'registry.json' and 'containers' in str(path):
                 # The installer legitimately rewrites this registry with
