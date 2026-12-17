@@ -83,6 +83,64 @@ class JournalReportTests(unittest.TestCase):
             interrupted = next(e for e in report['journals'] if e['status'] == 'interrupted')
             self.assertEqual(interrupted['keys'], ['deb:x'])
 
+    def test_referenced_generations_are_not_flagged_as_orphans(self):
+        """Owner-physical-test regression: valid generations referenced by
+        completed install manifests and launcher records must never be
+        reported as possible-orphan; genuinely abandoned ones still are."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / 'data'
+            state = root / 'state'
+            apps = root / 'Applications'
+            manifest_ref = apps / '.appinstall-manifest'
+            target_ref = apps / '.appinstall-target'
+            launcher_ref = apps / '.appinstall-launcher'
+            abandoned = apps / '.appinstall-abandoned'
+            for generation in (manifest_ref, target_ref, launcher_ref, abandoned):
+                generation.mkdir(parents=True)
+
+            (data / 'appinstall').mkdir(parents=True)
+            # Completed install manifest naming the generation explicitly.
+            (data / 'appinstall' / 'deadbeef.json').write_text(json.dumps({
+                'target': str(manifest_ref / 'app.AppImage'),
+                'generation': str(manifest_ref)}))
+            # Completed install manifest whose target lives inside the
+            # generation (no explicit generation field).
+            (data / 'appinstall' / 'cafe.json').write_text(json.dumps({
+                'target': str(target_ref / 'other.AppImage')}))
+            # Launcher record whose managed desktop file mentions the path.
+            desktop = root / 'org.example.Launcher.desktop'
+            desktop.write_text(
+                '[Desktop Entry]\nType=Application\n'
+                f'Icon={launcher_ref / "icon.svg"}\n'
+                f'Exec=AppRun --dir={launcher_ref} %U\n')
+            (data / 'appinstall' / 'launchers.json').write_text(json.dumps({
+                'appimage:deadbeef': {'key': 'appimage:deadbeef',
+                                      'name': 'Launcher App', 'format': 'appimage',
+                                      'desktop': str(desktop)}}))
+
+            report = recovery.journal_report(data, state, appimages_dir=apps)
+            orphans = [e['path'] for e in report['journals']
+                       if e['kind'] == 'appimage-generation']
+            self.assertEqual(orphans, [str(abandoned)])
+
+    def test_orphan_scan_tolerates_unparseable_records(self):
+        """A corrupt record must not crash the report or reference a
+        generation; the read-only guarantee holds."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / 'data'
+            apps = root / 'Applications'
+            generation = apps / '.appinstall-corrupt-ref'
+            generation.mkdir(parents=True)
+            (data / 'appinstall').mkdir(parents=True)
+            (data / 'appinstall' / 'broken.json').write_text('{not json')
+            (data / 'appinstall' / 'launchers.json').write_text('{also broken')
+            report = recovery.journal_report(data, root / 'state', appimages_dir=apps)
+            orphans = [e['path'] for e in report['journals']
+                       if e['kind'] == 'appimage-generation']
+            self.assertEqual(orphans, [str(generation)])
+
 
 class KilledTransactionRecoveryTests(unittest.TestCase):
     def test_os_exit_mid_publish_recovers_originals_byte_exact(self):
