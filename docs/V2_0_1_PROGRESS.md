@@ -462,3 +462,98 @@ v2.0.0 release assets are untouched; only `v2.0.1-development` is pushed.
   CPU on Intel HD 6000, shortcuts, Dolphin menu, uninstall cleanup) is
   the remaining owner gate; copy-paste commands delivered with the
   release report. No merge, tag, signing or publication performed.
+## Owner physical-test bug fixes (v2.0.1, CachyOS KDE Wayland) — PASS
+
+The owner physically tested `abood-appinstall 2.0.1-1` on CachyOS KDE
+Wayland and reported six issue categories. Each was fixed on
+`v2.0.1-development` test-first; the owner's live application data and
+existing installations were never modified (verified read-only after
+every fix; live doctor ends at 9 pass / 0 warn / 0 fail across the four
+registered apps).
+
+1. **Doctor false-positive orphan generations** — `recovery.journal_report()`
+   now cross-references AppImage generation directories against completed
+   install manifests and launcher records before flagging orphans;
+   referenced generations are never flagged, genuine-abandonment detection
+   is preserved, and the scan stays advisory (nothing is ever deleted
+   automatically). RED `52ecf77`, fix `d4863ec`. The three false-positive
+   WARN entries on the owner host are gone.
+
+2. **`--container-info ID` broken** — managed IDs are resolved through a
+   new Qt-free, strictly read-only `container_backend.registry_record()`
+   (no Engine, no operation lock, no pending-export resume, no
+   needs-repair marking, no mutation). Package-file inspection is
+   preserved as the fallback for real `.deb`/`.rpm` paths, and an
+   unknown name yields one clear, operation-specific error. RED
+   `f12eb15`, fix `f14bdf4`.
+
+3. **Duplicate failure dialogs** — `Workflow.failure()` and
+   `Installation.completed()` each presented the Ember failure stage AND
+   opened a second native `FailureDialog`. Both now present exactly one
+   failure dialog: the operation's own window becomes the Ember failure
+   stage with the full data contract (category, artwork with fallback
+   icon, copy/logs/retry actions), and headlines are operation-specific —
+   a failed info lookup reads "Could not show package details", never
+   "Installation failed". `tests/test_ember_results.py` had pinned the
+   old double-dialog contract (the second dialog was mocked, masking the
+   bug); updated per the owner's finding. Same commits as (2).
+
+4. **Stale managed records after external uninstall** — Flatpaks removed
+   outside AppInstall stayed registered forever, because records are
+   only cleared by a successful AppInstall uninstall and uninstalling an
+   absent Flatpak fails. New explicit `Forget Record` path
+   (`f449c5f`): `diagnostics_core.forget_record()` confirms absence
+   first (Flatpak inventory says gone; every recorded AppImage/portable
+   payload path is gone), then removes only the registry entry, the
+   unchanged managed launcher, the install manifest and the managed
+   desktop shortcut — personal application data is never touched and
+   generation directories are never deleted. Indeterminate Flatpak
+   queries, live payloads, edited launchers and all container (deb/rpm)
+   records refuse, leaving record and data untouched. Gated by
+   `manager.can_forget` (confirmed-missing non-container entries only),
+   with doctor guidance and a QML menu item behind an explicit
+   confirmation dialog.
+
+5. **Test isolation audit** — `1b1d2ff`. Attribution of the live-registry
+   contamination: the `deb:example` record (sha256 `"abc"`,
+   `/tmp/example.deb`, `docker.io/library/debian:13`) matches the
+   fixtures in `tests/test_container_health.py` /
+   `tests/test_uninstall_cleanup.py`, and reached the real registry on
+   Nov 30 together with a live xterm export quarantine (evidence
+   preserved in the retired container directory) during the v1.10.2
+   export-recovery acceptance runs — six days BEFORE the disposable
+   sandbox in `tests/__init__.py` was added (#101, Dec 6). Every test
+   module is isolated today: the sandbox redirects HOME and all XDG roots
+   before any test imports (disk-backed, cleaned at exit, remote-Podman
+   variables stripped), per-file patches double-cover the mutating
+   backends, the remaining backend-importing tests are pure-function or
+   mocked-engine by design, and every CI tool builds its own isolated
+   subprocess environments. The Dolphin contamination traces to live
+   installer runs (KIO service menu / legacy entries), retired by the
+   owner's duplicate migration; installer tests use a temporary HOME.
+   Added a runtime write-probe guard (`test_aaa_gc_guard.py`) proving
+   writes through the standard XDG roots land inside the disposable
+   sandbox.
+
+6. **Final qualification** — full suite on the disk-backed TMPDIR
+   (`/var/tmp`, never tmpfs): **1280 tests OK (skipped=2) in 289 s**, up
+   from 1252 at the version-bump tip — the 28-test delta is the new
+   regressions for these five fixes (container-info resolution,
+   single-failure-dialog contract, Forget Record, sandbox write probe).
+   Native `makepkg` on the owner's CachyOS host rebuilt
+   `abood-appinstall-2.0.1-1-any.pkg.tar.zst` (375 KB, sha256
+   `5a24665a9efd0d1a52dcf693f235ea810f017429fa38c054c0b785c6fb2d8343`)
+   cleanly with the refreshed b2sums (only the edited sources changed).
+   Release-metadata gate and `test_release_version` pass. Live-host
+   doctor on the final tree: 9 pass / 0 warn / 0 fail across the four
+   owner applications; no live application data was modified at any
+   point. Hosted CI re-dispatched on `v2.0.1-development` after these
+   commits (arch-package lifecycle, tests, stable-readiness,
+   installer-tests, release-candidate, release-metadata; debian-package
+   retried). The disposable-container package lifecycle is qualified by
+   the hosted arch-package run, which executes `ci_arch_package.py`
+   (v1 → 2.0.1 upgrade, removal audit) — that tool is CI-container-only
+   by design and was never run on the owner device.
+
+No merge, tag, signing or publication performed; the branch stops at
+owner review.
