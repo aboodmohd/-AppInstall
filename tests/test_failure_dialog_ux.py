@@ -38,6 +38,25 @@ class FailureContextTests(unittest.TestCase):
             ("Container operation", None),
         )
 
+    def test_info_lookup_failure_is_never_an_installation_failure(self):
+        """Owner-physical-test regression (finding 3): a failed
+        --container-info lookup must be described as a lookup failure,
+        never as 'Installation failed'."""
+        name, headline = container_ui.failure_context(["--info", "deb:example"], None)
+        self.assertEqual(name, "deb:example")
+        self.assertIsNotNone(headline)
+        self.assertNotIn("nstall", headline)
+        self.assertEqual(headline, "Could not show package details")
+        # A loaded record still supplies the display name.
+        self.assertEqual(
+            container_ui.failure_context(["--info", "deb:example"], {"name": "Example"}),
+            ("Example", None),
+        )
+        # Malformed --info without an ID falls back, never crashes.
+        name, headline = container_ui.failure_context(["--info"], None)
+        self.assertEqual(name, "Package")
+        self.assertEqual(headline, "Could not show package details")
+
     def test_failure_dialog_uses_readable_category_palette(self):
         # Intent (v2.0.1 redesign): the category stays readable window-text
         # on both themes; palette(mid) must never carry information text.
