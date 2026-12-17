@@ -559,3 +559,59 @@ registered apps).
 
 No merge, tag, signing or publication performed; the branch stops at
 owner review.
+
+## Final QML focus correction (v2.0.1, CachyOS KDE Wayland) — PASS
+
+After the six-category bugfix round above, the owner's physical retest
+on CachyOS KDE Wayland confirmed the doctor at 9 pass / 0 warn / 0
+fail, the correct container-information failure headline and the
+single failure dialog with fallback artwork, with one remaining
+runtime warning and one misleading error category. Both were fixed
+test-first on `v2.0.1-development`; no additional features, no visual
+redesign, and the approved Ember Split design is untouched.
+
+1. **QQuickItem activeFocusOnTab warning** — root cause: the only two
+   reactive `activeFocusOnTab` bindings in the install UI
+   (`Action.qml`: `visible && enabled`; the Ember Split scroll body:
+   `contentHeight > height`) drop to false while the control is still
+   the active focus item. Qt does not drop focus on hide, so a stage
+   transition that hides a focused button, a disabled focused button,
+   or content that stops overflowing under a focused scroll body trips
+   `QQuickItem: Cannot set activeFocusOnTab to false once item is the
+   active focus item.` Both controls now release the active focus as
+   they leave the tab chain — this is the focus-lifecycle fix, not a
+   suppression: nothing disables the `qt.qml.focus` category, and the
+   regression tests turn it on and fail on any such warning. Tab
+   navigation, the visible focus ring, re-show `forceActiveFocus` and
+   arrow-key scrolling are preserved; `ember_ui.py` was investigated
+   and needed no change, and `manager_ui` uses only literal bindings.
+   RED `e7020dc`, fix `dee7cb9`. Five subprocess regression tests
+   (`tests/test_ember_focus.py`) pin the lifecycle: stage transitions
+   release and restore focus, Tab/Enter keyboard navigation, the
+   technical-details toggle, failure Retry/Close, and the scroll-body
+   release.
+
+2. **Missing-record classification** — a `--container-info` lookup
+   for a record that simply does not exist was headlined "Package or
+   compatibility problem" (or, for looked-up paths containing
+   "container"/"disk", a storage category). `container_ui.classify()`
+   now maps the resolver message to **Record not found** before the
+   generic keyword checks; the existing categories are unchanged. RED
+   `8fe86e4`, fix `c22e73a`. Three regression tests pin the new
+   category, its precedence over path keywords, and the unchanged
+   existing classifications.
+
+3. **Qualification** — full suite on the disk-backed TMPDIR
+   (`/var/tmp`, btrfs): **1288 tests OK (skipped=2) in 296 s**, up
+   from 1280 — the 8-test delta is the new focus-lifecycle and
+   classification regressions. Native `makepkg` on the owner's
+   CachyOS host rebuilt `abood-appinstall-2.0.1-1-any.pkg.tar.zst`
+   (376 KB, sha256
+   `2e55ddbc966a8c82e7282e453cf88df06115fdf58801683f945c1190eb4a503b`)
+   cleanly; PKGBUILD b2sums refreshed via `updpkgsums` — exactly the
+   three edited sources changed (`install-ui-Action.qml`,
+   `install-ui-EmberSplit.qml`, `container_ui.py`) — and the packaged
+   copies were verified byte-identical to the tree.
+
+No merge, tag, signing or publication performed; the branch stops at
+owner review.
