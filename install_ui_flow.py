@@ -82,9 +82,16 @@ class Installation(EmberDialog):
         self.busy = False
         if self.job.error is not None:
             message = str(self.job.error)
-            FailureDialog(self.data['name'], classify(message), message,
-                          technical=message, parent=self, icon=self.data['icon']).exec()
-            self.reject()
+            # Exactly one failure dialog per failed operation (owner
+            # physical test): the installation window itself becomes the
+            # Ember failure stage instead of stacking a second dialog.
+            category = classify(message)
+            self._failure_details = '\n'.join((self.data['name'], category, message)).strip()
+            self.present('failure', dict(self.data, category=category,
+                headline=self.data['name'] + ' could not be installed',
+                description='Review the technical details before trying again.',
+                technical=message, actions=['copy', 'close'],
+                primaryLabel='', primaryAction=''))
             return
         result = self.job.value
         self.rc = 0
@@ -103,6 +110,10 @@ class Installation(EmberDialog):
                           primaryAction='open', primaryLabel='Open Application' if self.command else ''))
 
     def finish(self, action):
+        if action == 'copy':
+            # Copying details keeps the single failure dialog open.
+            QtWidgets.QApplication.clipboard().setText(getattr(self, '_failure_details', ''))
+            return
         self.accept()
         if action == 'open' and self.command:
             command, self.command = self.command, None

@@ -57,6 +57,21 @@ def state_dir():
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'appinstall/containers'
 
 
+def registry_record(key):
+    """Strictly read-only registry lookup for package-info display.
+
+    Never constructs an Engine: no operation lock, no pending-export resume,
+    no needs-repair marking. Returns the stored record dict, or None when
+    the key, the registry file, or the record shape cannot be read.
+    """
+    try:
+        registry = json.loads((state_dir()/'registry.json').read_text())
+    except (OSError, ValueError):
+        return None
+    record = registry.get(key) if isinstance(registry, dict) else None
+    return record if isinstance(record, dict) else None
+
+
 def command(args, **kwargs):
     reporter = PROGRESS.get()
     if reporter and 'input' not in kwargs:

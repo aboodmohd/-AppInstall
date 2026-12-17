@@ -37,7 +37,28 @@ for outcome, title, stage in [
     assert seen == [(title,stage)], seen
 def fail():
     raise flow.engine.VerificationError('Could not verify.')
+# Owner physical-test regression (v2.0.1 finding 3): exactly one failure
+# dialog per failed operation. The installation window itself becomes the
+# Ember failure stage; no second FailureDialog window may be constructed.
+window = flow.Installation()
+timer = flow.QtCore.QTimer()
+seen = []
+def check():
+    if window.busy or seen:
+        return
+    seen.append((window.scene.property('stage'),
+                 window.scene.findChild(flow.QtCore.QObject,'headline').property('text')))
+    window.scene.requested.emit('close')
+timer.timeout.connect(check)
+timer.start(10)
 with patch.object(flow,'FailureDialog') as failure:
-    assert flow.Installation().run(data,fail,False) == 1
-    failure.assert_called_once()
+    assert window.run(data, fail, False) == 1
+    failure.assert_not_called()
+    model = window.scene.property('modelData')
+    assert model['name'] == 'Example'
+    assert model['category']
+    assert 'Could not verify' in model['technical']
+    assert 'close' in model['actions']
+timer.stop()
+assert seen == [('failure', 'Example could not be installed')], seen
 """], cwd=Path(__file__).resolve().parents[1], check=True, timeout=20)

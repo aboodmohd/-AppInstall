@@ -130,6 +130,8 @@ import os, tempfile
 from pathlib import Path
 from unittest.mock import patch
 os.environ['XDG_DATA_HOME'] = tempfile.mkdtemp()  # empty registry
+package = Path(tempfile.mkdtemp())/'some-package.deb'
+package.write_bytes(b'!=<ar!>')  # inspection is mocked; only existence matters
 
 import container_ui as ui
 app = ui.QApplication([])
@@ -138,12 +140,12 @@ sentinel = {'name': 'fromfile', 'kind': 'deb', 'version': '2'}
 def no_engine(*a, **k):
     raise AssertionError('Engine must not be constructed for an info lookup')
 with patch.object(ui.Workflow, 'work'):
-    d = ui.Workflow(['--info', '/tmp/some-package.deb'])
+    d = ui.Workflow(['--info', str(package)])
 with patch.object(ui, 'Engine', no_engine), \\
      patch.object(ui, 'inspect_package', return_value=sentinel) as inspect:
     got = d.read()
 assert got is sentinel
-inspect.assert_called_once_with('/tmp/some-package.deb')
+inspect.assert_called_once_with(str(package))
 print('PASS')
 """)
 
@@ -213,8 +215,8 @@ with patch.object(flow, 'FailureDialog') as second_dialog:
     with patch.object(d, 'accept') as accept:
         d.finish('copy')
         accept.assert_not_called()
-    d.finish('close')
-    accept.assert_called_once()
+        d.finish('close')
+        accept.assert_called_once()
 print('PASS')
 """)
 

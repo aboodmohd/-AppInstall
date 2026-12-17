@@ -26,7 +26,7 @@ try:
 except ImportError as error:
     print('PySide6 or PyQt6 is required for the package workflow window: '+str(error), file=sys.stderr)
     sys.exit(3)
-from container_backend import Engine, inspect_package, PROGRESS, LauncherExportError, private_package
+from container_backend import Engine, inspect_package, PROGRESS, LauncherExportError, private_package, registry_record
 import ui_style
 import result_ui
 
@@ -46,8 +46,13 @@ def failure_context(args, info):
     """Display package-validation failures separately from install/repair failures."""
     if info is not None:
         return info.get('name', 'Package'), None
-    if args and args[0] and not args[0].startswith('--'):
-        return Path(args[0]).name, 'Package validation failed'
+    action = args[0] if args else ''
+    if action == '--info':
+        # An information lookup is never an installation failure (owner
+        # physical-test finding): name the looked-up ID and the lookup.
+        return (args[1] if len(args) > 1 else 'Package'), 'Could not show package details'
+    if action and not action.startswith('--'):
+        return Path(action).name, 'Package validation failed'
     return 'Container operation', None
 
 
@@ -145,13 +150,24 @@ class Workflow(result_ui.EmberDialog):
         else:
             self.batch_result = 1
         self._release_engine()
-        self.present('failure', dict(name=name, headline=headline or 'Installation failed',
-                                    technical=message, actions=['close']))
-        result_ui.FailureDialog(name, classify(message), technical=message,
-            logs='\n'.join(self.logs), retry=self.retry_callback, headline=headline,
-            icon=self.icon_name()).exec()
-        if not self.jobs:
-            self.reject()
+        # Exactly one failure dialog per failed operation (owner physical
+        # test): this workflow's own Ember stage is the dialog. It carries
+        # the same data contract as result_ui.FailureDialog (category,
+        # artwork, copy/logs/retry) instead of stacking a second window.
+        category = classify(message)
+        logs = '\n'.join(self.logs)
+        retry = self.retry_callback
+        self.retry_callback = None
+        self._failure_details = '\n'.join((name, category, message, logs)).strip()
+        self._failure_logs = logs
+        self._failure_retry = retry
+        self.present('failure', dict(name=name, category=category,
+            headline=headline or name + ' could not be installed',
+            description='Review the technical details before trying again.',
+            technical=message or logs,
+            iconSource=self.artwork_url(result_ui.icon_pixmap_for(name, self.icon_name(), 344)),
+            actions=['copy', 'close'] + (['logs'] if logs else []) + (['retry'] if retry else []),
+            primaryLabel='Retry' if retry else '', primaryAction='retry'))
 
     def icon_name(self):
         info = self.info or {}
@@ -166,6 +182,15 @@ class Workflow(result_ui.EmberDialog):
             repository_catalog.validate_name(name)
             return repository_catalog.package_info(kind, name)
         if self.args[0]=='--info':
+            # Managed IDs resolve through the registry, strictly read-only
+            # (no Engine: no lock, no pending-export resume, no needs-repair
+            # marking). Package-file inspection is preserved as fallback.
+            record = registry_record(self.args[1])
+            if record is not None:
+                return record
+            if not Path(self.args[1]).is_file():
+                raise ValueError('No AppInstall record or package file named "'
+                                 + self.args[1] + '".')
             return inspect_package(self.args[1])
         if self.args[0].startswith('--'):
             self._release_engine()
@@ -202,6 +227,16 @@ class Workflow(result_ui.EmberDialog):
             return
         if action in ('close','done'):
             self.reject()
+        elif action == 'copy':
+            QApplication.clipboard().setText(getattr(self, '_failure_details', ''))
+        elif action == 'logs':
+            self.scene.setProperty('modelData', dict(name='Logs',
+                technical=getattr(self, '_failure_logs', ''), transaction=True,
+                actions=['copy', 'close']))
+        elif action == 'retry' and getattr(self, '_failure_retry', None):
+            retry = self._failure_retry
+            self._failure_retry = None
+            retry()
         elif action == 'diagnostics':
             import subprocess
             subprocess.Popen([sys.executable, str(Path(__file__).with_name('diagnostics_ui.py'))])
