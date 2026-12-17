@@ -35,6 +35,11 @@ def classify(message):
     """Map a raw failure line to a user-facing problem category."""
     text=message.lower()
     if text.startswith('missing required host tools:'): return 'Missing backend tools'
+    # Owner physical-test finding (v2.0.1): a lookup for a record that simply
+    # does not exist is not a package/compatibility problem. Checked before the
+    # generic keywords so a looked-up path containing e.g. "container" or "disk"
+    # is not misrouted.
+    if 'no appinstall record or package file named' in text: return 'Record not found'
     if 'permission' in text or 'denied' in text: return 'Permission problem'
     if 'network' in text or 'curl' in text or 'http' in text or 'download' in text: return 'Network or repository problem'
     if 'no space' in text or 'disk' in text or 'full' in text: return 'Not enough storage'
