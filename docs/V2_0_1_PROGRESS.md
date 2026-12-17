@@ -611,7 +611,11 @@ redesign, and the approved Ember Split design is untouched.
    cleanly; PKGBUILD b2sums refreshed via `updpkgsums` — exactly the
    three edited sources changed (`install-ui-Action.qml`,
    `install-ui-EmberSplit.qml`, `container_ui.py`) — and the packaged
-   copies were verified byte-identical to the tree.
+   copies were verified byte-identical to the tree. Hosted CI
+   re-dispatched on `v2.0.1-development` at `5cdec3f` and **all seven
+   runs green**: arch-package lifecycle, tests, stable-readiness,
+   installer-tests, release-candidate (four formats), release-metadata
+   and debian-package.
 
 No merge, tag, signing or publication performed; the branch stops at
 owner review.
