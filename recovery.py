@@ -22,7 +22,12 @@ anything. Recovery itself stays with the owning subsystem
 """
 import json
 import os
+import re
 from pathlib import Path
+
+# Path tokens mentioning an AppInstall generation directory (used to follow
+# launcher-record desktop files back to the generation they run).
+_GENERATION_TOKEN = re.compile(r'[^\s"\']*\.appinstall-[^\s"\']*')
 
 
 def _data_home():
@@ -47,6 +52,63 @@ def _parse_status(path):
         return 'missing', None
     except (OSError, ValueError) as error:
         return 'corrupt', error.__class__.__name__
+
+
+def _referenced_generations(appinstall_data):
+    """Realpathed generation paths referenced by completed installs.
+
+    Read-only. A generation counts as referenced when a completed install
+    manifest (record JSON) names it through its ``generation`` field or keeps
+    its ``target`` inside it, or when a launcher record's managed desktop
+    file mentions a path inside it. Unparseable records establish no
+    reference; they never cause a deletion (the orphan scan stays advisory).
+    """
+    referenced = set()
+
+    def _add(path):
+        try:
+            referenced.add(os.path.realpath(str(path)))
+        except (OSError, ValueError):
+            pass
+
+    for record in sorted(appinstall_data.glob('*.json')):
+        try:
+            info = json.loads(record.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        generation = info.get('generation')
+        if isinstance(generation, str) and generation:
+            _add(generation)
+        target = info.get('target')
+        if isinstance(target, str) and target:
+            parent = Path(target).parent
+            if parent.name.startswith('.appinstall-'):
+                _add(parent)
+
+    try:
+        launchers = json.loads((appinstall_data / 'launchers.json').read_text())
+    except (OSError, ValueError):
+        launchers = {}
+    if isinstance(launchers, dict):
+        for entry in launchers.values():
+            desktop = entry.get('desktop') if isinstance(entry, dict) else None
+            if not isinstance(desktop, str) or not desktop:
+                continue
+            try:
+                text = Path(desktop).read_text(errors='replace')
+            except OSError:
+                continue
+            for token in _GENERATION_TOKEN.findall(text):
+                # Desktop values are "key=value"; strip a leading key/option
+                # prefix so Icon=/path, Exec=... --dir=/path etc. yield paths.
+                token = re.sub(r'^[A-Za-z0-9_-]+=', '', token)
+                candidate = Path(token)
+                generation = (candidate if candidate.name.startswith('.appinstall-')
+                              else candidate.parent)
+                _add(generation)
+    return referenced
 
 
 def journal_report(data_home=None, state_home=None, appimages_dir=None):
@@ -110,13 +172,19 @@ def journal_report(data_home=None, state_home=None, appimages_dir=None):
         entries.append(_entry('portable-update', portable_pending, 'pending',
                               'Signed evidence retained; reconcile_trust verifies before any retry'))
 
-    # Possible orphaned AppImage generations (never auto-deleted here).
+    # Possible orphaned AppImage generations (never auto-deleted here). A
+    # generation referenced by a completed install manifest or launcher record
+    # is healthy and is never flagged; only genuinely unreferenced
+    # generations are surfaced, always as advisory "verify before removal".
     if appimages_dir is None:
         appimages_dir = Path(os.environ.get('APPINSTALL_APPIMAGES', Path.home() / 'Applications'))
     appimages_dir = Path(appimages_dir)
     if appimages_dir.is_dir():
+        referenced = _referenced_generations(appinstall_data)
         for generation in sorted(appimages_dir.glob('.appinstall-*')):
             if generation.is_dir() and not generation.is_symlink():
+                if os.path.realpath(str(generation)) in referenced:
+                    continue
                 entries.append(_entry('appimage-generation', generation, 'possible-orphan',
                                       'Staging generation not referenced by a completed install; '
                                       'verify before removal'))
