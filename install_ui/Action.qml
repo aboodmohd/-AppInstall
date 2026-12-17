@@ -12,6 +12,15 @@ Rectangle {
     height: link ? 32 : 42
     radius: 11
     activeFocusOnTab: visible && enabled
+    // Owner physical-test finding (v2.0.1): a control that leaves the tab
+    // chain (hidden by a stage transition, or disabled) must give up the
+    // active focus first. Qt does not drop focus on hide, so otherwise the
+    // binding above drops activeFocusOnTab to false while the control is
+    // still the active focus item and Qt warns. Releasing focus here is the
+    // focus lifecycle fix; it keeps Tab navigation, the focus ring and the
+    // re-show forceActiveFocus intact.
+    onVisibleChanged: if (!visible && activeFocus) control.focus = false
+    onEnabledChanged: if (!enabled && activeFocus) control.focus = false
     Accessible.role: Accessible.Button
     Accessible.name: label
     Accessible.onPressAction: clicked()

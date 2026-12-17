@@ -103,6 +103,14 @@ Item {
             contentHeight: content.height
             boundsBehavior: Flickable.StopAtBounds
             activeFocusOnTab: contentHeight > height
+            // Owner physical-test finding (v2.0.1): once the content stops
+            // overflowing this scroll body leaves the tab chain, so it must
+            // release the active focus first. Otherwise Qt warns that
+            // activeFocusOnTab cannot drop to false while the Flickable is the
+            // active focus item. Arrow-key scrolling still works while the
+            // content overflows.
+            onContentHeightChanged: if (contentHeight <= height && activeFocus) focus = false
+            onHeightChanged: if (contentHeight <= height && activeFocus) focus = false
             Keys.onDownPressed: contentY = Math.min(Math.max(0,contentHeight-height),contentY+40)
             Keys.onUpPressed: contentY = Math.max(0,contentY-40)
             Column {
