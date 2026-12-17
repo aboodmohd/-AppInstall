@@ -285,6 +285,13 @@ Item {
                     text: qsTr("Uninstall")
                     onTriggered: bridge.uninstallApp(model.key)
                 }
+                MenuItem {
+                    // Owner physical-test finding (v2.0.1): shown only for
+                    // confirmed stale entries; removes the record only.
+                    text: qsTr("Forget Record")
+                    visible: model.canForget
+                    onTriggered: bridge.forgetRecord(model.key)
+                }
                 MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border } }
                 MenuItem {
                     text: qsTr("View Logs")
