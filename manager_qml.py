@@ -170,6 +170,7 @@ class AppModel(QtCore.QAbstractListModel):
     DescriptionRole = QtCore.Qt.ItemDataRole.UserRole + 20
     LibrarySectionRole = QtCore.Qt.ItemDataRole.UserRole + 21
     HasStandaloneLauncherRole = QtCore.Qt.ItemDataRole.UserRole + 22
+    CanForgetRole = QtCore.Qt.ItemDataRole.UserRole + 23
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -217,6 +218,7 @@ class AppModel(QtCore.QAbstractListModel):
             self.DescriptionRole: b'description',
             self.LibrarySectionRole: b'librarySection',
             self.HasStandaloneLauncherRole: b'hasStandaloneLauncher',
+            self.CanForgetRole: b'canForget',
         }
 
     def rowCount(self, parent=QtCore.QModelIndex()):
@@ -286,6 +288,8 @@ class AppModel(QtCore.QAbstractListModel):
             raw = app.get('raw') or {}
             launcher = raw.get('standalone_launcher') or ''
             return bool(launcher) and Path(launcher).is_file()
+        if role == self.CanForgetRole:
+            return manager.can_forget(app)
         return None
 
     def app_record(self, key):
@@ -2200,6 +2204,33 @@ class Bridge(QtCore.QObject):
     def _uninstall_confirmed(self, app, cleanup):
         self._guard(lambda: manager.uninstall_app(app, cleanup=set(cleanup)),
                     None, 'Uninstall failed', refresh=True)
+
+    @QtCore.Slot(str)
+    def forgetRecord(self, key):
+        """Explicitly forget a confirmed stale record (record-only removal).
+
+        Owner physical-test finding (v2.0.1): applications removed outside
+        AppInstall (e.g. a Flatpak uninstalled via the software center)
+        stayed registered forever. The backend refuses anything that is not
+        a confirmed stale entry; personal application data is never touched.
+        """
+        app = self._model.app_record(key)
+        if not manager.can_forget(app):
+            self._set_status(
+                'This record is not a confirmed stale entry, so it was kept.')
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self.anchor, 'AppInstall',
+            'Forget the record for "' + app['name'] + '"?\n\n'
+            'Only the managed record is removed; personal application data '
+            'is kept.',
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self._guard(lambda: manager.forget_stale_record(app), None,
+                    'Forget Record failed', refresh=True)
 
     @QtCore.Slot(str)
     def showLogs(self, key):

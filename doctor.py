@@ -180,10 +180,17 @@ def _app_checks(checks, record):
                                              'published, or replace the icon file with a valid '
                                              'PNG, WebP, SVG or XPM image.'))
         elif problem in ('manifest missing', 'application file missing'):
+            repair = ('Reinstall the application from its original package file. '
+                      'User data was not touched.')
+            if record.get('status') == 'missing' and record['format'] not in ('deb', 'rpm'):
+                # Owner physical-test finding (v2.0.1): the payload was removed
+                # outside AppInstall, so the stale record can be forgotten.
+                repair += (' If the application was removed on purpose, use Forget Record '
+                           'on the entry to remove the stale record; personal application '
+                           'data is kept.')
             _finding(checks, 'application-files', 'app', 'fail',
                      f'Managed application file is missing ({problem}).', app=key,
-                     repair=_guided('Reinstall the application from its original package file. '
-                                    'User data was not touched.'))
+                     repair=_guided(repair))
         elif problem == 'container not recorded':
             _finding(checks, 'container-record', 'app', 'fail',
                      'No container is recorded for this package.', app=key,

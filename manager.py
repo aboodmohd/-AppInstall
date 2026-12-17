@@ -732,6 +732,41 @@ def can_uninstall(app):
     return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
 
 
+def can_forget(app):
+    """True only for confirmed-absent, non-container records.
+
+    Owner physical-test finding (v2.0.1): records of applications removed
+    outside AppInstall stay registered forever. Forgetting is offered only
+    when the inventory has already confirmed the payload is gone; container
+    records are never forgettable here because their status cannot be
+    confirmed without engine inspection.
+    """
+    if app['format'] in ('deb', 'rpm'):
+        return False
+    return app.get('status') == STATUS_MISSING
+
+
+def forget_stale_record(app):
+    """Explicitly forget a confirmed stale record (record-only removal).
+
+    Refuses unless diagnostics_core.forget_record can confirm the payload's
+    absence; never deletes personal application data.
+    """
+    if not can_forget(app):
+        raise RuntimeError(
+            'This record is not a confirmed stale entry; its install status '
+            'could not be verified, so it was kept.')
+    message = core.forget_record(app['key'])
+    try:
+        favorites = set(settings.read().get('favorites', []))
+        if app['key'] in favorites:
+            favorites.discard(app['key'])
+            settings.update('favorites', sorted(favorites))
+    except OSError:
+        pass
+    return message
+
+
 def can_reinstall(app):
     if app['format'] == 'appimage':
         return bool(app.get('target') and Path(app['target']).is_file())
