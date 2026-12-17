@@ -221,5 +221,39 @@ print('PASS')
 """)
 
 
+class FailureClassificationTests(unittest.TestCase):
+    """Owner physical-test finding (v2.0.1): a lookup for a record that simply
+    does not exist must not be reported as a 'Package or compatibility problem'.
+    """
+
+    def test_missing_record_is_not_a_package_problem(self):
+        import container_ui
+        message = 'No AppInstall record or package file named "deb:missing".'
+        self.assertEqual(container_ui.classify(message), 'Record not found')
+        self.assertNotEqual(container_ui.classify(message),
+                            'Package or compatibility problem')
+
+    def test_missing_record_beats_path_keywords(self):
+        # A looked-up path containing e.g. "container"/"disk" must still be a
+        # missing record, not a container/storage problem.
+        import container_ui
+        message = ('No AppInstall record or package file named '
+                   '"/home/u/containers/disk-app.deb".')
+        self.assertEqual(container_ui.classify(message), 'Record not found')
+
+    def test_existing_classifications_unchanged(self):
+        import container_ui
+        cases = {
+            'missing required host tools: podman': 'Missing backend tools',
+            'permission denied': 'Permission problem',
+            'network timeout while downloading': 'Network or repository problem',
+            'no space left on disk': 'Not enough storage',
+            'container distrobox failed': 'Container setup problem',
+            'something else entirely': 'Package or compatibility problem',
+        }
+        for message, expected in cases.items():
+            self.assertEqual(container_ui.classify(message), expected, message)
+
+
 if __name__ == '__main__':
     unittest.main()
