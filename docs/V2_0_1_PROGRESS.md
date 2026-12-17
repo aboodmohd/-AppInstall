@@ -426,3 +426,39 @@ v2.0.0 release assets are untouched; only `v2.0.1-development` is pushed.
 - No merge, tag, signing or publication. Owner selected direction A, which
   is implemented as Ember Split (see the qualification record at the top of
   this log); physical owner acceptance of the shipped UI remains pending.
+
+## Arch/CachyOS release qualification (v2.0.1, owner hardware) — PASS
+
+- Version bump `3d1a3f6`: PKGBUILD `pkgver`, `appinstall` `VERSION`,
+  `install.sh` `INSTALLER_VERSION` and the RELEASE_NOTES heading aligned on
+  2.0.1; b2sums refreshed via `updpkgsums` (78 entries verified, only the
+  four edited sources changed). Gates: `ci_release_notes_gate` PASS,
+  `test_release_version` + `ReleaseMetadataTests` 6/6, parameterized
+  `test_v2_upgrade` 19/19 OK (genuine signed v1.10.4 -> 2.0.1 upgrade).
+- Native `makepkg` build on the CachyOS host (Intel HD 6000 machine):
+  `abood-appinstall-2.0.1-1-any.pkg.tar.zst` (372 KB) built cleanly.
+- Real-package lifecycle in a disposable `archlinux` podman container on
+  the owner host kernel: installed the **published v2.0.0 asset**, planted
+  user data, upgraded with `pacman -U` to the locally built **2.0.1**,
+  user data survived, offscreen launch smoke alive at timeout (rc 124),
+  CLI `--version`/`--help` PASS, `pacman -R` removed the package.
+- Removal audit: all 109 package-owned paths removed by `pacman -R`
+  (desktop file, KIO service menu, icons, binary, lib dir); the only
+  residue was root-created `__pycache__` from the container's launch smoke
+  — impossible in the owner's unprivileged session.
+- Hosted CI re-dispatched at `3d1a3f6`: Release Metadata, release-candidate
+  (all four formats, bundle named `appinstall-v2.0.1-release-candidate`),
+  installer-tests and arch-package lifecycle **green**; tests and
+  stable-readiness running. debian-package remains externally blocked
+  (Canonical legacy-edge sync + Docker Hub rate limit), unchanged.
+- Live-host survey (read-only) recorded for physical owner testing:
+  a 10-byte `~/.local/bin/abood-appinstall` stub shadows `/usr/bin` in
+  PATH; a stale user-scope KIO service menu (Exec into a removed `/tmp`
+  path) shadows the package's system entry; a source install exists under
+  `~/.local/share/appinstall`. The new M1 duplicate detection reports all
+  three and its `migrate-duplicates` plan retires the stub launcher —
+  exactly the guided repair the physical test exercises.
+- Physical KDE Wayland acceptance (Ember Split responsiveness, RAM/idle
+  CPU on Intel HD 6000, shortcuts, Dolphin menu, uninstall cleanup) is
+  the remaining owner gate; copy-paste commands delivered with the
+  release report. No merge, tag, signing or publication performed.
