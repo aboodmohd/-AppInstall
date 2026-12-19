@@ -686,7 +686,11 @@ safeguard is preserved.
    `3e3705d6e07263835344db6b0f0213ca5e615fbfcd4f04738a6e64ad3f80fc04`)
    cleanly; PKGBUILD b2sums refreshed via `updpkgsums` (79 sources), the
    new `icon_resolver.py` shipped through `integration.py` and `package()`,
-   and the packaged copies were verified byte-identical to the tree.
+   and the packaged copies were verified byte-identical to the tree. Hosted
+   CI re-dispatched on `v2.0.1-development` at `a7aa9de` and **all seven
+   runs green**: arch-package lifecycle, tests, stable-readiness,
+   installer-tests, release-candidate (four formats), release-metadata and
+   debian-package.
 
    **NOT TESTED:** physical KDE Wayland rendering of the resolved icons and
    the new menu gating on the owner's hardware. The offscreen QML and
