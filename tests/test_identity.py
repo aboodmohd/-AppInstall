@@ -42,6 +42,11 @@ class IdentityRecordTests(unittest.TestCase):
         self.desktop.write_text(
             '[Desktop Entry]\nType=Application\nName=Desktop Name\nExec=/bin/true\n'
             'Icon=themed-icon-name\nComment=A desktop comment\n')
+        # Icon validation trusts only files inside the allowed metadata
+        # roots; keep the record's icons inside the disposable data root.
+        self.env = patch.dict(os.environ, {'XDG_DATA_HOME': str(self.data)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
 
     def test_deb_identity_fields_from_record(self):
         raw = {'key': 'deb:demo', 'name': 'demo', 'format': 'deb', 'kind': 'deb',
@@ -80,6 +85,33 @@ class IdentityRecordTests(unittest.TestCase):
         record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
         self.assertTrue(record['icon_valid'])
         self.assertNotIn('invalid icon', record['problems'])
+
+    def test_symlink_icon_inside_the_data_root_is_not_flagged(self):
+        """Flatpak legitimately exports icons as symlinks. A link to a valid
+        icon inside the allowed data root must not raise the invalid-icon
+        problem; only the resolved target's bytes are validated."""
+        real = self.data / 'real-icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', real)
+        link = self.data / 'link-icon.png'
+        link.symlink_to(real)
+        raw = {'key': 'appimage:x', 'format': 'appimage', 'name': 'X',
+               'desktop': str(self.desktop), 'icon': str(link)}
+        record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
+        self.assertTrue(record['icon_valid'])
+        self.assertNotIn('invalid icon', record['problems'])
+
+    def test_symlink_icon_escaping_the_allowed_roots_is_flagged(self):
+        outside = tempfile.TemporaryDirectory(prefix='appinstall-outside-')
+        self.addCleanup(outside.cleanup)
+        foreign = Path(outside.name) / 'out.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', foreign)
+        link = self.data / 'escape-icon.png'
+        link.symlink_to(foreign)
+        raw = {'key': 'appimage:x', 'format': 'appimage', 'name': 'X',
+               'desktop': str(self.desktop), 'icon': str(link)}
+        record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
+        self.assertFalse(record['icon_valid'])
+        self.assertIn('invalid icon', record['problems'])
 
     def test_flatpak_identity_fields(self):
         raw = {'key': 'flatpak:org.example.App', 'format': 'flatpak',

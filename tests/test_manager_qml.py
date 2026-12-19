@@ -12,6 +12,8 @@ QProcess.
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +27,11 @@ from PySide6 import QtCore, QtGui, QtQml, QtQuick, QtTest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import package_meta  # noqa: E402  (icon-root isolation for resolver tests)
+
 from qt_compat import QtWidgets  # noqa: E402  (path first, then Qt modules)
+
+SVG_BYTES = b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>'
 
 spec = importlib.util.spec_from_file_location('manager', ROOT / 'manager.py')
 manager = importlib.util.module_from_spec(spec)
@@ -213,16 +219,22 @@ class AppModelTests(QmlManagerBase):
                          'appimage:beta')
         self.assertTrue(self.model.data(self.model.index(0, 0), self.model.PinnedRole))
 
-    def test_icon_url_returns_empty_for_theme_icon_name(self):
-        """Theme icon names (e.g. 'com.stremio.Stremio') are not file URLs
-        and should return empty string so QML uses letter-avatar fallback."""
+    def test_icon_url_returns_empty_for_unresolvable_theme_icon_name(self):
+        """A theme icon name that resolves to no real icon file anywhere in
+        the isolated root list returns empty string, so QML uses the
+        letter-avatar fallback."""
+        empty = self.root / 'no-icons'
+        empty.mkdir()
         raw = dict(format='appimage', name='Themed App', version='1.0',
                    desktop='', icon='com.stremio.Stremio', icon_name='',
                    container=None, manifest=None, target='/nonexistent/app.AppImage',
                    description='', status='installed')
-        self.load_inventory([('flatpak:com.stremio.Stremio', raw)])
-        index = self.model.index(0, 0)
-        self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
+        with patch.object(package_meta, 'metadata_roots',
+                          return_value=[empty]), \
+             patch.dict(os.environ, {'XDG_DATA_DIRS': ''}):
+            self.load_inventory([('flatpak:com.stremio.Stremio', raw)])
+            index = self.model.index(0, 0)
+            self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
 
     def test_icon_url_returns_empty_for_nonexistent_path(self):
         """A non-existent absolute path should return empty string."""
@@ -235,20 +247,62 @@ class AppModelTests(QmlManagerBase):
         index = self.model.index(0, 0)
         self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
 
-    def test_icon_url_returns_file_uri_for_existing_path(self):
-        """An absolute path to an existing file should return a file:// URL."""
-        desktop = self.root / 'entries' / 'existing.desktop'
-        desktop.parent.mkdir(parents=True, exist_ok=True)
-        desktop.write_text('[Desktop Entry]\nType=Application\nName=Existing\n')
+    def test_icon_url_returns_file_uri_for_existing_valid_icon(self):
+        """An absolute path to an existing, byte-valid icon should return a
+        file:// URL (the resolver validates the bytes before publishing)."""
+        icon = self.root / 'data' / 'icons' / 'existing.png'
+        icon.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
         raw = dict(format='appimage', name='Existing App', version='1.0',
-                   desktop=str(desktop), icon=str(desktop), icon_name='',
+                   desktop='', icon=str(icon), icon_name='',
                    container=None, manifest=None,
                    target='/nonexistent/app.AppImage', description='',
                    status='installed')
         self.load_inventory([('appimage:existing', raw)])
         index = self.model.index(0, 0)
         self.assertEqual(self.model.data(index, self.model.IconUrlRole),
-                         'file://' + str(desktop))
+                         'file://' + str(icon))
+
+    def test_icon_url_returns_empty_for_non_image_file(self):
+        """A text file recorded as an icon fails byte validation and must
+        not be published as a QML image source."""
+        entry = self.root / 'data' / 'entries' / 'existing.desktop'
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text('[Desktop Entry]\nType=Application\nName=Existing\n')
+        raw = dict(format='appimage', name='Existing App', version='1.0',
+                   desktop='', icon=str(entry), icon_name='',
+                   container=None, manifest=None,
+                   target='/nonexistent/app.AppImage', description='',
+                   status='installed')
+        self.load_inventory([('appimage:existing', raw)])
+        index = self.model.index(0, 0)
+        self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
+
+    def test_icon_url_resolves_flatpak_export_symlink(self):
+        """Flatpak exports icons as symlinks into the app directory. The
+        resolver must follow the link to its real, byte-valid target inside
+        the allowed data root and publish that real path."""
+        real = (self.root / 'data' / 'flatpak' / 'app' / 'org.demo.Qml' /
+                'x86_64' / 'stable' / 'abc' / 'export' / 'share' / 'icons' /
+                'hicolor' / 'scalable' / 'apps' / 'org.demo.Qml.svg')
+        real.parent.mkdir(parents=True)
+        real.write_bytes(SVG_BYTES)
+        exports = (self.root / 'data' / 'flatpak-exports' / 'icons' /
+                   'hicolor' / 'scalable' / 'apps')
+        exports.mkdir(parents=True)
+        (exports / 'org.demo.Qml.svg').symlink_to(real)
+        raw = dict(format='flatpak', name='Qml Demo', version='1.0',
+                   desktop='', icon='org.demo.Qml', icon_name='',
+                   container=None, manifest=None, target='', description='',
+                   status='installed', appid='org.demo.Qml')
+        with patch.object(package_meta, 'metadata_roots',
+                          return_value=[self.root / 'data' / 'flatpak-exports']), \
+             patch.object(manager, '_flatpak_installed', return_value=True), \
+             patch.dict(os.environ, {'XDG_DATA_DIRS': ''}):
+            self.load_inventory([('flatpak:org.demo.Qml', raw)])
+            index = self.model.index(0, 0)
+            self.assertEqual(self.model.data(index, self.model.IconUrlRole),
+                             'file://' + str(real))
 
     def test_can_open_true_when_launcher_exists(self):
         """Record with a real desktop file: Open enabled."""
@@ -278,6 +332,64 @@ class AppModelTests(QmlManagerBase):
         self.load_inventory([('appimage:stale', raw)])
         index = self.model.index(0, 0)
         self.assertFalse(self.model.data(index, self.model.CanOpenRole))
+
+    def _stage_launcher(self, name='launcher.sh'):
+        launcher = self.root / 'runtime' / name
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o755)
+        return launcher
+
+    def test_can_add_shortcut_requires_a_launch_target(self):
+        raw = self.stage_installed_appimage('appimage:nolaunch', 'No Launch')
+        self.load_inventory([('appimage:nolaunch', raw)])
+        index = self.model.index(0, 0)
+        self.assertFalse(
+            self.model.data(index, self.model.CanAddShortcutRole),
+            'without a standalone launcher or a validated native Flatpak '
+            'Exec there is no safe shortcut target')
+        raw = self.stage_installed_appimage('appimage:launchable', 'Launchable')
+        raw['standalone_launcher'] = str(self._stage_launcher())
+        self.load_inventory([('appimage:launchable', raw)])
+        index = self.model.index(0, 0)
+        self.assertTrue(self.model.data(index, self.model.CanAddShortcutRole))
+
+    def test_can_add_shortcut_for_native_flatpak_without_launcher(self):
+        desktop = self.root / 'entries' / 'org.demo.Qml.desktop'
+        desktop.parent.mkdir(parents=True, exist_ok=True)
+        desktop.write_text(
+            '[Desktop Entry]\nType=Application\nName=Qml Demo\n'
+            'Exec=/usr/bin/flatpak run org.demo.Qml\n')
+        raw = dict(format='flatpak', name='Qml Demo', version='1.0',
+                   desktop=str(desktop), icon='', icon_name='',
+                   container=None, manifest=None, target='', description='',
+                   status='installed', appid='org.demo.Qml')
+        with patch.object(manager, '_flatpak_installed', return_value=True), \
+             patch('launch_monitor.shutil.which',
+                   return_value='/usr/bin/flatpak'):
+            self.load_inventory([('flatpak:org.demo.Qml', raw)])
+            index = self.model.index(0, 0)
+            self.assertTrue(
+                self.model.data(index, self.model.CanAddShortcutRole),
+                'a validated native Flatpak Exec is a safe shortcut target')
+
+    def test_has_desktop_shortcut_role_tracks_managed_records(self):
+        import desktop_shortcuts
+        raw = self.stage_installed_appimage('appimage:sc', 'Shortcut App')
+        raw['standalone_launcher'] = str(self._stage_launcher())
+        apps = self.load_inventory([('appimage:sc', raw)])
+        index = self.model.index(0, 0)
+        self.assertFalse(
+            self.model.data(index, self.model.HasDesktopShortcutRole))
+        desktop = self.root / 'Desktop'
+        desktop.mkdir()
+        desktop_shortcuts.add_shortcut(apps[0], desktop=desktop,
+                                       state_home=self.root / 'state')
+        self.assertTrue(self.model.data(index, self.model.HasDesktopShortcutRole))
+        desktop_shortcuts.remove_shortcut(apps[0], desktop=desktop,
+                                          state_home=self.root / 'state')
+        self.assertFalse(
+            self.model.data(index, self.model.HasDesktopShortcutRole))
 
 
 class BridgeEntryPointsTests(QmlManagerBase):
@@ -2144,6 +2256,43 @@ class QmlInstantiationTests(QmlManagerBase):
             for root in engine.rootObjects():
                 root.deleteLater()
             engine.deleteLater()
+
+
+class ShortcutMenuContractTests(unittest.TestCase):
+    """The card menu must gate the two shortcut actions on their own roles:
+    Add to Desktop on a safely launchable target, Remove Desktop Shortcut on
+    a managed shortcut existing — never both on hasStandaloneLauncher."""
+
+    def setUp(self):
+        self.card = (ROOT / 'manager-ui-AppCard.qml').read_text(encoding='utf-8')
+        self.bridge = (ROOT / 'manager_qml.py').read_text(encoding='utf-8')
+
+    def _visible_role(self, label):
+        match = re.search(
+            r'text:\s*qsTr\("' + re.escape(label) + r'"\)\s*\n\s*visible:\s*model\.(\w+)',
+            self.card)
+        self.assertIsNotNone(match, f'no visible binding found for "{label}"')
+        return match.group(1)
+
+    def test_add_shortcut_is_gated_on_can_add_shortcut(self):
+        self.assertEqual(self._visible_role('Add to Desktop'), 'canAddShortcut')
+
+    def test_remove_shortcut_is_gated_on_has_desktop_shortcut(self):
+        self.assertEqual(
+            self._visible_role('Remove Desktop Shortcut'), 'hasDesktopShortcut')
+
+    def test_the_two_shortcut_actions_are_not_both_gated_on_the_launcher(self):
+        add = self._visible_role('Add to Desktop')
+        remove = self._visible_role('Remove Desktop Shortcut')
+        self.assertNotEqual(add, remove,
+                            'Add and Remove must not share one gate')
+        self.assertNotIn('hasStandaloneLauncher', (add, remove))
+
+    def test_bridge_exposes_the_shortcut_roles(self):
+        self.assertIn('CanAddShortcutRole', self.bridge)
+        self.assertIn('HasDesktopShortcutRole', self.bridge)
+        self.assertIn('canAddShortcut', self.bridge)
+        self.assertIn('hasDesktopShortcut', self.bridge)
 
 
 if __name__ == '__main__':

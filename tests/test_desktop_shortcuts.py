@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -440,6 +441,208 @@ class DesktopShortcutTests(unittest.TestCase):
                                    state_home=self.state)
         self.assertEqual(shortcuts.list_shortcuts(state_home=self.state), [])
         self.assertEqual([p.name for p in self.desktop.iterdir()], [])
+
+
+class _IsolatedEnvMixin:
+    """Disposable HOME/XDG tree and an empty icon-search root list, so icon
+    resolution and Flatpak lookups never depend on the host."""
+
+    def setUp(self):
+        self.case = tempfile.TemporaryDirectory(prefix='appinstall-shortcut-')
+        self.addCleanup(self.case.cleanup)
+        self.home = Path(self.case.name) / 'home'
+        self.desktop = self.home / 'Desktop'
+        self.desktop.mkdir(parents=True)
+        self.state = Path(self.case.name) / 'state'
+        self.env = patch.dict(os.environ, {
+            'HOME': str(self.home),
+            'XDG_DATA_HOME': str(self.home / '.local/share'),
+            'XDG_DATA_DIRS': '',
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        roots = patch('package_meta.metadata_roots',
+                      return_value=[self.home / '.local/share'])
+        roots.start()
+        self.addCleanup(roots.stop)
+
+    def _flatpak_binary(self):
+        """Patch the Flatpak availability probe to a fixed, resolved path."""
+        return patch('launch_monitor.shutil.which',
+                     return_value='/usr/bin/flatpak')
+
+
+class NativeFlatpakShortcutTests(_IsolatedEnvMixin, unittest.TestCase):
+    """A native Flatpak without a standalone launcher is shortcut-able: its
+    launch target is the validated desktop-entry Exec argv, never an
+    unvalidated command."""
+
+    def _record(self, exec_line):
+        desktop = self.home / 'org.demo.App.desktop'
+        desktop.write_text(
+            '[Desktop Entry]\nType=Application\nName=Demo Flatpak\n'
+            f'Exec={exec_line}\n')
+        return {'key': 'flatpak:org.demo.App', 'name': 'Demo Flatpak',
+                'description': '', 'icon': '', 'icon_name': '',
+                'desktop': str(desktop),
+                'raw': {'native_flatpak': True, 'appid': 'org.demo.App'}}
+
+    def _exec_field(self, path):
+        return next(line for line in path.read_text().splitlines()
+                    if line.startswith('Exec='))[len('Exec='):]
+
+    def test_native_flatpak_shortcut_uses_the_validated_exec_argv(self):
+        record = self._record(
+            '/usr/bin/flatpak run --branch=stable --command=demo org.demo.App')
+        with self._flatpak_binary():
+            path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                          state_home=self.state)
+        self.assertEqual(
+            self._exec_field(path),
+            '/usr/bin/flatpak run --branch=stable --command=demo org.demo.App')
+        self.assertNotIn('%U', self._exec_field(path),
+                         'the validated argv is written verbatim; no field '
+                         'code is appended after the application ID')
+
+    def test_native_flatpak_preserves_desktop_field_codes(self):
+        record = self._record(
+            '/usr/bin/flatpak run --file-forwarding org.demo.App @@u %u @@')
+        with self._flatpak_binary():
+            path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                          state_home=self.state)
+        field = self._exec_field(path)
+        self.assertIn('%u', field,
+                      'the field code must survive, not be doubled')
+        self.assertNotIn('%%', field)
+
+    def test_native_flatpak_quotes_arguments_with_reserved_characters(self):
+        record = self._record(
+            '/usr/bin/flatpak run --command="my demo" org.demo.App')
+        with self._flatpak_binary():
+            path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                          state_home=self.state)
+        field = self._exec_field(path)
+        self.assertIn('"my demo"', field,
+                      'an argument with a space must be quoted per the spec')
+
+    def test_native_flatpak_refuses_a_foreign_binary(self):
+        record = self._record('/usr/bin/evil run org.demo.App')
+        with self._flatpak_binary():
+            with self.assertRaises(shortcuts.ShortcutError):
+                shortcuts.add_shortcut(record, desktop=self.desktop,
+                                       state_home=self.state)
+        self.assertEqual([p.name for p in self.desktop.iterdir()], [])
+        self.assertEqual(shortcuts.list_shortcuts(state_home=self.state), [])
+
+    def test_native_flatpak_refuses_a_mismatched_application_id(self):
+        record = self._record('/usr/bin/flatpak run org.other.App')
+        with self._flatpak_binary():
+            with self.assertRaises(shortcuts.ShortcutError):
+                shortcuts.add_shortcut(record, desktop=self.desktop,
+                                       state_home=self.state)
+        self.assertEqual([p.name for p in self.desktop.iterdir()], [])
+
+    def test_native_flatpak_refuses_when_the_binary_is_unavailable(self):
+        record = self._record('/usr/bin/flatpak run org.demo.App')
+        with patch('launch_monitor.shutil.which', return_value=None):
+            with self.assertRaises(shortcuts.ShortcutError):
+                shortcuts.add_shortcut(record, desktop=self.desktop,
+                                       state_home=self.state)
+        self.assertEqual([p.name for p in self.desktop.iterdir()], [])
+
+    def test_standalone_launcher_wins_over_the_native_exec(self):
+        launcher = self.home / 'runtime' / 'launcher.sh'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o755)
+        record = self._record('/usr/bin/flatpak run org.demo.App')
+        record['raw']['standalone_launcher'] = str(launcher)
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertEqual(self._exec_field(path), str(launcher) + ' %U')
+
+
+class ShortcutEligibilityTests(_IsolatedEnvMixin, unittest.TestCase):
+    """Add to Desktop depends only on a safely launchable target — never on
+    icon availability — and Remove depends on a managed shortcut existing."""
+
+    def _launcher_record(self, **overrides):
+        launcher = self.home / 'runtime' / 'launcher.sh'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o755)
+        record = {'key': 'appimage:demo', 'name': 'Demo App',
+                  'description': '', 'icon': '', 'icon_name': 'demo',
+                  'raw': {'standalone_launcher': str(launcher)}}
+        record.update(overrides)
+        return record
+
+    def test_can_add_with_a_standalone_launcher(self):
+        self.assertTrue(shortcuts.can_add_shortcut(self._launcher_record()))
+
+    def test_cannot_add_without_any_launch_target(self):
+        self.assertFalse(
+            shortcuts.can_add_shortcut({'key': 'appimage:demo', 'raw': {}}))
+
+    def test_can_add_native_flatpak_without_a_launcher(self):
+        desktop = self.home / 'org.demo.App.desktop'
+        desktop.write_text(
+            '[Desktop Entry]\nType=Application\nName=Demo\n'
+            'Exec=/usr/bin/flatpak run org.demo.App\n')
+        record = {'key': 'flatpak:org.demo.App', 'name': 'Demo',
+                  'desktop': str(desktop), 'icon': '', 'icon_name': '',
+                  'raw': {'native_flatpak': True, 'appid': 'org.demo.App'}}
+        with self._flatpak_binary():
+            self.assertTrue(shortcuts.can_add_shortcut(record))
+
+    def test_icon_availability_never_gates_shortcut_eligibility(self):
+        record = self._launcher_record(icon=str(self.home / 'missing.png'),
+                                       icon_name='')
+        self.assertTrue(shortcuts.can_add_shortcut(record))
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertIn('Icon=package-x-generic', path.read_text())
+
+    def test_has_shortcut_tracks_the_managed_record(self):
+        record = self._launcher_record()
+        self.assertFalse(shortcuts.has_shortcut(record['key'],
+                                                state_home=self.state))
+        shortcuts.add_shortcut(record, desktop=self.desktop,
+                               state_home=self.state)
+        self.assertTrue(shortcuts.has_shortcut(record['key'],
+                                               state_home=self.state))
+        shortcuts.remove_shortcut(record, desktop=self.desktop,
+                                  state_home=self.state)
+        self.assertFalse(shortcuts.has_shortcut(record['key'],
+                                                state_home=self.state))
+
+    def test_has_shortcut_is_false_for_an_unknown_key(self):
+        self.assertFalse(shortcuts.has_shortcut('appimage:never',
+                                                state_home=self.state))
+
+    def test_shortcut_icon_is_the_validated_real_path(self):
+        icon = self.home / '.local/share' / 'icons' / 'demo.png'
+        icon.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        record = self._launcher_record(icon=str(icon), icon_name='')
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertIn('Icon=' + str(icon), path.read_text())
+
+    def test_malformed_icon_path_is_never_written_into_the_shortcut(self):
+        bad = self.home / '.local/share' / 'bad.png'
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(b'\x89PNG not really an image')
+        record = self._launcher_record(icon=str(bad), icon_name='')
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertIn('Icon=package-x-generic', path.read_text())
+
+    def test_theme_icon_name_is_kept_for_the_desktop_environment(self):
+        record = self._launcher_record(icon='', icon_name='demo-theme')
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertIn('Icon=demo-theme', path.read_text())
 
 
 def _unquote_exec(argument):
