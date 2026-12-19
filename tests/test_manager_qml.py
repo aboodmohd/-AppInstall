@@ -278,6 +278,120 @@ class AppModelTests(QmlManagerBase):
         index = self.model.index(0, 0)
         self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
 
+    def test_icon_url_resolves_recorded_appimage_generation_icon(self):
+        """Owner physical-test regression (ed23c59): an AppImage installed
+        into a custom directory keeps its manifest-recorded generation icon
+        in the QML list."""
+        generation = self.root / 'Applications' / '.appinstall-qmlgen'
+        generation.mkdir(parents=True, mode=0o700)
+        icon = generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        raw = self.stage_installed_appimage('appimage:genicon', 'Gen Icon')
+        raw['icon_name'] = ''
+        raw['icon'] = str(icon)
+        manifest = self.root / 'data' / 'qmlgen-manifest.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'generation': str(generation),
+                                        'target': raw['target']}))
+        raw['manifest'] = str(manifest)
+        self.load_inventory([('appimage:genicon', raw)])
+        index = self.model.index(0, 0)
+        self.assertEqual(self.model.data(index, self.model.IconUrlRole),
+                         'file://' + str(icon))
+        self.assertEqual(self.model.data(index, self.model.ProblemsRole), '')
+
+    def test_broken_icon_keeps_app_installed_and_open(self):
+        """An unusable icon alone never marks a healthy app broken: the
+        record stays installed, Open stays available, and the card is not
+        pulled into the attention group."""
+        bad = self.root / 'data' / 'bad-icon.png'
+        bad.parent.mkdir(parents=True, exist_ok=True)
+        bad.write_bytes(b'\x89PNG not really an image')
+        raw = self.stage_installed_appimage('appimage:badicon', 'Bad Icon',
+                                            icon=str(bad), icon_name='')
+        self.load_inventory([('appimage:badicon', raw)])
+        index = self.model.index(0, 0)
+        self.assertEqual(self.model.data(index, self.model.StatusRole),
+                         'installed')
+        self.assertTrue(self.model.data(index, self.model.CanOpenRole))
+        self.assertEqual(self.model.data(index, self.model.IconUrlRole), '')
+        self.model.groupLibrary()
+        self.assertEqual(self.model.attentionCount, 0)
+
+    def test_mixed_format_library_icons_and_status(self):
+        """One library mixing AppImage (custom generation directory),
+        Flatpak (export symlink) and DEB (theme name) resolves each icon
+        through its own legitimate chain, and every healthy record stays
+        installed."""
+        generation = self.root / 'Applications' / '.appinstall-mixgen'
+        generation.mkdir(parents=True, mode=0o700)
+        icon = generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        app_raw = self.stage_installed_appimage('appimage:mix', 'Mix AppImage')
+        app_raw['icon_name'] = ''
+        app_raw['icon'] = str(icon)
+        app_manifest = self.root / 'data' / 'mix-manifest.json'
+        app_manifest.parent.mkdir(parents=True, exist_ok=True)
+        app_manifest.write_text(json.dumps({'generation': str(generation),
+                                            'target': app_raw['target']}))
+        app_raw['manifest'] = str(app_manifest)
+
+        real = (self.root / 'data' / 'flatpak' / 'app' / 'org.demo.Mix' /
+                'x86_64' / 'stable' / 'abc' / 'export' / 'share' / 'icons' /
+                'hicolor' / 'scalable' / 'apps' / 'org.demo.Mix.svg')
+        real.parent.mkdir(parents=True)
+        real.write_bytes(SVG_BYTES)
+        exports = (self.root / 'data' / 'flatpak-exports' / 'icons' /
+                   'hicolor' / 'scalable' / 'apps')
+        exports.mkdir(parents=True)
+        (exports / 'org.demo.Mix.svg').symlink_to(real)
+        flat_raw = dict(format='flatpak', name='Mix Flatpak', version='1.0',
+                        desktop='', icon='org.demo.Mix', icon_name='',
+                        container=None, manifest=None, target='',
+                        description='', status='installed',
+                        appid='org.demo.Mix')
+
+        deb_desktop = self.root / 'entries' / 'mix-deb.desktop'
+        deb_desktop.parent.mkdir(parents=True, exist_ok=True)
+        deb_desktop.write_text('[Desktop Entry]\nType=Application\n'
+                              'Name=Mix Deb\n')
+        deb_raw = dict(format='deb', name='Mix Deb', version='2.0',
+                       desktop=str(deb_desktop), icon='',
+                       icon_name='mix-deb-theme', container='debian-apps',
+                       manifest=None, target='/nonexistent/x.deb',
+                       description='', status='installed')
+
+        with patch.object(package_meta, 'metadata_roots',
+                          return_value=[self.root / 'data' / 'flatpak-exports']), \
+             patch.object(manager, '_flatpak_installed', return_value=True), \
+             patch.dict(os.environ, {'XDG_DATA_DIRS': ''}):
+            self.load_inventory([
+                ('appimage:mix', app_raw),
+                ('flatpak:org.demo.Mix', flat_raw),
+                ('deb:mix-deb', deb_raw),
+            ])
+            rows = {}
+            for i in range(self.model.rowCount()):
+                key = self.model.data(self.model.index(i, 0),
+                                      self.model.KeyRole)
+                rows[key] = i
+            self.assertEqual(
+                self.model.data(self.model.index(rows['appimage:mix'], 0),
+                                self.model.IconUrlRole),
+                'file://' + str(icon))
+            self.assertEqual(
+                self.model.data(self.model.index(rows['flatpak:org.demo.Mix'], 0),
+                                self.model.IconUrlRole),
+                'file://' + str(real))
+            self.assertEqual(
+                self.model.data(self.model.index(rows['deb:mix-deb'], 0),
+                                self.model.IconUrlRole),
+                '', 'an unresolvable theme name stays a letter avatar')
+            for key in ('appimage:mix', 'flatpak:org.demo.Mix', 'deb:mix-deb'):
+                self.assertEqual(
+                    self.model.data(self.model.index(rows[key], 0),
+                                    self.model.StatusRole), 'installed')
+
     def test_icon_url_resolves_flatpak_export_symlink(self):
         """Flatpak exports icons as symlinks into the app directory. The
         resolver must follow the link to its real, byte-valid target inside

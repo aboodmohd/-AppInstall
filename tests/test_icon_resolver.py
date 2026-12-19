@@ -7,6 +7,7 @@ are the common case) resolve to their real target, but only inside the
 allowed metadata roots; anything else is rejected. Results are cached in a
 bounded LRU so repeated UI queries never re-scan the icon directories.
 """
+import json
 import os
 from pathlib import Path
 import shutil
@@ -174,6 +175,147 @@ class IconResolverTests(unittest.TestCase):
         self.assertFalse(icon_resolver.valid_icon_source(str(bad)))
         self.assertFalse(icon_resolver.valid_icon_source('com.demo.App'))
         self.assertFalse(icon_resolver.valid_icon_source(''))
+
+
+class AppImageGenerationIconTests(unittest.TestCase):
+    """Owner physical-test regression (ed23c59): AppImages installed into a
+    custom directory (~/Applications/.appinstall-*) showed letter
+    placeholders, 'invalid icon' and 'Needs attention' because the resolver
+    only trusted the static metadata roots. A generation directory recorded
+    by the application's own manifest is the legitimate custom-location
+    trust; HOME and ~/Applications are never trusted broadly."""
+
+    def setUp(self):
+        self.case = tempfile.TemporaryDirectory(prefix='appinstall-genicon-')
+        self.addCleanup(self.case.cleanup)
+        self.root = Path(self.case.name)
+        self.home = self.root / 'home'
+        self.data = self.root / 'data'  # XDG_DATA_HOME
+        self.apps = self.home / 'Applications'
+        for path in (self.home, self.data, self.apps):
+            path.mkdir(parents=True)
+        self.env = patch.dict(os.environ, {
+            'HOME': str(self.home),
+            'XDG_DATA_HOME': str(self.data),
+            'XDG_DATA_DIRS': '',
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        icon_resolver._cache.clear()
+        self.addCleanup(icon_resolver._cache.clear)
+        roots = patch.object(package_meta, 'metadata_roots',
+                             return_value=[self.data])
+        roots.start()
+        self.addCleanup(roots.stop)
+        self.generation = self.apps / '.appinstall-testgen'
+        self.generation.mkdir(mode=0o700)
+        self.icon = self.generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', self.icon)
+        (self.generation / 'app.AppImage').write_bytes(b'payload')
+        self.manifest = self.data / 'manifest.json'
+        self._write_manifest(str(self.generation))
+
+    def _write_manifest(self, generation):
+        self.manifest.write_text(json.dumps({
+            'generation': generation,
+            'target': str(self.generation / 'app.AppImage'),
+        }))
+
+    def _record(self, raw=None, icon=None):
+        return {'key': 'appimage:test', 'format': 'appimage', 'name': 'Test',
+                'icon': str(icon if icon is not None else self.icon),
+                'icon_name': '',
+                'raw': {'manifest': str(self.manifest)} if raw is None else raw}
+
+    def test_recorded_generation_icon_resolves(self):
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record()), str(self.icon))
+
+    def test_runtime_generation_candidate_is_trusted(self):
+        record = self._record(raw={'runtime': {'generation': str(self.generation)}})
+        self.assertEqual(icon_resolver.resolve_icon(record), str(self.icon))
+
+    def test_unrecorded_custom_directory_icon_is_not_trusted(self):
+        record = self._record(raw={})
+        self.assertEqual(icon_resolver.resolve_icon(record), '',
+                         'a custom install directory is trusted only through '
+                         'the recorded manifest chain')
+
+    def test_generation_root_must_not_be_a_symlink(self):
+        real = self.apps / '.appinstall-real'
+        real.mkdir()
+        link = self.apps / '.appinstall-link'
+        link.symlink_to(real)
+        self._write_manifest(str(link))
+        icon = real / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record(icon=icon)), '')
+
+    def test_generation_root_must_use_appinstall_naming(self):
+        plain = self.apps / 'myapps'
+        plain.mkdir()
+        icon = plain / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        self._write_manifest(str(plain))
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record(icon=icon)), '')
+
+    def test_manifest_must_be_a_regular_non_symlink_file(self):
+        real_manifest = self.data / 'real-manifest.json'
+        real_manifest.write_text(self.manifest.read_text())
+        self.manifest.unlink()
+        self.manifest.symlink_to(real_manifest)
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record()), '',
+            'a symlinked manifest is not ownership-verified evidence')
+
+    def test_icon_symlink_escaping_the_generation_is_rejected(self):
+        outside = self.home / 'outside.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', outside)
+        link = self.generation / 'link.png'
+        link.symlink_to(outside)
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record(icon=link)), '',
+            'generation trust never follows a symlink out of the recorded '
+            'generation')
+
+    def test_malformed_icon_in_trusted_generation_is_rejected(self):
+        bad = self.generation / 'icon.png'
+        bad.write_bytes(b'\x89PNG not really an image')
+        self.assertEqual(icon_resolver.resolve_icon(self._record()), '')
+
+    def test_missing_generation_directory_falls_back_gracefully(self):
+        self._write_manifest(str(self.apps / '.appinstall-gone'))
+        self.assertEqual(icon_resolver.resolve_icon(self._record()), '')
+        self.assertFalse(icon_resolver.valid_icon_source(str(self.icon),
+                                                         self._record()))
+
+    def test_upgrade_manifest_pointing_at_new_generation(self):
+        old_generation = self.apps / '.appinstall-old'
+        new_generation = self.apps / '.appinstall-new'
+        for generation in (old_generation, new_generation):
+            generation.mkdir()
+        old_icon = old_generation / 'icon.png'
+        new_icon = new_generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', old_icon)
+        shutil.copyfile(ROOT / 'appinstall-128.png', new_icon)
+        self._write_manifest(str(new_generation))
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record(icon=new_icon)),
+            str(new_icon))
+        self.assertEqual(
+            icon_resolver.resolve_icon(self._record(icon=old_icon)), '',
+            'a stale generation from before an upgrade is not trusted by the '
+            'new record')
+
+    def test_valid_icon_source_accepts_record_context(self):
+        record = self._record()
+        self.assertTrue(
+            icon_resolver.valid_icon_source(str(self.icon), record))
+        self.assertFalse(icon_resolver.valid_icon_source(str(self.icon)),
+                         'without the record context the custom directory is '
+                         'not an allowed root')
 
 
 if __name__ == '__main__':

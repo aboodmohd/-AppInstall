@@ -646,6 +646,24 @@ class ShortcutEligibilityTests(_IsolatedEnvMixin, unittest.TestCase):
                                       state_home=self.state)
         self.assertIn('Icon=demo-theme', path.read_text())
 
+    def test_shortcut_icon_from_recorded_appimage_generation(self):
+        """Owner physical-test regression (ed23c59): a shortcut for an
+        AppImage installed into a custom directory keeps the real
+        manifest-recorded generation icon."""
+        generation = self.home / 'Applications' / '.appinstall-shortgen'
+        generation.mkdir(parents=True, mode=0o700)
+        icon = generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        manifest = self.home / '.local/share' / 'shortgen-manifest.json'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({'generation': str(generation),
+                                        'target': str(self.home / 'x.AppImage')}))
+        record = self._launcher_record(icon=str(icon), icon_name='')
+        record['raw']['manifest'] = str(manifest)
+        path = shortcuts.add_shortcut(record, desktop=self.desktop,
+                                      state_home=self.state)
+        self.assertIn('Icon=' + str(icon), path.read_text())
+
 
 def _unquote_exec(argument):
     """Reverse the Desktop-Entry Exec escaping used for a single argument.
