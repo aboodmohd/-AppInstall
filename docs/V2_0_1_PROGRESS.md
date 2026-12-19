@@ -619,3 +619,80 @@ redesign, and the approved Ember Split design is untouched.
 
 No merge, tag, signing or publication performed; the branch stops at
 owner review.
+
+## Real icons & native-Flatpak desktop shortcuts (v2.0.1, CachyOS KDE Wayland) — code-qualified, pending owner physical acceptance
+
+Owner physical-test finding: a natively installed Flatpak application
+(Stremio, `com.stremio.Stremio`) showed the letter-placeholder avatar
+instead of its real icon in My Applications, and its card menu offered no
+Add to Desktop — because a shortcut required a standalone launcher, which
+a native Flatpak does not have, and an icon was trusted only as a plain
+absolute non-symlink file. Both were fixed test-first on
+`v2.0.1-development`; no feature beyond the finding, no visual redesign,
+the approved Ember Split design is untouched, and every existing security
+safeguard is preserved.
+
+1. **Shared validated icon resolver** — new `icon_resolver.py` is the one
+   safe implementation reused by the QML list (`IconUrlRole`), the widget
+   details (`manager.icon_pixmap`), record validation (`build_app_record`'s
+   `icon_valid`) and the desktop shortcuts. It resolves a record's real
+   icon from the recorded path, the theme icon name, or — for Flatpak — the
+   application ID, in priority order. Flatpak export symlinks are resolved
+   to their real target and accepted only when that target is a regular
+   file inside an allowed metadata root (the XDG data home, which contains
+   `~/.local/share/flatpak`, plus `/var/lib/flatpak` and the system share
+   trees) whose bytes pass `catalog_artwork`'s strict icon validation.
+   Malformed, relative, control-character or out-of-root content is
+   rejected and never rendered; a letter avatar (QML) or the themed generic
+   (widget) is used only when no valid icon exists. Results, including
+   misses, are cached in a bounded 256-entry LRU keyed by candidate and
+   root list, so repeated UI queries never re-scan the icon directories and
+   the cache cannot grow without limit. RED `5a10cad`, fix `1791e7c`; 17
+   icon regressions (15 in `tests/test_icon_resolver.py` plus the two
+   identity symlink cases) pin path/theme/export-symlink resolution,
+   rejection, fall-through and the cache bound.
+
+2. **Native-Flatpak shortcuts and independent menu gating** —
+   `desktop_shortcuts.shortcut_launch_target()` returns the standalone
+   launcher when one exists, or — for a native Flatpak without one — the
+   exact argv of its validated desktop-entry `Exec=` line through
+   `launch_monitor.flatpak_exec_argv`. That argv is written verbatim into
+   the shortcut: Desktop Entry field codes (`%u` and friends) are
+   preserved, reserved characters are quoted per the spec, and no stray
+   `%U` is appended after the application ID. An unvalidated Exec — a
+   foreign binary, a mismatched application ID, an unavailable `flatpak` —
+   is refused, so a desktop-entry command is never executed unvalidated.
+   Shortcut eligibility (`can_add_shortcut`) depends only on a safely
+   launchable target, never on icon availability; a new `has_shortcut(key)`
+   helper reports whether a managed shortcut exists, independent of the
+   launcher state. The shortcut `Icon=` is the validated real path, then
+   the theme name, then the generic. The card menu gates Add to Desktop on
+   `canAddShortcut` and Remove Desktop Shortcut on `hasDesktopShortcut`
+   (new `AppModel` roles), no longer both on `hasStandaloneLauncher`. RED
+   `5a10cad`, fix `1791e7c`; 25 shortcut, eligibility, QML-role and
+   menu-contract regressions pin validated-Exec creation, field-code and
+   quoting preservation, refusal, icon-independent eligibility, the
+   managed-shortcut lifecycle and the menu gating.
+
+3. **Qualification** — full suite on the disk-backed TMPDIR (`/var/tmp`,
+   btrfs): **1330 tests OK (skipped=2) in 294 s**, up from 1288 — the
+   42-test delta is the new resolver, shortcut, identity-symlink, QML-role
+   and menu-contract regressions. The targeted resolver, shortcut,
+   identity, manager-QML, container, uninstall-cleanup, forget-record,
+   manager-list, monitor, container-info, manager, QML-resource, installer
+   and source-upgrade suites all pass. Native `makepkg` on the owner's
+   CachyOS host rebuilt `abood-appinstall-2.0.1-1-any.pkg.tar.zst`
+   (370 KB, sha256
+   `3e3705d6e07263835344db6b0f0213ca5e615fbfcd4f04738a6e64ad3f80fc04`)
+   cleanly; PKGBUILD b2sums refreshed via `updpkgsums` (79 sources), the
+   new `icon_resolver.py` shipped through `integration.py` and `package()`,
+   and the packaged copies were verified byte-identical to the tree.
+
+   **NOT TESTED:** physical KDE Wayland rendering of the resolved icons and
+   the new menu gating on the owner's hardware. The offscreen QML and
+   source-contract tests pass, but live icon-theme resolution under a
+   running KDE session and the physical Add/Remove Desktop Shortcut menu
+   confirmation remain pending owner review.
+
+No merge, tag, signing or publication performed; the branch stops at
+owner review.
