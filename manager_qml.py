@@ -171,6 +171,8 @@ class AppModel(QtCore.QAbstractListModel):
     LibrarySectionRole = QtCore.Qt.ItemDataRole.UserRole + 21
     HasStandaloneLauncherRole = QtCore.Qt.ItemDataRole.UserRole + 22
     CanForgetRole = QtCore.Qt.ItemDataRole.UserRole + 23
+    CanAddShortcutRole = QtCore.Qt.ItemDataRole.UserRole + 24
+    HasDesktopShortcutRole = QtCore.Qt.ItemDataRole.UserRole + 25
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -219,6 +221,8 @@ class AppModel(QtCore.QAbstractListModel):
             self.LibrarySectionRole: b'librarySection',
             self.HasStandaloneLauncherRole: b'hasStandaloneLauncher',
             self.CanForgetRole: b'canForget',
+            self.CanAddShortcutRole: b'canAddShortcut',
+            self.HasDesktopShortcutRole: b'hasDesktopShortcut',
         }
 
     def rowCount(self, parent=QtCore.QModelIndex()):
@@ -254,16 +258,16 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.PinnedRole:
             return pinned
         if role == self.IconUrlRole:
-            icon_path = app.get('icon') or ''
+            # The shared resolver validates the bytes, resolves Flatpak
+            # export symlinks to their real target and searches icon themes,
+            # so a real icon is published whenever one genuinely exists.
+            # Unresolvable icons stay empty and the QML letter-avatar
+            # fallback is used instead.
+            import icon_resolver
+            icon_path = icon_resolver.resolve_icon(app)
             if not icon_path:
                 return ''
-            # Only use absolute file paths that exist on disk. Theme icon
-            # names (e.g. "com.stremio.Stremio") are not file URLs -- leave
-            # them empty so the QML letter-avatar fallback is used instead.
-            p = Path(icon_path)
-            if p.is_absolute() and p.is_file():
-                return 'file://' + str(p)
-            return ''
+            return 'file://' + icon_path
         if role == self.InitialRole:
             name = app['name'] or '?'
             return name[0].upper()
@@ -288,6 +292,14 @@ class AppModel(QtCore.QAbstractListModel):
             raw = app.get('raw') or {}
             launcher = raw.get('standalone_launcher') or ''
             return bool(launcher) and Path(launcher).is_file()
+        if role == self.CanAddShortcutRole:
+            # Eligibility is a safely launchable target (standalone launcher
+            # or a validated native Flatpak Exec), never icon availability.
+            import desktop_shortcuts
+            return desktop_shortcuts.can_add_shortcut(app)
+        if role == self.HasDesktopShortcutRole:
+            import desktop_shortcuts
+            return desktop_shortcuts.has_shortcut(app['key'])
         if role == self.CanForgetRole:
             return manager.can_forget(app)
         return None

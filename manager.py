@@ -90,8 +90,11 @@ def icon_pixmap(app):
     """Return a 64x64 pixmap for an app record, falling back to the generic icon."""
     from qt_compat import QtGui
     QIcon = QtGui.QIcon
-    icon = app.get('icon') or ''
-    if icon and Path(icon).is_file():
+    # The shared resolver validates the bytes and resolves Flatpak export
+    # symlinks, so a real icon is shown whenever one genuinely exists.
+    import icon_resolver
+    icon = icon_resolver.resolve_icon(app)
+    if icon:
         pixmap = QPixmap(icon)
         if not pixmap.isNull():
             return pixmap
@@ -466,8 +469,11 @@ def build_app_record(key, raw, source):
     icon_valid = None
     if icon and Path(icon).is_file() and Path(icon).suffix.lower() in ('.png', '.webp', '.svg', '.xpm'):
         try:
-            import catalog_artwork as _artwork
-            icon_valid = _artwork.valid_icon_file(Path(icon))
+            # The shared resolver validates the bytes and resolves Flatpak
+            # export symlinks inside the allowed roots, so a legitimate
+            # symlinked icon is not flagged while a genuinely broken one is.
+            import icon_resolver as _resolver
+            icon_valid = _resolver.valid_icon_source(icon)
         except Exception:
             icon_valid = None
         if icon_valid is False:

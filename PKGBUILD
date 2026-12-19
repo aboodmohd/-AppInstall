@@ -56,6 +56,7 @@ source=('install.sh'
         'doctor.py'
         'installation_audit.py'
         'desktop_shortcuts.py'
+        'icon_resolver.py'
         'runtime_probe.py'
         'diagnostics_core.py'
         'diagnostics_ui.py'
@@ -112,12 +113,12 @@ b2sums=('db57a1660e04c6eab950c6ef752d5a6810f30b86fae73debfa87ded3c0a5e03e3c604fd
         '203dd0e35bbceee9309bd5d1f2d0a4ca010d5827360ba29d9f497c7fecbefd543f9fd4de89fd38b27469b72af36ef3013b84eaf72b388224ed01198c4c3e13e5'
         '7012b4b17ccf6d14c0fac8ca7f2a61824e094120dd05f8ab8e8415cd29c037709d17bdc8aa5a67fae58bd557992fa1a6eb7b9d233c3e4fa868b2e5f65b9f014b'
         '6dc6ac3e4cbc336c04be2555788ed53d19c5475dafe27f6d426fdb687d1d89cc19107bfee927e216ef2513a1307d4f0df563e64a7d7ac7d7640afcf45163e93b'
-        'dfa5d7b8231346bfcebb15d94a925285900c16f8240b1e5443b2e62da8cb62f2c379f7d603ec253cbed93e53f8f4c571c1b087d089eeb56811b9f08e9d40b638'
-        '1dba51ab9a6f46bafeaf6c5bb915b3d6ca92ff781b4b2cd5507a7c20c500f661e3bd11682b08c218d6cb25b45a20de41430a32b939f85ac943e720ee5efa0fde'
+        'a02f797ddcf51ce87cb9b9f1b38942065052f197ca3ee1995a79bd88ff9fc7d38a85379e0c8e6dbec2769a99401f459cb217c2d713f82e724b8329784297c1e0'
+        '59ca7a025c97977928fd05a5812e659b76b3ae47b6ef55b3e31523877e3cf93b0ef710d7665a965405e03f17626426c46b27dca1ca7ae1146e6089d430008020'
         '45989cba16c5c75e2350ec185e4a0e86ed4f7646e8a612f6e1d1ef15c9a46a7048e1f47508440f549a2c1f154cdee45d30664de5a92acadae724e58995f0fa32'
         'fc297826f880bcbf84243020009d5b8bdd224d1cd6a6cd4ad15c4124738211fe24a35020f366204b2575f7b758d6ca09e5a4dc99b0739432a94f397dc9c28fe7'
         'e4d3754d5974c627a7e4ca83b28623d7e5d935dc2c5d9bca673e73e5c3cfdd145ce56f6ab0e6111901962429cac609a88e8640f22520d60d5845ec7f69186783'
-        'df17c5652e3beaacfce2a9b829f09a8d1ffd9f0679d65ee8c5a451d324603d04e36ae474b5d673ddd6182b27135649273f14dba0a83b6e1e2588b19968a29dce'
+        'a3b94c7ff4a56541081171845a90c96529f1dbf79eed86ab6632e33ce596ffa87544695c67090f994b84484470d802c516691ead121d0a55e118ecb2db8b9a0b'
         'eb3a9bcc1ee5bac4765f9849821f352f3492787738b45dc6bc1e6be9872dea4ac5d8d2704cd613920f786bb58e804b6f5ff3bd909274443dad8806647451a352'
         'c1669249031e22f5f2f6830e829cc9d487e186bbc91495378e8f57ed46cc5d7c688771825ab548ac35d8cb860bfa8cb297bee9c67eab24b2619b560eb976a749'
         'b057f8d4a7c4b2a1165777fbb6d1cbe09b9a957990962774f5ce3429154d36c9027cb8bd25ca0cdd3384cfcc8467c29a1a4989b4db943f4142504ca186219b42'
@@ -140,7 +141,8 @@ b2sums=('db57a1660e04c6eab950c6ef752d5a6810f30b86fae73debfa87ded3c0a5e03e3c604fd
         '38f3420820a9f70eee87ab423503c2de5bd4b91b559c1ece8afec01c957604df2811313744b40e457108aea09e0b0e99c64aaa9d212927a444d30279d15574a6'
         'b4e154fd8703d7239246076c54e7a8c4f04ff620f4a4835336f07529918f20c123e5edcf8e870b4ada575b635790512450c462e0f05bf8bcc82b15dc2f51099c'
         'd556c2c72acbf777f2e348b90afca21f89c2baa34e1b9662fa0f98401d2c031d03c3db271184a57f0f45cbf5711847db7d696a2725fef2bcb6a95d4a385899c7'
-        '8a31a2889228d183de4934e417ba26771c780f8be9df4cf800299ae18c6243e313ae675a42c000e5712a803af1ef4fb631aa54c4f40e6a580803d1a6cca483a9'
+        '239e5498cb0cf1ae0b2d3a075a37d37b003b68e46f4cfbe5d0c2dd5f8e437e6e087b0c1fb4843a4546b1aaf45fbcd3bb3723fdd0ac23fb006a61428e50a3c7f7'
+        'c035a80edfc75827a04ffed389581dc4737ed1ace4a0558ad85f45291f35be82da400b44dbf0e6d5a8421cdfc2d12634241aa509ca315acb7874bf51cfa7a35f'
         '917e526225a8f4fae9eb5d9d88449280b071f99e6d76d198cb8e1540b6de6283cd1d1f92c63ada4d7313cf98eed4041b6f3a1dedff087a7fed8a0b3b5f53436f'
         '5d63755a835f2e261de6182c219689522260257c9b8824716e5f9067e969cb35af0eec0aee86802f84e1e0aa336c9fbe3748c7e0a28f468ab6d5e462a8862c69'
         'cd9e2b3626f165bf9e081cbce003d967e4618d63337d48213086677efb7358ab50484f139e8142da479e299b3b8da47f3273385f5c3cf42b92919f0a0d70ca93'
@@ -166,7 +168,7 @@ b2sums=('db57a1660e04c6eab950c6ef752d5a6810f30b86fae73debfa87ded3c0a5e03e3c604fd
         '67c9854c3ac526386d32a47382ea6092469c29ae56921fd939035e06bd3a2db4060ab6e0d7a0066b75211a97846b1e7f938031f1e17e2703b258d7f89346a24b'
         '0d31afab667717c0a490af8da91675455a5178c6607c5aa3953b9bec0c6a7adb915f028da0793a155f1f3443ad528a22c8558dd72c763c788764728e7131aab6'
         'c8e7bf349ffb0716c5e05b52f1c5b691b41fa2dced18655f181a08e40208fe556d722d2bf9dcfefcaf70bd5ae27bcfe738af6306d86db931e2ecc2658022d1d7'
-        '85a110ae8a594180cf6d266e2792541b244ad2f09faaf5d0282933982d4b66a6f8d49db09714c8a99f7d9fb79136244cd0b780abfb36a4e3e7361c6d4b428037'
+        '7d28f68dc5b7c5419a9bed18ec188b86c16be3d316d4702a40dd0872c492efce15ae30955971c392a58458aae5dec73387243fce68c3b22ae79689ba4540d462'
         'b6ce5b2017399ef07fa3819792861a6e0bbaba5b3484c186955db51d7de55039f62a42692a216954c21f45914022d3231ffa25f82ea00895cd6d0c6f9889f6b0'
         'ad9c11820ca12ef1062f4a995edc015ce8ab902fee1f0c04a3c8666caca8770f4d8bb7352df10c4768b958d0ccdf50d8167c08e0aa8a560857c09c9e8bca10e5'
         '2f17356411c62bfe54df87a45e3c98a54a29dc5707fb587876d7f3df241c6d601dd013e090fd9960db19d113ef7b433f95843592221bde58c9027afbd99ed07f'
@@ -188,7 +190,7 @@ package() {
     done
     install -Dm0644 "$srcdir/RELEASE_NOTES.md" "$pkgdir/usr/share/abood-appinstall/RELEASE_NOTES.md"
     install -Dm0755 "$srcdir/install.sh" "$pkgdir/usr/lib/$pkgname/appinstall-installer"
-    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py installation_audit.py desktop_shortcuts.py; do
+    for helper in container_backend.py container_ui.py launch_monitor.py lazy_imports.py workers.py manager.py manager_qml.py result_ui.py runtime_probe.py diagnostics_core.py diagnostics_ui.py url_install.py url_dialog.py flathub_catalog.py catalog_metadata.py catalog_artwork.py catalog_browse.py repository_catalog.py update_engine.py repository_upgrades.py portable_update.py staging.py install_engine.py recovery.py doctor.py installation_audit.py desktop_shortcuts.py icon_resolver.py; do
         install -Dm0644 "$srcdir/$helper" "$pkgdir/usr/lib/$pkgname/$helper"
     done
     # QML prototype of the My Applications screen (manager_qml.py loads it

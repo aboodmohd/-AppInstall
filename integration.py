@@ -40,7 +40,7 @@ modules = (
     'native_backend.py', 'container_backend.py', 'container_ui.py', 'install_engine.py',
     'launch_monitor.py', 'lazy_imports.py', 'manager.py', 'manager_qml.py', 'result_ui.py',
     'runtime_probe.py', 'diagnostics_core.py', 'diagnostics_ui.py', 'doctor.py',
-    'installation_audit.py', 'desktop_shortcuts.py',
+    'installation_audit.py', 'desktop_shortcuts.py', 'icon_resolver.py',
     'url_install.py', 'url_dialog.py', 'flathub_catalog.py',
     'catalog_metadata.py', 'catalog_artwork.py', 'catalog_browse.py',
     'repository_catalog.py', 'update_engine.py', 'repository_upgrades.py',

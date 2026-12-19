@@ -10,9 +10,14 @@ Design rules:
 - The desktop directory comes from ~/.config/user-dirs.dirs
   (XDG_DESKTOP_DIR), so localized directory names (e.g. a translated
   "Desktop") are honored; $HOME/Desktop is the fallback.
-- The shortcut keeps the real application icon, name and the standalone
-  launcher, so it launches exactly like the menu entry and works without
-  AppInstall running.
+- The shortcut keeps the real application icon, name and launch target, so
+  it launches exactly like the menu entry and works without AppInstall
+  running. The launch target is the standalone launcher when one exists; a
+  native Flatpak without a standalone launcher is shortcut-able through its
+  validated desktop-entry Exec argv (never an unvalidated command). Shortcut
+  eligibility depends only on a safely launchable target — icon availability
+  never gates it; the icon is the validated real path, a theme icon name, or
+  the generic icon, in that order.
 - Ownership is recorded by content hash in
   $XDG_STATE_HOME/appinstall/desktop-shortcuts.json. A shortcut is only
   rewritten or removed when its current bytes match our record;
@@ -46,6 +51,9 @@ _SHORTCUT_MODE = stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | sta
 _CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
 # Desktop Entry Spec 1.5 section 7: reserved characters in an Exec argument.
 _EXEC_RESERVED = frozenset(' \t\n"\'\\><~|&;$*?#()`')
+# Desktop Entry Spec 1.5 section 5.2: field codes pass through an Exec line
+# unquoted and undoubled; everything else is escaped as a literal argument.
+_FIELD_CODES = frozenset('%f %F %u %U %d %D %n %N %v %m %i %c %k'.split())
 
 
 class ShortcutError(RuntimeError):
@@ -298,22 +306,117 @@ def _verify_owned_regular(target):
         raise ShortcutError(f'{target} is not owned by the current user after write.')
 
 
+def _escape_exec_token(token):
+    """Escape one Exec token, passing Desktop Entry field codes through.
+
+    A native Flatpak Exec already carries field codes (``%u`` etc.) and the
+    exact argv Flatpak expects; those codes must survive verbatim, while any
+    other argument is escaped as a literal per the spec.
+    """
+    token = str(token)
+    if token in _FIELD_CODES:
+        return token
+    return _escape_exec(token)
+
+
 def _desktop_content(record, exec_target, icon):
     description = (record.get('description') or '').strip()
     comment = description.splitlines()[0] if description else 'Installed with AppInstall'
     comment = _CONTROL_CHARS.sub(' ', comment).strip() or 'Installed with AppInstall'
     icon = _CONTROL_CHARS.sub('', str(icon))
+    if isinstance(exec_target, (list, tuple)):
+        # A validated native Flatpak argv is written verbatim (field codes
+        # preserved, other arguments quoted). No %U is appended: the argv
+        # already ends at the application ID, and an extra field code there
+        # would be parsed as a command inside the sandbox.
+        command = ' '.join(_escape_exec_token(token) for token in exec_target)
+    else:
+        command = _escape_exec(exec_target) + ' %U'
     lines = ['[Desktop Entry]',
              'Type=Application',
              'Version=1.0',
              'Name=' + _sanitize_name(record.get('name') or record['key']),
              'Comment=' + comment,
-             'Exec=' + _escape_exec(exec_target) + ' %U',
+             'Exec=' + command,
              'Icon=' + icon,
              'Terminal=false',
              'Categories=Utility;',
              SHORTCUT_TAG + record['key']]
     return '\n'.join(lines) + '\n'
+
+
+_NO_LAUNCH_TARGET = (
+    'This application has no standalone launcher; repair or reinstall it '
+    'before adding a desktop shortcut.')
+
+
+def shortcut_launch_target(record):
+    """The validated launch target for a desktop shortcut.
+
+    Returns the standalone launcher path (a string) when one exists, or —
+    for a native Flatpak without a standalone launcher — the exact argv of
+    its validated desktop-entry ``Exec=`` line (a list), derived through
+    ``launch_monitor.flatpak_exec_argv``. An unvalidated Exec is always
+    refused. Raises ShortcutError when no safely launchable target exists.
+    """
+    if not isinstance(record, dict) or 'key' not in record:
+        raise ShortcutError('Invalid application record.')
+    key = record['key']
+    if not isinstance(key, str) or not key or _CONTROL_CHARS.search(key):
+        raise ShortcutError('Invalid application key for a desktop shortcut.')
+    raw = record.get('raw') or {}
+    launcher = raw.get('standalone_launcher') or ''
+    if launcher:
+        if not Path(launcher).is_file():
+            raise ShortcutError(_NO_LAUNCH_TARGET)
+        if _CONTROL_CHARS.search(launcher):
+            raise ShortcutError(
+                'The application launcher path contains control characters; it '
+                'cannot be represented safely in a single Exec line.')
+        if '=' in launcher:
+            raise ShortcutError(
+                'The Desktop Entry Spec forbids "=" in an Exec program path; the '
+                'application launcher path must be changed.')
+        return launcher
+    appid = raw.get('appid') or (
+        key.rsplit(':', 1)[-1] if key.startswith('flatpak:') else '')
+    desktop = record.get('desktop') or ''
+    if appid and desktop and Path(desktop).is_file():
+        import launch_monitor
+        value = launch_monitor.desktop_values(
+            Path(desktop).read_text(), 'Desktop Entry').get('Exec', '')
+        try:
+            argv = launch_monitor.flatpak_exec_argv(value, appid)
+        except ValueError as error:
+            raise ShortcutError(str(error)) from error
+        for token in argv:
+            if _CONTROL_CHARS.search(token):
+                raise ShortcutError(
+                    'The Flatpak Exec line contains control characters; it '
+                    'cannot be represented safely in a single Exec line.')
+        return argv
+    raise ShortcutError(_NO_LAUNCH_TARGET)
+
+
+def can_add_shortcut(record):
+    """Shortcut eligibility depends only on a safely launchable target —
+    never on icon availability."""
+    try:
+        shortcut_launch_target(record)
+    except ShortcutError:
+        return False
+    return True
+
+
+def has_shortcut(key, state_home=None):
+    """True when a desktop shortcut record exists for this key and its
+    target file is still on disk (managed or customized). Drives the
+    Remove Desktop Shortcut action independently of the launcher state."""
+    if not isinstance(key, str) or not key:
+        return False
+    records = _load_records(state_home)
+    return any(meta.get('key') == key and Path(path).is_file()
+               for path, meta in records.items())
 
 
 def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
@@ -323,37 +426,22 @@ def add_shortcut(record, *, desktop=None, state_home=None, confirm=None):
     it is never needed for ownership-safe operations here.
     Returns the created shortcut path.
     """
-    if not isinstance(record, dict) or 'key' not in record:
-        raise ShortcutError('Invalid application record.')
+    exec_target = shortcut_launch_target(record)
     key = record['key']
-    if not isinstance(key, str) or not key or _CONTROL_CHARS.search(key):
-        raise ShortcutError('Invalid application key for a desktop shortcut.')
-    raw = record.get('raw') or {}
-    launcher = raw.get('standalone_launcher') or ''
-    if not launcher or not Path(launcher).is_file():
-        raise ShortcutError(
-            'This application has no standalone launcher; repair or reinstall it '
-            'before adding a desktop shortcut.')
-    if _CONTROL_CHARS.search(launcher):
-        raise ShortcutError(
-            'The application launcher path contains control characters; it '
-            'cannot be represented safely in a single Exec line.')
-    if '=' in launcher:
-        raise ShortcutError(
-            'The Desktop Entry Spec forbids "=" in an Exec program path; the '
-            'application launcher path must be changed.')
-    icon = record.get('icon') or ''
-    if icon and not (Path(icon).is_file() and not Path(icon).is_symlink()):
-        icon = ''
-    icon_name = record.get('icon_name') or ''
-    icon = icon or icon_name or 'package-x-generic'
+    # The real icon when one validates; a theme icon name the desktop
+    # environment can resolve; the generic icon only when nothing exists.
+    import icon_resolver
+    icon = icon_resolver.resolve_icon(record)
+    if not icon:
+        icon = record.get('icon_name') or ''
+    icon = icon or 'package-x-generic'
 
     target_dir = Path(desktop) if desktop else desktop_dir()
     if not target_dir.is_dir():
         raise ShortcutError(f'Desktop directory not found: {target_dir}')
     name = _sanitize_name(record.get('name') or key)
     target = _safe_target(target_dir, name)
-    content = _desktop_content(record, launcher, icon)
+    content = _desktop_content(record, exec_target, icon)
     digest = hashlib.sha256(content.encode()).hexdigest()
 
     records = _load_records(state_home)

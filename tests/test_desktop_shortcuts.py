@@ -522,8 +522,10 @@ class NativeFlatpakShortcutTests(_IsolatedEnvMixin, unittest.TestCase):
             path = shortcuts.add_shortcut(record, desktop=self.desktop,
                                           state_home=self.state)
         field = self._exec_field(path)
-        self.assertIn('"my demo"', field,
-                      'an argument with a space must be quoted per the spec')
+        # shlex splits --command="my demo" into one argument containing a
+        # space, so the whole argument is quoted per the spec.
+        self.assertEqual(
+            field, '/usr/bin/flatpak run "--command=my demo" org.demo.App')
 
     def test_native_flatpak_refuses_a_foreign_binary(self):
         record = self._record('/usr/bin/evil run org.demo.App')

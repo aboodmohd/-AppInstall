@@ -266,18 +266,23 @@ Item {
                     visible: model.canUpdate
                     onTriggered: bridge.updateApp(model.key)
                 }
+                // Shortcut actions are gated independently: Add to Desktop
+                // needs a safely launchable target (a standalone launcher or
+                // a validated native Flatpak Exec), Remove Desktop Shortcut
+                // needs a managed shortcut to exist. Neither depends on icon
+                // availability or, by itself, on the standalone launcher.
                 MenuSeparator {
-                    visible: model.hasStandaloneLauncher
+                    visible: model.canAddShortcut || model.hasDesktopShortcut
                     contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border }
                 }
                 MenuItem {
                     text: qsTr("Add to Desktop")
-                    visible: model.hasStandaloneLauncher
+                    visible: model.canAddShortcut
                     onTriggered: bridge.addDesktopShortcut(model.key)
                 }
                 MenuItem {
                     text: qsTr("Remove Desktop Shortcut")
-                    visible: model.hasStandaloneLauncher
+                    visible: model.hasDesktopShortcut
                     onTriggered: bridge.removeDesktopShortcut(model.key)
                 }
                 MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border } }
