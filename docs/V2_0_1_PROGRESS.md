@@ -700,3 +700,93 @@ safeguard is preserved.
 
 No merge, tag, signing or publication performed; the branch stops at
 owner review.
+
+## AppImage generation-icon regression fix (v2.0.1, CachyOS KDE Wayland) — code-qualified, pending owner physical acceptance
+
+The owner's physical retest of `ed23c59` confirmed the Flatpak side
+(Stremio real icon, Add to Desktop, Remove Desktop Shortcut all PASS)
+and reported one regression: the three previously working AppImages
+(ArtCraft Launcher, Hayase, qBittorrent) displayed letter placeholders
+with "invalid icon", "Needs attention" and Review instead of Open,
+although they launch successfully. Fixed test-first on
+`v2.0.1-development`; RED `60b520b`, fix `2323a8c`. No live application
+records or personal data were modified; every reproduction used
+disposable HOME/XDG trees.
+
+1. **Root cause** — those AppImages were installed into the owner's
+   custom directory, so their recorded icons live in
+   `~/Applications/.appinstall-*/icon.{png,svg}` generation directories
+   named by the record's manifest (`~/.local/share/appinstall/<hash>.json`
+   → `generation`). `icon_resolver._allowed_targets()` trusted only the
+   static metadata roots, so the resolver rejected the icon,
+   `build_app_record` flagged `invalid icon`, the any-problem demotion
+   turned the record stale, and the card's `canLaunch`
+   (`canOpen && status === "installed"`) fell to Review.
+
+2. **Fix** — `icon_resolver.record_generation_roots()` resolves the
+   generation directories recorded by each application's own manifest:
+   the manifest must be an absolute, regular, non-symlink, user-owned JSON
+   file, and the generation an absolute, non-symlink, user-owned
+   `.appinstall-*` directory (mirroring
+   `launch_monitor._managed_generation`, plus the ownership check this
+   resolver requires); runtime `generation`/`generation_path` candidates
+   are accepted the same way. Custom install locations are trusted only
+   through that recorded chain — HOME and the install directory are never
+   trusted broadly, unrecorded custom directories, symlinked generation
+   roots or manifests, escaping icon symlinks, malformed bytes inside a
+   trusted generation, missing generation directories and pre-upgrade
+   stale generations are all rejected, and byte validation plus symlink
+   containment apply inside a trusted generation exactly as everywhere
+   else. `manager.build_app_record` passes the registry record to
+   `valid_icon_source`, and an `invalid icon` problem alone no longer
+   demotes an otherwise healthy record: it stays installed, keeps Open
+   and stays out of the attention group while the problem is listed;
+   genuine breakage still demotes as before. The Flatpak export-symlink
+   resolution and the shortcut work are unchanged. Verified read-only
+   against the live registry: all three owner AppImages resolve their
+   real generation icons and Stremio's Flatpak icon still resolves.
+
+3. **Tests** — 18 regressions (11 failing at RED, 7 containment guards):
+   resolver generation trust and rejection chains, record identity
+   validity and non-demotion, QML generation icon, broken-icon-keeps-Open,
+   a mixed AppImage+Flatpak+DEB library, and the shortcut keeping the
+   recorded generation icon. Full suite on the disk-backed TMPDIR
+   (`/var/tmp`, btrfs): **1348 tests OK (skipped=2) in 383 s**, up from
+   1330. Native `makepkg` on the owner's CachyOS host rebuilt
+   `abood-appinstall-2.0.1-1-any.pkg.tar.zst` (371 KB, sha256
+   `08db8ba7c8f210c78e950669bcebabf8f87cff6cec7962abbad699b2e651760c`)
+   cleanly; PKGBUILD b2sums refreshed via `updpkgsums` (exactly the two
+   edited sources changed) and the packaged copies were verified
+   byte-identical to the tree.
+
+4. **"AppInstall update recovery required" investigation** — read-only;
+   no trust protection was reset, bypassed or weakened. The recorded
+   trust floor (`~/.local/state/appinstall/trust-state.json`) is the
+   **signed release 2.0.0** (manifest_sha256 `74f91033…`, sequence 101)
+   with the security-era marker present, while the installed package is
+   **`abood-appinstall 2.0.1-1` — a locally built candidate**. No signed
+   release manifest for 2.0.1 exists anywhere (v2.0.1 has never been
+   published or signed) and no `native-update-pending` recovery evidence
+   is on the host, so `install.sh`'s `native-status` check
+   (`current['release'] == installed`) fails and emits
+   `APPINSTALL_UPDATE_ERROR=recovery-required` — exactly the protection
+   working as designed: an installed version differing from the signed
+   trust floor without signed recovery evidence must not silently
+   advance trust. **Answer: yes, the locally built 2.0.1 candidate
+   differs from the recorded signed release**, and this warning will
+   appear for every local candidate build (including this round's
+   `08db8ba7…`) until an official signed v2.0.1 exists. `--recover-trust`
+   cannot help either: there is no local signed evidence to reconcile
+   ("No local signed native recovery evidence is available"). Resolution
+   belongs to the owner's release process — install an officially signed
+   v2.0.1 through the trusted installer flow once published, or stay on
+   the signed v2.0.0 release.
+
+   **NOT TESTED:** physical KDE Wayland rendering of the restored
+   AppImage generation icons on the owner's hardware. The offscreen QML,
+   identity and read-only live-registry checks pass, but the physical
+   confirmation (real icons, Open restored, no "Needs attention" for the
+   three AppImages) remains pending owner review.
+
+No merge, tag, signing or publication performed; the branch stops at
+owner review.
