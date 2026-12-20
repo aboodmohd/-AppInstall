@@ -757,7 +757,10 @@ disposable HOME/XDG trees.
    `08db8ba7c8f210c78e950669bcebabf8f87cff6cec7962abbad699b2e651760c`)
    cleanly; PKGBUILD b2sums refreshed via `updpkgsums` (exactly the two
    edited sources changed) and the packaged copies were verified
-   byte-identical to the tree.
+   byte-identical to the tree. Hosted CI re-dispatched on
+   `v2.0.1-development` at `c4b141a` and **all seven runs green**:
+   arch-package lifecycle, tests, stable-readiness, installer-tests,
+   release-candidate (four formats), release-metadata and debian-package.
 
 4. **"AppInstall update recovery required" investigation** — read-only;
    no trust protection was reset, bypassed or weakened. The recorded
