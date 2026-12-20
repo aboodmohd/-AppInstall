@@ -469,11 +469,13 @@ def build_app_record(key, raw, source):
     icon_valid = None
     if icon and Path(icon).is_file() and Path(icon).suffix.lower() in ('.png', '.webp', '.svg', '.xpm'):
         try:
-            # The shared resolver validates the bytes and resolves Flatpak
-            # export symlinks inside the allowed roots, so a legitimate
-            # symlinked icon is not flagged while a genuinely broken one is.
+            # The shared resolver validates the bytes, resolves Flatpak
+            # export symlinks inside the allowed roots, and trusts the
+            # manifest-recorded AppImage generation directory of this very
+            # record — so a legitimate icon is not flagged while a genuinely
+            # broken one is.
             import icon_resolver as _resolver
-            icon_valid = _resolver.valid_icon_source(icon)
+            icon_valid = _resolver.valid_icon_source(icon, raw)
         except Exception:
             icon_valid = None
         if icon_valid is False:
@@ -517,7 +519,10 @@ def build_app_record(key, raw, source):
             status = STATUS_MISSING
         elif status == STATUS_NEEDS_REPAIR:
             status = STATUS_NEEDS_REPAIR
-        else:
+        elif any(problem != 'invalid icon' for problem in problems):
+            # Owner physical-test regression (ed23c59): an unusable icon
+            # alone never marks a healthy app broken — it keeps Open and
+            # stays out of the attention group while the problem is listed.
             status = STATUS_STALE
     elif status == STATUS_UNKNOWN:
         status = STATUS_INSTALLED
