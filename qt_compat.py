@@ -7,3 +7,11 @@ except ModuleNotFoundError as error:
         raise
     from PyQt6 import QtCore, QtGui, QtWidgets
     from PyQt6.QtCore import pyqtSignal as Signal, pyqtSlot as Slot
+
+
+def quick_widgets():
+    if QtCore.__name__.startswith("PySide6."):
+        from PySide6 import QtQuickWidgets
+    else:
+        from PyQt6 import QtQuickWidgets
+    return QtQuickWidgets

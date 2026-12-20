@@ -455,7 +455,8 @@ def _check_installed_payload(folder, launcher, state):
     pairs = [(folder / "appinstall", launcher)]
     pairs.extend((path, state / path.name) for path in folder.glob("*.py"))
     pairs.extend((path, state / path.relative_to(folder))
-                 for path in (folder / "manager_ui").rglob("*") if path.is_file())
+                 for directory in ("manager_ui", "install_ui")
+                 for path in (folder / directory).rglob("*") if path.is_file())
     deployment = state / "deployment.json"
     if deployment.is_file() and not deployment.is_symlink():
         try:

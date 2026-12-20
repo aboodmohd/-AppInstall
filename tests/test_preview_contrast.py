@@ -12,17 +12,23 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PreviewContrastTests(unittest.TestCase):
     def test_package_review_uses_readable_window_text(self):
-        source = (ROOT / "confirm.py").read_text(encoding="utf-8")
-        self.assertIn("subtitle.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("key.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("notice.setStyleSheet('color: palette(window-text);')", source)
+        source = (ROOT / "install_ui/EmberSplit.qml").read_text(encoding="utf-8")
+        self.assertIn('color: root.ink', source)
+        self.assertIn('textFormat: Text.PlainText', source)
+        self.assertIn('objectName: "securityNotice"', source)
         self.assertNotIn("color: palette(mid);", source)
 
     def test_container_review_and_status_use_readable_window_text(self):
         source = (ROOT / "container_ui.py").read_text(encoding="utf-8")
-        self.assertIn("self.subtitle.setStyleSheet('color: palette(window-text);')", source)
-        self.assertIn("self.stage_label.setStyleSheet('color: palette(window-text); font-weight: 600;')", source)
+        self.assertIn("containers are not security sandboxes", source)
+        self.assertIn("self.present('installing'", source)
         self.assertNotIn("color: palette(mid);", source)
+
+    def test_result_dialogs_use_readable_window_text(self):
+        source = (ROOT / "result_ui.py").read_text(encoding="utf-8")
+        self.assertIn("color: palette(window-text);", source)
+        self.assertNotIn("color: palette(mid);", source)
+        self.assertIn("class ProgressPanel", source)
 
 
 if __name__ == "__main__":

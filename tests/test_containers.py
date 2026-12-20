@@ -91,6 +91,8 @@ class ContainerTests(unittest.TestCase):
         def enter(_info, args, **kwargs):
             calls.append(args)
             if args[:1] == ['rpm'] and '-q' in args:
+                if any('dnf' in argv for argv in calls):
+                    return b'2.4.3-1\n'
                 raise RuntimeError('package opencode is not installed')
             if args[:1] == ['rpm'] and '-ql' in args:
                 return b'/usr/share/applications/ai.opencode.desktop\n'
@@ -268,8 +270,13 @@ class ContainerTests(unittest.TestCase):
                 return b'/tmp/appinstall-apt-sources.test'
             if args[0]=='cat' and args[1].endswith('debian.sources'):
                 return b'URIs: http://deb.debian.org/debian\n'
+            if args[:2] == ['dpkg-query', '-s'] and installed:
+                return b'Status: install ok installed\nVersion: 1.0\n'
+            if 'install' in args:
+                installed.append(True)
             if args[0]=='dpkg-query': return b'/usr/share/applications/example.desktop\n'
             return b''
+        installed = []
         with patch.object(engine,'enter',side_effect=enter), \
              patch.object(engine,'write_container_file'), \
              patch.object(engine,'export',return_value=[{'path':'example.desktop','sha256':'hash'}]):
@@ -285,6 +292,21 @@ class ContainerTests(unittest.TestCase):
     def test_changed_file(self):
         engine=self.engine(); info=self.inspect(deb()); Path(info['file']).write_bytes(b'changed')
         with self.assertRaisesRegex(RuntimeError,'changed'): engine.install(info,lambda _:None)
+
+    def test_replaced_after_container_confirmation(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        info['sha256'] = hashlib.sha256(b'pkg').hexdigest()
+        consumed = []
+        def enter(_info, args):
+            if 'dnf' in args:
+                Path(info['file']).write_bytes(b'other')
+                consumed.append(Path(args[-1]).read_bytes())
+            return b''
+        with patch.object(engine, 'enter', side_effect=enter), \
+             patch.object(engine, '_installed_version', side_effect=['', info['version']]):
+            engine.install(info, lambda _: None)
+        self.assertEqual(consumed, [b'pkg'])
     def test_uninstall_only_owned(self):
         engine=self.engine(); info=self.inspect(deb()); apps=self.root/'data/applications'; apps.mkdir(); owned=apps/'owned.desktop'; owned.write_bytes(b'owned')
         other=self.root/'other.desktop'; other.write_bytes(b'changed')
@@ -292,6 +314,27 @@ class ContainerTests(unittest.TestCase):
         engine.registry['deb:example']=dict(info,exports=[dict(path=str(owned),sha256=hashlib.sha256(b'owned').hexdigest()),dict(path=str(other),sha256='old-hash')])
         with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
         self.assertFalse(owned.exists()); self.assertTrue(other.exists()); self.assertFalse(engine.registry)
+    def test_uninstall_removes_the_managed_desktop_shortcut(self):
+        import desktop_shortcuts
+        engine=self.engine(); info=self.inspect(deb())
+        engine.registry['deb:example']=dict(info,exports=[])
+        launcher=self.root/'demo-launcher.sh'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o755)
+        record={'key':'deb:example','name':'Example','description':'d','icon':'','icon_name':'example','raw':{'standalone_launcher':str(launcher)}}
+        desktop=self.root/'Desktop'; desktop.mkdir()
+        shortcut=desktop_shortcuts.add_shortcut(record,desktop=desktop)
+        with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
+        self.assertFalse(shortcut.exists()); self.assertFalse(engine.registry)
+    def test_uninstall_keeps_a_customized_desktop_shortcut(self):
+        import desktop_shortcuts
+        engine=self.engine(); info=self.inspect(deb())
+        engine.registry['deb:example']=dict(info,exports=[])
+        launcher=self.root/'demo-launcher.sh'; launcher.write_text('#!/bin/sh\nexit 0\n'); launcher.chmod(0o755)
+        record={'key':'deb:example','name':'Example','description':'d','icon':'','icon_name':'example','raw':{'standalone_launcher':str(launcher)}}
+        desktop=self.root/'Desktop'; desktop.mkdir()
+        shortcut=desktop_shortcuts.add_shortcut(record,desktop=desktop)
+        shortcut.write_text('[Desktop Entry]\nName=Customized\n')
+        with patch.object(engine,'enter',return_value=b''): engine.uninstall('deb:example')
+        self.assertTrue(shortcut.exists())
     def test_interrupted_registry_recovery(self):
         engine=self.engine(); info=self.inspect(deb())
         engine.registry['deb:example']=dict(info,status='installing'); engine.save(); engine.close()

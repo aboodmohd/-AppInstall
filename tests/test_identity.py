@@ -42,6 +42,11 @@ class IdentityRecordTests(unittest.TestCase):
         self.desktop.write_text(
             '[Desktop Entry]\nType=Application\nName=Desktop Name\nExec=/bin/true\n'
             'Icon=themed-icon-name\nComment=A desktop comment\n')
+        # Icon validation trusts only files inside the allowed metadata
+        # roots; keep the record's icons inside the disposable data root.
+        self.env = patch.dict(os.environ, {'XDG_DATA_HOME': str(self.data)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
 
     def test_deb_identity_fields_from_record(self):
         raw = {'key': 'deb:demo', 'name': 'demo', 'format': 'deb', 'kind': 'deb',
@@ -80,6 +85,83 @@ class IdentityRecordTests(unittest.TestCase):
         record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
         self.assertTrue(record['icon_valid'])
         self.assertNotIn('invalid icon', record['problems'])
+
+    def test_symlink_icon_inside_the_data_root_is_not_flagged(self):
+        """Flatpak legitimately exports icons as symlinks. A link to a valid
+        icon inside the allowed data root must not raise the invalid-icon
+        problem; only the resolved target's bytes are validated."""
+        real = self.data / 'real-icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', real)
+        link = self.data / 'link-icon.png'
+        link.symlink_to(real)
+        raw = {'key': 'appimage:x', 'format': 'appimage', 'name': 'X',
+               'desktop': str(self.desktop), 'icon': str(link)}
+        record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
+        self.assertTrue(record['icon_valid'])
+        self.assertNotIn('invalid icon', record['problems'])
+
+    def test_appimage_generation_icon_is_valid_and_app_stays_installed(self):
+        """Owner physical-test regression (ed23c59): an AppImage installed
+        into a custom directory keeps its manifest-recorded generation icon
+        valid, and the record stays installed and healthy."""
+        generation = self.data.parent / 'Applications' / '.appinstall-idgen'
+        generation.mkdir(parents=True, mode=0o700)
+        icon = generation / 'icon.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', icon)
+        target = generation / 'app.AppImage'
+        target.write_bytes(b'payload')
+        manifest = self.data / 'idmanifest.json'
+        manifest.write_text(json.dumps({'generation': str(generation),
+                                        'target': str(target)}))
+        raw = {'key': 'appimage:gen', 'format': 'appimage', 'name': 'Gen',
+               'status': 'installed', 'icon': str(icon),
+               'manifest': str(manifest), 'target': str(target),
+               'desktop': str(self.desktop)}
+        record = manager.build_app_record('appimage:gen', raw, 'launch-monitor')
+        self.assertTrue(record['icon_valid'])
+        self.assertNotIn('invalid icon', record['problems'])
+        self.assertEqual(record['status'], 'installed')
+
+    def test_broken_icon_alone_never_marks_a_healthy_app_broken(self):
+        bad = self.data / 'bad-icon.png'
+        bad.write_bytes(b'\x89PNG not really an image')
+        target = self.data / 'healthy.AppImage'
+        target.write_bytes(b'payload')
+        raw = {'key': 'appimage:healthy', 'format': 'appimage',
+               'name': 'Healthy', 'status': 'installed', 'icon': str(bad),
+               'target': str(target), 'desktop': str(self.desktop)}
+        record = manager.build_app_record('appimage:healthy', raw,
+                                          'launch-monitor')
+        self.assertFalse(record['icon_valid'])
+        self.assertIn('invalid icon', record['problems'])
+        self.assertEqual(record['status'], 'installed',
+                         'an unusable icon alone never marks a healthy app '
+                         'broken (no stale/needs-attention demotion)')
+
+    def test_real_problems_still_demote_status(self):
+        target = self.data / 'real.AppImage'
+        target.write_bytes(b'payload')
+        raw = {'key': 'appimage:broke', 'format': 'appimage',
+               'name': 'Broke', 'status': 'installed', 'icon': '',
+               'target': str(target)}  # no desktop entry, no exports
+        record = manager.build_app_record('appimage:broke', raw,
+                                          'launch-monitor')
+        self.assertIn('launcher missing', record['problems'])
+        self.assertEqual(record['status'], manager.STATUS_STALE,
+                         'genuine breakage still demotes the record')
+
+    def test_symlink_icon_escaping_the_allowed_roots_is_flagged(self):
+        outside = tempfile.TemporaryDirectory(prefix='appinstall-outside-')
+        self.addCleanup(outside.cleanup)
+        foreign = Path(outside.name) / 'out.png'
+        shutil.copyfile(ROOT / 'appinstall-256.png', foreign)
+        link = self.data / 'escape-icon.png'
+        link.symlink_to(foreign)
+        raw = {'key': 'appimage:x', 'format': 'appimage', 'name': 'X',
+               'desktop': str(self.desktop), 'icon': str(link)}
+        record = manager.build_app_record('appimage:x', raw, 'launch-monitor')
+        self.assertFalse(record['icon_valid'])
+        self.assertIn('invalid icon', record['problems'])
 
     def test_flatpak_identity_fields(self):
         raw = {'key': 'flatpak:org.example.App', 'format': 'flatpak',

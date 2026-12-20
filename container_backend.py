@@ -2,6 +2,7 @@
 """Rootless Debian/Fedora package lifecycle for AppInstall. No host package writes."""
 import configparser
 import contextvars
+from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
@@ -25,6 +26,23 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 from package_meta import require_backend_tools
 
+
+class LauncherExportError(RuntimeError):
+    """The package is installed; only launcher integration failed."""
+
+
+@contextmanager
+def private_package(info):
+    # Keep the copy in the home tree shared with Distrobox, never host /tmp.
+    source = Path(info['file'])
+    with tempfile.TemporaryDirectory(dir=source.parent) as folder:
+        package = Path(folder) / ('package.' + info['kind'])
+        shutil.copyfile(source, package)
+        with package.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != info['sha256']:
+                raise RuntimeError('Package changed after preview. Select it again.')
+        yield str(package)
+
 SPECS = {'deb': ('debian-apps', 'docker.io/library/debian:13'),
          'rpm': ('fedora-apps', 'registry.fedoraproject.org/fedora:44')}
 ENV = dict(os.environ, DBX_CONTAINER_MANAGER='podman', LC_ALL='C')
@@ -37,6 +55,21 @@ PROGRESS = contextvars.ContextVar('appinstall_progress',default=None)
 
 def state_dir():
     return Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))/'appinstall/containers'
+
+
+def registry_record(key):
+    """Strictly read-only registry lookup for package-info display.
+
+    Never constructs an Engine: no operation lock, no pending-export resume,
+    no needs-repair marking. Returns the stored record dict, or None when
+    the key, the registry file, or the record shape cannot be read.
+    """
+    try:
+        registry = json.loads((state_dir()/'registry.json').read_text())
+    except (OSError, ValueError):
+        return None
+    record = registry.get(key) if isinstance(registry, dict) else None
+    return record if isinstance(record, dict) else None
 
 
 def command(args, **kwargs):
@@ -511,8 +544,10 @@ class Engine:
         return text
 
     def install(self, info, choose):
-        if hashlib.sha256(Path(info['file']).read_bytes()).hexdigest() != info['sha256']:
-            raise RuntimeError('Package changed after preview. Select it again.')
+        with private_package(info) as package:
+            return self._install_local(info, choose, package)
+
+    def _install_local(self, info, choose, package):
         key = self.key(info)
         previous = self.registry.get(key)
         self.registry[key] = dict(info,status='installing',exports=(previous or {}).get('exports',[]),icons=(previous or {}).get('icons',[]))
@@ -524,13 +559,15 @@ class Engine:
                     options, source_dir = self.apt_sources(info)
                     try:
                         self.apt(info, options, '--assume-yes', '--no-remove',
-                                 '--reinstall', 'install', info['file'])
+                                 '--reinstall', 'install', package)
                     finally:
                         self.enter(info, ['rm', '-rf', '--', source_dir])
                 else:
                     self.enter(info,['sudo','dnf','--assumeyes',
                                      'reinstall' if previous and previous.get('version') == info['version'] else 'install',
-                                     info['file']])
+                                     package])
+                if self._installed_version(info) != info['version']:
+                    raise RuntimeError('Could not verify the installed container package version.')
             if info['kind'] == 'deb':
                 files = self.enter(info,['dpkg-query','-L',info['name']]).decode().splitlines()
             else:
@@ -538,14 +575,22 @@ class Engine:
             info['installed_files'] = files
             entries = self.visible_entries(info, files)
             selected = choose(entries) if entries else None
-            exports = self.export(info,selected) if selected else []
-            self.registry[key] = dict(info,status='installed',desktop=selected,candidates=entries,exports=exports,launch_verified=False)
+            exports = self._export_installed(info, selected)
+            self.registry[key] = dict(info,status='installed',desktop=selected,candidates=entries,exports=exports,launch_verified=False, already_installed=already_installed)
             self.save()
             return self.registry[key]
         except BaseException:
             self.registry[key]['status'] = 'needs-repair'
             self.save()
             raise
+
+    def _export_installed(self, info, selected):
+        if not selected:
+            return []
+        try:
+            return self.export(info, selected)
+        except Exception as error:
+            raise LauncherExportError(str(error)) from error
 
     # ── Signed-distribution repository installs discovered by APT/DNF ──
     def _checked_repository_info(self, info):
@@ -608,7 +653,9 @@ class Engine:
                 files = self.enter(info, ["rpm", "-ql", info["name"]]).decode().splitlines()
             entries = self.visible_entries(info, files)
             selected = choose(entries) if entries else None
-            exports = self.export(info, selected) if selected else []
+            if self._installed_version(info) != info['version']:
+                raise RuntimeError('Could not verify the installed repository version.')
+            exports = self._export_installed(info, selected)
             record = dict(info, status="installed", desktop=selected, candidates=entries,
                           exports=exports, launch_verified=False)
             self.registry[key] = record
@@ -1018,6 +1065,8 @@ class Engine:
             del self.registry[key]; self.save()
             import launch_monitor
             launch_monitor.update_registry(key,None)
+            import desktop_shortcuts
+            desktop_shortcuts.remove_shortcut_on_uninstall(key)
         except BaseException:
             info['status']='needs-repair'; self.save(); raise
 

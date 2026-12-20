@@ -50,6 +50,36 @@ class QmlResourceDeploymentTests(unittest.TestCase):
     def state(self, *parts):
         return self.home / 'data' / 'appinstall' / Path(*parts)
 
+    def test_ember_deployed(self):
+        self.run_integration().check_returncode()
+        for name in ('EmberSplit.qml', 'Glow.qml', 'Action.qml'):
+            self.assertEqual(self.state('install_ui', name).read_bytes(),
+                             (ROOT / 'install_ui' / name).read_bytes())
+        env = dict(self.env, QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software')
+        env.pop('PYTHONPATH', None)
+        subprocess.run(['python3', str(self.state('ember_ui.py'))], env=env,
+                       cwd=self.home, check=True, timeout=15)
+
+    def test_missing_glow_atomic(self):
+        import shutil
+        shutil.copy(ROOT / 'integration.py', self.home)
+        result = subprocess.run(['python3', 'integration.py'], env=self.env,
+                                cwd=self.home, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('install_ui/Glow.qml', result.stderr)
+        self.assertFalse(self.state().exists())
+
+    def test_modified_scene_survives_uninstall(self):
+        self.run_integration().check_returncode()
+        for name in ('Glow.qml', 'local.txt'):
+            self.state('install_ui', name).write_text('mine')
+        result = self.run_integration('--uninstall')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Preserved modified', result.stderr)
+        self.assertFalse(self.state('install_ui', 'Action.qml').exists())
+        for name in ('Glow.qml', 'local.txt'):
+            self.assertEqual(self.state('install_ui', name).read_text(), 'mine')
+
     def test_integration_deploys_manager_qml_and_qml_files(self):
         """integration.py installs manager_qml.py plus manager_ui/ QML files."""
         result = self.run_integration()

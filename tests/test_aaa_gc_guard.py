@@ -25,3 +25,23 @@ class GcGuardTests(__import__('unittest').TestCase):
             with self.subTest(name=name):
                 self.assertIn(SANDBOX, Path(os.environ[name]).parents)
         self.assertNotIn('CONTAINER_HOST', os.environ)
+
+    def test_runtime_writes_are_confined_to_the_sandbox(self):
+        # Owner v2.0.1 finding 5: a live-registry contamination (a test
+        # fixture record with sha256 "abc") leaked into the real HOME before
+        # the disposable sandbox existed. This probe proves the isolation is
+        # effective at runtime, not just that the env vars point somewhere
+        # disposable: anything written through the standard roots must land
+        # inside the sandbox and never in the real user directories.
+        written = []
+        for name in ('XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME'):
+            probe = Path(os.environ[name]) / 'appinstall-isolation-probe'
+            probe.write_text('disposable')
+            written.append(probe)
+        try:
+            for probe in written:
+                self.assertIn(SANDBOX, probe.parents)
+                self.assertTrue(probe.is_file())
+        finally:
+            for probe in written:
+                probe.unlink(missing_ok=True)

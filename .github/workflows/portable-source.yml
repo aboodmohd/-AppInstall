@@ -42,14 +42,15 @@ jobs:
             debian)
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                bash python3 git tar gzip coreutils xdg-utils util-linux passwd gnupg gpgv
+                bash python3 git tar gzip coreutils xdg-utils util-linux passwd gnupg gpgv \
+                python3-pyqt6 python3-pyqt6.qtquick qml6-module-qtquick qml6-module-qtqml-workerscript qt6-qpa-plugins
               ;;
             fedora)
-              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils gnupg2
+              dnf -y install bash python3 git tar gzip coreutils xdg-utils util-linux shadow-utils gnupg2 python3-pyside6 qt6-qtdeclarative
               ;;
             arch)
               pacman -Syu --noconfirm
-              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg
+              pacman -S --needed --noconfirm bash python git tar gzip coreutils xdg-utils util-linux shadow gnupg pyside6 qt6-declarative
               ;;
             alpine)
               apk add --no-cache bash python3 git tar gzip coreutils xdg-utils util-linux shadow gnupg gpgv
@@ -97,6 +98,10 @@ jobs:
               test -x "$HOME/.local/bin/abood-appinstall"
               test "$("$HOME/.local/bin/abood-appinstall" --version)" = "appinstall '"$version"'"
               test -f "$HOME/.local/share/appinstall/manager_ui/main.qml"
+              test -f "$HOME/.local/share/appinstall/install_ui/EmberSplit.qml"
+              if [[ "${{ matrix.family }}" != alpine ]]; then
+                (cd "$HOME" && env -u PYTHONPATH python3 "$HOME/.local/share/appinstall/ember_ui.py")
+              fi
               test -f "$HOME/.local/share/appinstall/repository_catalog.py"
               test -f "$HOME/.local/share/appinstall/portable_update.py"
               python3 ../ci_portable_upgrade.py "$PWD"

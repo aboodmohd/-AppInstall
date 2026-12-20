@@ -85,6 +85,18 @@ def main():
 
     file = Path(sys.argv[1])
     kind, details = sys.argv[2:4]
+    if '--review-record' in sys.argv[4:]:
+        import install_engine as engine
+        with engine._staged_package_copy(file, expected_bytes=file.stat().st_size) as snapshot:
+            planned = engine.plan(snapshot)
+            info = planned['inspection']
+            if info['kind'] != kind or not planned['mutating_supported']:
+                raise ValueError('Review does not match a supported installation plan')
+            return _review(snapshot, kind, details, planned, file)
+    return _review(file, kind, details)
+
+
+def _review(file, kind, details, planned=None, original=None):
     probe = '--probe' in sys.argv[4:]
 
     local = meta.display_metadata(file, kind, meta.metadata_roots())
@@ -120,7 +132,12 @@ def main():
         'flatpakrepo': 'Add this software repository for your account.',
         'deb': 'Install this native Debian package on this distribution.',
         'rpm': 'Install this native RPM package on this distribution.'}.get(kind, '')
-    icon = ref['icon']
+    icon = ref['icon'] or ref.get('icon_name', '')
+    if planned:
+        info = planned['inspection']
+        ref = dict(ref, source=str(original), version=info.get('version'),
+                   architecture=info.get('architecture'), warnings=planned['warnings'])
+        details += '\n' + planned['explanation'] + '\nSHA-256: ' + info['sha256']
     roots = meta.metadata_roots()
 
     app = QApplication(sys.argv[:1])
@@ -136,152 +153,85 @@ def main():
         from qt_compat import QtCore
         QTimer = QtCore.QTimer
         def capture():
-            window.grab().save(capture_path)
-            QApplication.quit()
+            QApplication.exit(0 if window.grab().save(capture_path) else 2)
         QTimer.singleShot(350, capture)
         window.show()
-        app.exec()
-        return
+        sys.exit(app.exec())
 
-    sys.exit(0 if window.exec() == QDialog.DialogCode.Accepted else 1)
+    if window.exec() != QDialog.DialogCode.Accepted:
+        sys.exit(1)
+    if planned:
+        if engine_digest(file) != info['sha256'] or engine_digest(original) != info['sha256']:
+            raise ValueError('Package changed during review.')
+        print(json.dumps(dict(kind=kind, backend=planned['backend'], sha256=info['sha256'])))
+    sys.exit(0)
+
+
+def engine_digest(path):
+    import install_engine
+    return install_engine._size_and_hash(path)[1]
+
+
+FORMAT_LABELS = {'flatpakref': 'Flatpak application', 'flatpak': 'Flatpak bundle',
+                 'appimage': 'AppImage application', 'flatpakrepo': 'Software repository',
+                 'deb': 'Debian package', 'rpm': 'RPM package',
+                 'arch-package': 'Arch package', 'portable-archive': 'Portable archive'}
+SHORT_FORMATS = {'flatpakref': 'Flatpak ref', 'flatpak': 'Flatpak bundle',
+                 'appimage': 'AppImage', 'flatpakrepo': 'Repository',
+                 'deb': 'DEB', 'rpm': 'RPM',
+                 'arch-package': 'Arch', 'portable-archive': 'Portable'}
+
+
+def review_data(file, kind, ref, name, description, icon, details):
+    try:
+        size = meta.human_size(file.stat().st_size)
+    except OSError:
+        size = 'Unknown size'
+    warning = 'Only install applications from sources you trust.'
+    destination = 'This account'
+    if kind in ('deb', 'rpm'):
+        warning += (' DEB/RPM packages run their package scripts inside their matching '
+                    'container; containers are not security sandboxes.')
+        destination = 'Matching container'
+    elif kind == 'arch-package':
+        destination = 'System-wide'
+        warning += ' Administrator authorization required.'
+    facts = [('Format', SHORT_FORMATS.get(kind, kind)), ('Size', size),
+             ('Destination', destination)]
+    if kind == 'appimage':
+        facts.append(('Execution', appimage_strategy_text(file)))
+    if ref.get('architecture'):
+        facts.append(('Architecture', ref['architecture']))
+    repo = kind == 'flatpakrepo'
+    source = ref.get('source', str(file))
+    warning = '\n'.join([warning, *ref.get('warnings', [])])
+    return dict(name=name, description=description, source=source,
+                version=ref.get('version') or '', warning=warning,
+                headline=f'Add {name}?' if repo else f'Install {name}?',
+                facts=[dict(label=k, value=str(v)) for k, v in facts],
+                technical='\n'.join((name, source, str(details), description)),
+                primaryLabel='Add repository' if repo else 'Install',
+                actions=['diagnostics', 'cancel', 'install'])
 
 
 def review_window(file, kind, ref, name, description, icon, details):
-    """Build the package review dialog; returns it without showing it."""
-    from qt_compat import QtCore
-    Qt = QtCore.Qt
-    from qt_compat import QtGui
-    QIcon = QtGui.QIcon
-    from qt_compat import QtWidgets
-    QApplication = QtWidgets.QApplication
-    QDialog = QtWidgets.QDialog
-    QVBoxLayout = QtWidgets.QVBoxLayout
-    QHBoxLayout = QtWidgets.QHBoxLayout
-    QLabel = QtWidgets.QLabel
-    QPushButton = QtWidgets.QPushButton
-    QPlainTextEdit = QtWidgets.QPlainTextEdit
-    QFrame = QtWidgets.QFrame
-    QGridLayout = QtWidgets.QGridLayout
-    import ui_style
+    import subprocess
+    from ember_ui import EmberDialog
+    from result_ui import icon_pixmap_for
+    window = EmberDialog()
+    window.setObjectName('packageReviewDialog')
+    data = review_data(file, kind, ref, name, description, icon, details)
+    data['iconSource'] = window.artwork_url(icon_pixmap_for(name, icon or ref.get('appid', ''), 344))
+    window.present('review', data)
 
-    window = QDialog()
-    window.setWindowTitle('AppInstall')
-    window.setWindowIcon(QIcon.fromTheme('io.github.aboodmohd.AppInstall'))
-    window.setMinimumWidth(520)
-    window.setMaximumWidth(720)
-    window.setSizeGripEnabled(True)
-
-    layout = QVBoxLayout(window)
-    layout.setContentsMargins(26, 24, 26, 20)
-    layout.setSpacing(14)
-
-    header = QHBoxLayout()
-    header.setSpacing(16)
-    picture = QLabel()
-    image = QIcon(icon) if icon and Path(icon).is_file() else QIcon.fromTheme(icon or ref['appid'])
-    if image.isNull():
-        image = QIcon.fromTheme('package-x-generic')
-    picture.setPixmap(image.pixmap(88, 88))
-    picture.setFixedSize(92, 92)
-    picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    header.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
-    text = QVBoxLayout()
-    text.setSpacing(4)
-    title = QLabel(name)
-    title.setTextFormat(Qt.TextFormat.PlainText)
-    title.setWordWrap(True)
-    title.setStyleSheet('font-size: 20px; font-weight: 700;')
-    text.addWidget(title)
-    subtitle = QLabel({'flatpakref': 'Flatpak application', 'flatpak': 'Flatpak bundle',
-                       'appimage': 'AppImage application', 'flatpakrepo': 'Software repository',
-                       'deb': 'Debian package', 'rpm': 'RPM package'}.get(kind, kind))
-    subtitle.setTextFormat(Qt.TextFormat.PlainText)
-    subtitle.setStyleSheet('color: palette(window-text);')
-    text.addWidget(subtitle)
-    try: size_text = meta.human_size(file.stat().st_size)
-    except OSError: size_text = ''
-    facts = QGridLayout()
-    facts.setHorizontalSpacing(16)
-    facts.setVerticalSpacing(3)
-    facts.setContentsMargins(0, 4, 0, 0)
-    rows = [('Format', kind), ('Size', size_text or '—'),
-            ('Destination', 'System-wide — administrator required' if kind in ('deb', 'rpm') else 'Install for your account')]
-    if kind == 'appimage':
-        rows.append(('Execution', appimage_strategy_text(file)))
-    for row, (label, value) in enumerate(rows):
-        key = QLabel(label)
-        key.setStyleSheet('color: palette(window-text);')
-        facts.addWidget(key, row, 0)
-        entry = QLabel(value)
-        entry.setTextFormat(Qt.TextFormat.PlainText)
-        entry.setWordWrap(True)
-        facts.addWidget(entry, row, 1)
-    facts.setColumnStretch(1, 1)
-    text.addLayout(facts)
-    header.addLayout(text, 1)
-    layout.addLayout(header)
-
-    body = QLabel(description.strip())
-    body.setTextFormat(Qt.TextFormat.PlainText)
-    body.setWordWrap(True)
-    layout.addWidget(body)
-
-    notice = QLabel('Only install applications from sources you trust. DEB/RPM packages run '
-                    'their package scripts inside their matching container; containers are '
-                    'not security sandboxes.' if kind in ('deb', 'rpm') else
-                    'Only install applications from sources you trust.')
-    notice.setWordWrap(True)
-    notice.setStyleSheet('color: palette(window-text);')
-    layout.addWidget(notice)
-
-    line = QFrame(); line.setFrameShape(QFrame.Shape.HLine)
-    layout.addWidget(line)
-
-    toggle = QPushButton('Show details')
-    toggle.setFlat(True)
-    toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-    layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
-    extra = QPlainTextEdit()
-    extra.setReadOnly(True)
-    extra.setPlainText(str(file)+'\n'+details)
-    extra.setFont(QApplication.font('QPlainTextEdit'))
-    extra.setMaximumHeight(140)
-    extra.hide()
-    layout.addWidget(extra)
-
-    def expand():
-        extra.setVisible(not extra.isVisible())
-        toggle.setText('Hide details' if extra.isVisible() else 'Show details')
-        window.adjustSize()
-    toggle.clicked.connect(expand)
-
-    buttons = QHBoxLayout()
-    buttons.setSpacing(10)
-    diagnostics = QPushButton('Application Diagnostics')
-    def show_diagnostics():
-        import subprocess
-        subprocess.Popen([sys.executable, str(Path(__file__).with_name('diagnostics_ui.py'))],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-    diagnostics.clicked.connect(show_diagnostics)
-    buttons.addWidget(diagnostics)
-    buttons.addStretch(1)
-    cancel = QPushButton('&Cancel')
-    cancel.setObjectName('ghost')
-    cancel.clicked.connect(window.reject)
-    buttons.addWidget(cancel)
-    install = QPushButton('Add repo&sitory' if kind == 'flatpakrepo' else '&Install')
-    install.setObjectName('primary')
-    install.setDefault(True)
-    install.clicked.connect(window.accept)
-    buttons.addWidget(install)
-    layout.addLayout(buttons)
-    window.setStyleSheet(window.styleSheet() + ui_style.primary_button_stylesheet(install))
-
-    window.adjustSize()
-    window.setStyleSheet(window.styleSheet()
-                         + ui_style.primary_button_stylesheet(window)
-                         + ui_style.ghost_button_stylesheet(window))
+    def handle(action):
+        if action == 'install':
+            window.accept()
+        elif action == 'cancel':
+            window.reject()
+        elif action == 'diagnostics':
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name('diagnostics_ui.py'))])
+    window.requested.connect(handle)
     return window
 
 

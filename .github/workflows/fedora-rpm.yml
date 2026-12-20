@@ -101,6 +101,7 @@ jobs:
           runuser -u appbuild -- env QT_QPA_PLATFORM=offscreen \
             APPINSTALL_DISABLE_UPDATE_TIMER=1 \
             python3 /usr/lib/abood-appinstall/manager_qml.py --smoke
+          (cd /tmp && runuser -u appbuild -- env -u PYTHONPATH QT_QPA_PLATFORM=offscreen python3 /usr/lib/abood-appinstall/ember_ui.py)
           rpm -V abood-appinstall
           dnf -y remove --no-autoremove abood-appinstall
           if rpm -q abood-appinstall; then exit 1; fi

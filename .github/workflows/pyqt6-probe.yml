@@ -44,3 +44,4 @@ jobs:
           print('PASS qt_compat selected PyQt6:', qt_compat.QtCore.__name__)
           PY
           python3 manager_qml.py --smoke
+          python3 ember_ui.py

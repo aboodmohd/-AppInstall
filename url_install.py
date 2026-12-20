@@ -932,8 +932,11 @@ def run_cli(argv):
         remove_download_dir(result.path)
         return 2
     try:
-        rc = subprocess.run([str(appinstall), "--yes", str(result.path)],
-                            capture_output=True, text=True)
+        from install_engine import _staged_package_copy
+        approved = assume_yes or kind in ("appimage", "flatpak", "flatpakref", "flatpakrepo")
+        with _staged_package_copy(result.path, result.sha256, result.size) as staged:
+            rc = subprocess.run([str(appinstall), *(["--yes"] if approved else []), str(staged)],
+                                capture_output=True, text=True, env=dict(os.environ, APPINSTALL_BATCH="1"))
     except Exception as error:  # noqa: BLE001
         print("Installation could not start: " + str(error), file=sys.stderr)
         remove_download_dir(result.path)

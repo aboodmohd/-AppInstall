@@ -247,7 +247,95 @@ def uninstall(key, cleanup=()):
         _remove_cleanup(spec, cleanup, key)
     else:raise RuntimeError('Uninstall is not supported for this entry.')
     monitor.update_registry(key,None)
-    return 'Application removed. Personal application data and diagnostic history were kept.'
+    import desktop_shortcuts
+    note = desktop_shortcuts.remove_shortcut_on_uninstall(key)
+    return ('Application removed. Personal application data and diagnostic history were kept.' + note)
+
+
+def forget_record(key):
+    """Forget a confirmed stale record without touching any application data.
+
+    Owner physical-test finding (v2.0.1): Flatpaks removed outside
+    AppInstall keep their managed record forever, because records are only
+    cleared by a successful AppInstall uninstall — and uninstalling an
+    absent Flatpak fails, so the record is stuck. This explicit, record-only
+    path removes the registry entry, the unchanged managed launcher, the
+    install manifest and the managed desktop shortcut — never personal
+    application data, and only after the payload's absence is confirmed:
+
+    - Flatpak: the inventory must say the app is gone. An unsuccessful or
+      indeterminate query refuses.
+    - AppImage/portable: every recorded payload path must be gone. A live
+      payload refuses (use Uninstall instead).
+    - Container (deb/rpm) records always refuse: their status cannot be
+      confirmed without engine inspection, which must stay out of this path.
+
+    An edited desktop launcher also refuses, leaving record and launcher
+    untouched for review.
+    """
+    spec = monitor.registry()[key]
+    fmt = spec['format']
+    if fmt in ('deb', 'rpm'):
+        raise RuntimeError(
+            'Container application records cannot be forgotten automatically; '
+            'their install status can only be confirmed through the container engine.')
+    if fmt == 'flatpak':
+        import manager
+        appid = spec.get('appid')
+        if not appid:
+            raise RuntimeError(
+                'This Flatpak record has no application id; it cannot be confirmed absent.')
+        installed = manager._flatpak_installed(appid)
+        if installed is not False:
+            raise RuntimeError(
+                'The Flatpak installation could not be confirmed absent, so the record was kept.')
+    elif fmt == 'appimage':
+        manifest_path = spec.get('manifest') or ''
+        info = {}
+        if manifest_path and Path(manifest_path).is_file():
+            try:
+                info = json.loads(Path(manifest_path).read_text())
+            except (OSError, ValueError):
+                info = {}
+        runtime = spec.get('runtime') or {}
+        target = info.get('target') or runtime.get('target') or ''
+        generation = info.get('generation') or runtime.get('generation') or ''
+        if not (target or generation):
+            raise RuntimeError(
+                'This AppImage record has no payload path; it cannot be confirmed absent.')
+        if target and Path(target).is_file():
+            raise RuntimeError(
+                'The AppImage payload still exists; use Uninstall instead of forgetting the record.')
+    elif fmt == 'portable-archive':
+        generation_raw = spec.get('generation') or ''
+        target_raw = spec.get('target') or ''
+        if not (generation_raw or target_raw):
+            raise RuntimeError(
+                'This portable record has no payload path; it cannot be confirmed absent.')
+        if generation_raw and Path(generation_raw).is_dir():
+            raise RuntimeError(
+                'The portable application directory still exists; use Uninstall instead of forgetting the record.')
+        if target_raw and Path(target_raw).is_file():
+            raise RuntimeError(
+                'The portable application executable still exists; use Uninstall instead of forgetting the record.')
+    else:
+        raise RuntimeError('Forget Record is not supported for this entry.')
+    # Absence confirmed. Record-only removal; personal application data is
+    # never touched. An edited launcher aborts before anything is mutated.
+    if Path(spec.get('desktop', '')).is_file() and not remove_owned_launcher(spec):
+        raise RuntimeError(
+            'The desktop launcher was edited; it was kept and the record was left in place for review.')
+    if fmt == 'appimage':
+        manifest_path = spec.get('manifest') or ''
+        if manifest_path:
+            try:
+                Path(manifest_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+    monitor.update_registry(key, None)
+    import desktop_shortcuts
+    note = desktop_shortcuts.remove_shortcut_on_uninstall(key)
+    return ('Stale record removed. Personal application data was kept.' + note)
 
 
 def _remove_cleanup(spec, cleanup, key):

@@ -1,7 +1,7 @@
 """Shared visual theme for AppInstall dialogs. Follows the system palette."""
 import os
 
-from qt_compat import QtGui
+from qt_compat import QtCore, QtGui
 import settings
 QColor = QtGui.QColor
 QPalette = QtGui.QPalette
@@ -141,6 +141,136 @@ def ghost_button_stylesheet(widget):
     QPushButton#ghost:hover { border-color: palette(highlight); }
     QPlainTextEdit#hidden-logs { font-family: monospace; }
     """
+
+
+# ── v2.0.1 design system (M3) ─────────────────────────────────────────────
+# Shared building blocks for the redesigned install dialogs: surface cards,
+# metadata chips, security warning banners and section labels. Everything
+# derives from the live palette, so the native system accent (never a fixed
+# purple) drives highlights and the light/dark variants stay consistent.
+
+def _palette_rgb(widget):
+    palette = widget.palette()
+    return (palette.color(QPalette.ColorRole.Window),
+            palette.color(QPalette.ColorRole.Text),
+            accent(widget))
+
+
+def _luminance(color):
+    return 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+
+
+def card_stylesheet(widget):
+    """Soft raised surface for grouped information blocks."""
+    window, _text, _accent = _palette_rgb(widget)
+    border = window.darker(115) if _luminance(window) > 128 else window.lighter(125)
+    return f"""
+    QFrame#detailCard, QFrame#resultCard {{
+        background-color: palette(base);
+        border: 1px solid {border.name()};
+        border-radius: 12px;
+    }}
+    """
+
+
+def chip_stylesheet(widget):
+    """Small rounded metadata pill (format, size)."""
+    _window, _text, highlight = _palette_rgb(widget)
+    return f"""
+    QLabel#chip {{
+        background-color: palette(alternate-base);
+        border: 1px solid palette(mid);
+        border-radius: 10px;
+        padding: 3px 10px;
+        font-size: 11pt;
+        color: palette(window-text);
+    }}
+    """
+
+
+def warning_banner_stylesheet(widget):
+    """Clearly visible security warning, amber in both themes (never purple).
+
+    The banner keeps palette(window-text) for its body text so the KDE dark
+    contrast regression (palette(mid) invisibility) stays fixed.
+    """
+    window, _text, _accent = _palette_rgb(widget)
+    light = _luminance(window) > 128
+    if light:
+        background = '#fdf3d7'
+        border = '#e6c66a'
+        icon = '#8a6d1a'
+    else:
+        background = '#3a3220'
+        border = '#7a6a33'
+        icon = '#e8c56a'
+    return f"""
+    QFrame#warningBanner {{
+        background-color: {background};
+        border: 1px solid {border};
+        border-left: 4px solid {icon};
+        border-radius: 10px;
+    }}
+    QFrame#warningBanner QLabel {{
+        background: transparent;
+        border: none;
+        color: palette(window-text);
+    }}
+    """
+
+
+def section_label_stylesheet(widget):
+    """Small uppercase section heading used inside cards."""
+    return """
+    QLabel#sectionLabel {
+        font-size: 10pt;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        color: palette(window-text);
+    }
+    """
+
+
+def detail_toggle_stylesheet(widget):
+    """Flat collapsible-details toggle."""
+    return """
+    QToolButton#detailToggle {
+        border: none;
+        background: transparent;
+        text-align: left;
+        padding: 4px 2px;
+        color: palette(window-text);
+        font-weight: 600;
+    }
+    QToolButton#detailToggle:hover { color: palette(highlight); }
+    """
+
+
+def design_stylesheet(widget):
+    """Combined stylesheet for the redesigned dialogs."""
+    return (card_stylesheet(widget) + chip_stylesheet(widget) +
+            warning_banner_stylesheet(widget) + section_label_stylesheet(widget) +
+            detail_toggle_stylesheet(widget))
+
+
+def letter_tile_pixmap(name, size=96):
+    """Deterministic fallback icon tile when no real icon is available."""
+    pixmap = QtGui.QPixmap(size, size)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+    painter.setBrush(QColor('#3d7ea6'))
+    painter.drawRoundedRect(0, 0, size, size, size * 0.22, size * 0.22)
+    painter.setPen(QColor('#ffffff'))
+    font = painter.font()
+    font.setPixelSize(int(size * 0.5))
+    font.setBold(True)
+    painter.setFont(font)
+    painter.drawText(pixmap.rect(), QtCore.Qt.AlignmentFlag.AlignCenter,
+                     (name or '?')[:1].upper())
+    painter.end()
+    return pixmap
 
 
 def choose_package(parent):

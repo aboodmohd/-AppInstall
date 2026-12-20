@@ -266,10 +266,36 @@ Item {
                     visible: model.canUpdate
                     onTriggered: bridge.updateApp(model.key)
                 }
+                // Shortcut actions are gated independently: Add to Desktop
+                // needs a safely launchable target (a standalone launcher or
+                // a validated native Flatpak Exec), Remove Desktop Shortcut
+                // needs a managed shortcut to exist. Neither depends on icon
+                // availability or, by itself, on the standalone launcher.
+                MenuSeparator {
+                    visible: model.canAddShortcut || model.hasDesktopShortcut
+                    contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border }
+                }
+                MenuItem {
+                    text: qsTr("Add to Desktop")
+                    visible: model.canAddShortcut
+                    onTriggered: bridge.addDesktopShortcut(model.key)
+                }
+                MenuItem {
+                    text: qsTr("Remove Desktop Shortcut")
+                    visible: model.hasDesktopShortcut
+                    onTriggered: bridge.removeDesktopShortcut(model.key)
+                }
                 MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border } }
                 MenuItem {
                     text: qsTr("Uninstall")
                     onTriggered: bridge.uninstallApp(model.key)
+                }
+                MenuItem {
+                    // Owner physical-test finding (v2.0.1): shown only for
+                    // confirmed stale entries; removes the record only.
+                    text: qsTr("Forget Record")
+                    visible: model.canForget
+                    onTriggered: bridge.forgetRecord(model.key)
                 }
                 MenuSeparator { contentItem: Rectangle { implicitHeight: 1; color: Theme.colors.border } }
                 MenuItem {

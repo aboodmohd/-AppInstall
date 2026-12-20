@@ -1,4 +1,12 @@
-"""Shared installation result windows: success, failure and focused reviews."""
+"""Shared installation result windows: success, failure and progress.
+
+v2.0.1 redesign (M4): the same design system as the confirmation dialogs —
+large icon and name, grouped cards, clearly visible status banners,
+collapsible technical details, one primary action. Success is only ever
+shown by callers after installation verification, and progress is either
+real (measurable fractions) or honestly indeterminate.
+"""
+from functools import lru_cache
 from pathlib import Path
 import sys
 
@@ -6,6 +14,7 @@ from qt_compat import QtCore
 Qt = QtCore.Qt
 QTimer = QtCore.QTimer
 from qt_compat import QtGui
+QColor = QtGui.QColor
 QIcon = QtGui.QIcon
 from qt_compat import QtWidgets
 QApplication = QtWidgets.QApplication
@@ -14,9 +23,30 @@ QVBoxLayout = QtWidgets.QVBoxLayout
 QHBoxLayout = QtWidgets.QHBoxLayout
 QLabel = QtWidgets.QLabel
 QPushButton = QtWidgets.QPushButton
+QToolButton = QtWidgets.QToolButton
 QPlainTextEdit = QtWidgets.QPlainTextEdit
 QFrame = QtWidgets.QFrame
+QProgressBar = QtWidgets.QProgressBar
+QWidget = QtWidgets.QWidget
 import ui_style
+from ember_ui import EmberDialog
+
+
+@lru_cache(maxsize=8)
+def icon_pixmap_for(name='', icon='', size=80):
+    """Real icon file/themed icon when available, else a letter tile."""
+    if icon and Path(icon).is_file() and not Path(icon).is_symlink():
+        image = QIcon(icon)
+        if not image.isNull():
+            return image.pixmap(size, size)
+    elif icon:
+        image = QIcon.fromTheme(icon)
+        if not image.isNull():
+            return image.pixmap(size, size)
+    themed = QIcon.fromTheme(name.casefold().replace(' ', '-')) if name else QIcon()
+    if not themed.isNull():
+        return themed.pixmap(size, size)
+    return ui_style.letter_tile_pixmap(name or '?', size)
 
 
 def icon_for(_name='', icon_name=''):
@@ -26,132 +56,125 @@ def icon_for(_name='', icon_name=''):
     return image
 
 
-class SuccessDialog(QDialog):
-    def __init__(self, name, description='', open_action=None, parent=None):
+class SuccessDialog(EmberDialog):
+    def __init__(self, name, description='', open_action=None, parent=None, icon=''):
         super().__init__(parent)
         self.setWindowTitle('AppInstall — Installation Complete')
-        self.setWindowIcon(QIcon.fromTheme('io.github.aboodmohd.AppInstall'))
-        self.setMinimumWidth(420)
-        self.setModal(True)
         self._open_action = open_action
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 24, 26, 20)
-        layout.setSpacing(14)
-        header = QHBoxLayout()
-        header.setSpacing(16)
-        picture = QLabel()
-        picture.setPixmap(icon_for(name, icon_name=name.casefold().replace(' ', '-')).pixmap(80, 80))
-        picture.setFixedSize(84, 84)
-        picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
-        text = QVBoxLayout()
-        text.setSpacing(4)
-        banner = QLabel('Installation Complete')
-        banner.setTextFormat(Qt.TextFormat.PlainText)
-        banner.setStyleSheet('font-size: 19px; font-weight: 700;')
-        text.addWidget(banner)
-        who = QLabel(name)
-        who.setTextFormat(Qt.TextFormat.PlainText)
-        who.setWordWrap(True)
-        font = who.font(); font.setPointSizeF(font.pointSizeF()*1.05); who.setFont(font)
-        text.addWidget(who)
-        if description:
-            note = QLabel(description)
-            note.setWordWrap(True)
-            note.setStyleSheet('color: palette(mid);')
-            text.addWidget(note)
-        header.addLayout(text, 1)
-        layout.addLayout(header)
-        line = QFrame(); line.setFrameShape(QFrame.Shape.HLine); layout.addWidget(line)
-        buttons = QHBoxLayout(); buttons.setSpacing(10)
-        buttons.addStretch(1)
-        done = QPushButton('&Done')
-        done.setObjectName('ghost')
-        if open_action:
-            open_button = QPushButton('&Open Application')
-            open_button.setObjectName('primary')
-            open_button.setDefault(True)
-            open_button.clicked.connect(self._open_selected)
-            buttons.addWidget(open_button)
-        done.clicked.connect(self._done_selected)
-        buttons.addWidget(done)
-        layout.addLayout(buttons)
-        self.setStyleSheet(ui_style.primary_button_stylesheet(self) + ui_style.ghost_button_stylesheet(self))
+        self.present('success', dict(name=name, description=description,
+            headline=name + ' is ready.', iconSource=self.artwork_url(icon_pixmap_for(name, icon, 344)),
+            actions=['done', 'open'] if open_action else ['done'],
+            primaryLabel='Open Application' if open_action else '', primaryAction='open'))
+        self.requested.connect(self._select)
 
-    def _done_selected(self):
-        # Release an unused application launch callback before Qt teardown.
+    def _select(self, action):
+        callback = self._open_action
         self._open_action = None
         self.accept()
-
-    def _open_selected(self):
-        # Do not connect a Python lambda capturing other UI objects to the
-        # QPushButton: Qt may retain it until interpreter shutdown.
-        action = self._open_action
-        self._open_action = None
-        self.accept()
-        if action:
-            action()
+        if action == 'open' and callback:
+            callback()
 
 
-class FailureDialog(QDialog):
-    """Install/repair failure review. Retry is only enabled when the caller proved it safe."""
-    def __init__(self, name, category, explanation='', technical='', logs='', retry=None, parent=None, headline=None):
+class FailureDialog(EmberDialog):
+    def __init__(self, name, category, explanation='', technical='', logs='', retry=None,
+                 parent=None, headline=None, icon=''):
         super().__init__(parent)
         self.setWindowTitle('AppInstall — Could not finish')
-        self.setWindowIcon(QIcon.fromTheme('io.github.aboodmohd.AppInstall'))
-        self.resize(560, 460)
-        self.setModal(True)
-        self.details = (name+'\n'+category+'\n'+explanation+'\n'+technical).strip()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(26, 24, 26, 20)
+        self.details = '\n'.join((name, category, explanation, technical)).strip()
+        self._retry = retry
+        self._logs = logs
+        self.present('failure', dict(name=name, category=category,
+            headline=headline or name + ' could not be installed',
+            description=explanation or 'Review the technical details before trying again.',
+            technical=technical or logs, iconSource=self.artwork_url(icon_pixmap_for(name, icon, 344)),
+            actions=['copy', 'close'] + (['logs'] if logs else []) + (['retry'] if retry else []),
+            primaryLabel='Retry' if retry else '', primaryAction='retry'))
+        self.requested.connect(self._select)
+
+    def _select(self, action):
+        if action == 'copy':
+            QApplication.clipboard().setText(self.details)
+        elif action == 'logs':
+            self.scene.setProperty('modelData', dict(name='Logs', technical=self._logs,
+                transaction=True, actions=['copy', 'close']))
+        elif action == 'retry' and self._retry:
+            retry = self._retry
+            self._retry = None
+            self.accept()
+            retry()
+        elif action == 'close':
+            self.reject()
+
+
+class ProgressPanel(QWidget):
+    """Stage label + honest progress bar for long-running installs.
+
+    `set_fraction(None)` shows a busy (indeterminate) bar — percentages
+    are never faked. The cancel button only appears when a real cancel
+    callback is provided.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel_callback = None
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        title = QLabel(headline if headline is not None else name+' could not be installed')
-        title.setObjectName('failure-headline')
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        title.setWordWrap(True)
-        title.setStyleSheet('font-size: 18px; font-weight: 700;')
-        layout.addWidget(title)
-        kind = QLabel('Problem type: '+category)
-        kind.setTextFormat(Qt.TextFormat.PlainText)
-        kind.setObjectName('failure-category')
-        kind.setStyleSheet('color: palette(window-text);')
-        layout.addWidget(kind)
-        body = QPlainTextEdit()
-        body.setReadOnly(True)
-        body.setPlainText((explanation+'\n\n'+technical).strip())
-        body.setMaximumHeight(150)
-        layout.addWidget(body)
-        buttons = QHBoxLayout(); buttons.setSpacing(10)
-        if logs:
-            view = QPushButton('View &Logs')
-            def show_logs():
-                window = QDialog(self)
-                window.setWindowTitle('AppInstall — Logs')
-                window.resize(700, 480)
-                text = QPlainTextEdit(); text.setReadOnly(True); text.setPlainText(logs)
-                rows = QVBoxLayout(window)
-                rows.addWidget(text)
-                close = QPushButton('Close'); close.clicked.connect(window.accept); rows.addWidget(close)
-                window.show()
-            view.clicked.connect(show_logs)
-            buttons.addWidget(view)
-        copy = QPushButton('&Copy Details')
-        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.details))
-        buttons.addWidget(copy)
-        if retry is not None:
-            again = QPushButton('&Retry')
-            again.clicked.connect(lambda: (self.accept(), retry()))
-            buttons.addWidget(again)
-        buttons.addStretch(1)
-        close = QPushButton('&Close')
-        close.setObjectName('ghost')
-        close.setDefault(True)
-        close.clicked.connect(self.reject)
-        buttons.addWidget(close)
-        layout.addLayout(buttons)
-        self.setStyleSheet(ui_style.primary_button_stylesheet(self) + ui_style.ghost_button_stylesheet(self))
+        self.stage_label = QLabel('')
+        self.stage_label.setObjectName('progressStage')
+        self.stage_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.stage_label.setStyleSheet(
+            'color: palette(window-text); font-weight: 600;')
+        self.stage_label.setAccessibleName('Installation stage')
+        layout.addWidget(self.stage_label, 1)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 0)
+        self.bar.setFixedWidth(220)
+        self.bar.hide()
+        layout.addWidget(self.bar, 0)
+        self.cancel_button = QPushButton('&Cancel')
+        self.cancel_button.setObjectName('ghost')
+        self.cancel_button.setAccessibleName('Cancel installation')
+        self.cancel_button.hide()
+        self.cancel_button.clicked.connect(self._cancel_clicked)
+        layout.addWidget(self.cancel_button, 0)
+
+    def set_cancel_callback(self, callback):
+        self._cancel_callback = callback
+        self.cancel_button.setVisible(callback is not None)
+
+    def _cancel_clicked(self):
+        if self._cancel_callback is not None:
+            self._cancel_callback()
+
+    def start(self, stage, fraction=None):
+        self.stage_label.setText(stage or '')
+        if fraction is None:
+            self.bar.setRange(0, 0)
+        else:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(max(0, min(100, round(float(fraction) * 100))))
+        self.bar.show()
+
+    def set_fraction(self, fraction):
+        if not self.bar.isVisible():
+            self.bar.show()
+        if fraction is None:
+            self.bar.setRange(0, 0)
+        else:
+            if self.bar.maximum() == 0:
+                self.bar.setRange(0, 100)
+            self.bar.setValue(max(0, min(100, round(float(fraction) * 100))))
+
+    def set_stage(self, stage):
+        self.stage_label.setText(stage or '')
+
+    def stop(self):
+        self.bar.hide()
+        self.stage_label.setText('')
 
 
-def show_success_blocking(name, description='', open_action=None):
-    window = SuccessDialog(name, description, open_action)
+def show_success_blocking(name, description='', open_action=None, icon=''):
+    window = SuccessDialog(name, description, open_action, icon=icon)
     window.exec()

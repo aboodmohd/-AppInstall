@@ -169,6 +169,10 @@ class AppModel(QtCore.QAbstractListModel):
     LastLaunchRole = QtCore.Qt.ItemDataRole.UserRole + 19
     DescriptionRole = QtCore.Qt.ItemDataRole.UserRole + 20
     LibrarySectionRole = QtCore.Qt.ItemDataRole.UserRole + 21
+    HasStandaloneLauncherRole = QtCore.Qt.ItemDataRole.UserRole + 22
+    CanForgetRole = QtCore.Qt.ItemDataRole.UserRole + 23
+    CanAddShortcutRole = QtCore.Qt.ItemDataRole.UserRole + 24
+    HasDesktopShortcutRole = QtCore.Qt.ItemDataRole.UserRole + 25
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -215,6 +219,10 @@ class AppModel(QtCore.QAbstractListModel):
             self.LastLaunchRole: b'lastLaunch',
             self.DescriptionRole: b'description',
             self.LibrarySectionRole: b'librarySection',
+            self.HasStandaloneLauncherRole: b'hasStandaloneLauncher',
+            self.CanForgetRole: b'canForget',
+            self.CanAddShortcutRole: b'canAddShortcut',
+            self.HasDesktopShortcutRole: b'hasDesktopShortcut',
         }
 
     def rowCount(self, parent=QtCore.QModelIndex()):
@@ -250,16 +258,16 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.PinnedRole:
             return pinned
         if role == self.IconUrlRole:
-            icon_path = app.get('icon') or ''
+            # The shared resolver validates the bytes, resolves Flatpak
+            # export symlinks to their real target and searches icon themes,
+            # so a real icon is published whenever one genuinely exists.
+            # Unresolvable icons stay empty and the QML letter-avatar
+            # fallback is used instead.
+            import icon_resolver
+            icon_path = icon_resolver.resolve_icon(app)
             if not icon_path:
                 return ''
-            # Only use absolute file paths that exist on disk. Theme icon
-            # names (e.g. "com.stremio.Stremio") are not file URLs -- leave
-            # them empty so the QML letter-avatar fallback is used instead.
-            p = Path(icon_path)
-            if p.is_absolute() and p.is_file():
-                return 'file://' + str(p)
-            return ''
+            return 'file://' + icon_path
         if role == self.InitialRole:
             name = app['name'] or '?'
             return name[0].upper()
@@ -280,6 +288,20 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.LibrarySectionRole:
             return ('attention' if app['key'] in self._attention_keys else 'installed') \
                 if self._group_library and self._status is None else ''
+        if role == self.HasStandaloneLauncherRole:
+            raw = app.get('raw') or {}
+            launcher = raw.get('standalone_launcher') or ''
+            return bool(launcher) and Path(launcher).is_file()
+        if role == self.CanAddShortcutRole:
+            # Eligibility is a safely launchable target (standalone launcher
+            # or a validated native Flatpak Exec), never icon availability.
+            import desktop_shortcuts
+            return desktop_shortcuts.can_add_shortcut(app)
+        if role == self.HasDesktopShortcutRole:
+            import desktop_shortcuts
+            return desktop_shortcuts.has_shortcut(app['key'])
+        if role == self.CanForgetRole:
+            return manager.can_forget(app)
         return None
 
     def app_record(self, key):
@@ -2196,6 +2218,33 @@ class Bridge(QtCore.QObject):
                     None, 'Uninstall failed', refresh=True)
 
     @QtCore.Slot(str)
+    def forgetRecord(self, key):
+        """Explicitly forget a confirmed stale record (record-only removal).
+
+        Owner physical-test finding (v2.0.1): applications removed outside
+        AppInstall (e.g. a Flatpak uninstalled via the software center)
+        stayed registered forever. The backend refuses anything that is not
+        a confirmed stale entry; personal application data is never touched.
+        """
+        app = self._model.app_record(key)
+        if not manager.can_forget(app):
+            self._set_status(
+                'This record is not a confirmed stale entry, so it was kept.')
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self.anchor, 'AppInstall',
+            'Forget the record for "' + app['name'] + '"?\n\n'
+            'Only the managed record is removed; personal application data '
+            'is kept.',
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No)
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self._guard(lambda: manager.forget_stale_record(app), None,
+                    'Forget Record failed', refresh=True)
+
+    @QtCore.Slot(str)
     def showLogs(self, key):
         app = self._model.app_record(key)
         last = app.get('last_launch') or {}
@@ -2207,6 +2256,26 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def repairApp(self, key):
         self._guard(manager.repair_launcher, key, 'Repair failed', refresh=True)
+
+    @QtCore.Slot(str)
+    def addDesktopShortcut(self, key):
+        self._guard(self._desktop_shortcut_add, key,
+                    'Adding desktop shortcut failed')
+
+    def _desktop_shortcut_add(self, app):
+        import desktop_shortcuts
+        path = desktop_shortcuts.add_shortcut(app)
+        return f'Desktop shortcut added: {path}'
+
+    @QtCore.Slot(str)
+    def removeDesktopShortcut(self, key):
+        self._guard(self._desktop_shortcut_remove, key,
+                    'Removing desktop shortcut failed')
+
+    def _desktop_shortcut_remove(self, app):
+        import desktop_shortcuts
+        removed = desktop_shortcuts.remove_shortcut(app)
+        return 'Desktop shortcut removed: ' + ', '.join(removed)
 
     @QtCore.Slot(str)
     def openDiagnostics(self, key):

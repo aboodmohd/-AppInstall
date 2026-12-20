@@ -21,6 +21,12 @@ except ImportError:
 
 
 class _DialogTestBase:
+    def drain(self):
+        job = getattr(self.dialog, 'dispatch', None)
+        if job:
+            self.assertTrue(job.wait(5000))
+            self.app.processEvents()
+
     """Shared fixture: an offscreen dialog plus a fake per-download temp dir."""
 
     @classmethod
@@ -115,6 +121,8 @@ class UrlDialogTests(_DialogTestBase, unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(self.dialog.progress_page.isVisible())
         self.assertFalse(self.dialog.url_page.isVisible())
+        fake_worker.isRunning.return_value = False
+        fake_worker.finished.emit()
 
     def test_download_finished_shows_complete_page(self):
         fake_result = MagicMock()
@@ -127,12 +135,17 @@ class UrlDialogTests(_DialogTestBase, unittest.TestCase):
         self.assertIn(fake_result.detected_format.upper(), self.dialog.cp_format.text())
         self.assertIn("deadbeef", self.dialog.cp_sha.text())
 
-    def test_review_and_install_emits_installed(self):
+    def test_unknown_total_busy(self):
+        self.dialog._on_progress(dict(bytes_downloaded=20,total_size=None,percent=None,bytes_per_second=10))
+        self.assertTrue(self.dialog.progress_page.scene.property('indeterminate'))
+
+    def test_verified_signal_once(self):
         self.dialog._download_result = MagicMock()
         self.dialog._download_result.detected_format = "appimage"
         self.dialog._download_result.final_url = "https://example.com/x.AppImage"
         self.dialog._download_result.size = 100
-        self.dialog._download_result.sha256 = "aaaa"
+        self.dialog._download_result.sha256 = "a"*64
+        self.dialog._download_result.checksum_verified = True
         self.dialog._download_result.path = self.tempdir / "x.AppImage"
         emitted = []
         self.dialog.installed.connect(lambda: emitted.append(True))
@@ -140,18 +153,23 @@ class UrlDialogTests(_DialogTestBase, unittest.TestCase):
         fake_rc.returncode = 0
         fake_rc.stdout = ''
         fake_rc.stderr = ''
-        with patch.object(url_dialog.subprocess, "run", return_value=fake_rc), \
+        with patch.object(url_dialog.subprocess, "run", return_value=fake_rc) as run, \
              patch.object(url_dialog.QMessageBox, "information", return_value=0), \
              patch.object(url_dialog.QMessageBox, "warning", return_value=0):
             self.dialog._review_and_install()
+            self.dialog._review_and_install()
+            self.drain()
+            self.assertEqual(run.call_count, 1)
+            self.assertNotIn('--yes',run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs['env']['APPINSTALL_BATCH'],'1')
         self.assertEqual(emitted, [True])
         self.assertEqual(self.dialog.result(), url_dialog.QDialog.Accepted)
 
     def test_cancel_disables_cancel_button(self):
         self.dialog.progress_page.show()
         self.dialog._cancel_download()
-        self.assertFalse(self.dialog.pg_cancel.isEnabled())
-        self.assertEqual(self.dialog.pg_cancel.text(), "Cancelling…")
+        self.assertTrue(self.dialog.cancel.is_set())
+        self.assertNotIn('cancel', self.dialog.progress_page._actions)
 
 
 @unittest.skipIf(url_dialog is None, "PySide6 is optional")
@@ -169,7 +187,7 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
         result.detected_format = kind
         result.final_url = "https://example.com/" + name
         result.size = 12345
-        result.sha256 = "abcd1234"
+        result.sha256 = "a"*64
         result.checksum_verified = None
         result.path = self.tempdir / name
         return result
@@ -209,6 +227,14 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
 
     # ── unsuccessful review paths ─────────────────────────────────────
 
+    def test_failed_review_never_dispatches(self):
+        self._complete_download().checksum_verified = False
+        with patch.object(url_dialog.subprocess, "run") as run, patch.object(url_dialog.QMessageBox, "warning"):
+            self.dialog._review_and_install()
+            self.drain()
+            run.assert_not_called()
+        self.assertFalse(self.tempdir.exists())
+
     def _review_with_returncode(self, code):
         fake_rc = MagicMock()
         fake_rc.returncode = code
@@ -218,12 +244,13 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
              patch.object(url_dialog.QMessageBox, "warning", return_value=0) as warn, \
              patch.object(url_dialog.QMessageBox, "information", return_value=0):
             self.dialog._review_and_install()
+            self.drain()
         return warn
 
     def test_cancel_at_preview_removes_dir_and_returns_to_url_page(self):
         self.dialog.url_edit.setText("https://example.com/app.AppImage")
         self._complete_download()
-        warn = self._review_with_returncode(1)
+        warn = self._review_with_returncode(75)
         warn.assert_not_called()
         self.assertFalse(self.tempdir.exists())
         self.assertIsNone(self.dialog._download_result)
@@ -261,6 +288,7 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
         with patch.object(url_dialog.subprocess, "run", side_effect=OSError("boom")), \
              patch.object(url_dialog.QMessageBox, "warning", return_value=0) as warn:
             self.dialog._review_and_install()
+            self.drain()
         warn.assert_called_once()
         self.assertFalse(self.tempdir.exists())
         self.assertTrue(self.dialog.url_page.isVisible())
@@ -284,6 +312,7 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
         with patch.object(url_dialog.subprocess, "run", side_effect=OSError("no backend")), \
              patch.object(url_dialog.QMessageBox, "warning", return_value=0) as warn:
             self.dialog._review_and_install()
+            self.drain()
         warn.assert_called_once()
         self.assertFalse(self.tempdir.exists())
 
@@ -333,7 +362,7 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
             fn()
         self.assertFalse(self.dialog.isVisible())
 
-    def test_download_completing_after_close_is_discarded(self):
+    def test_cancel_completion_race(self):
         worker = MagicMock()
         worker.isRunning.return_value = True
         self.dialog.worker = worker
@@ -345,12 +374,12 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
         Path(result.path).write_bytes(b"package-bytes")
         # The completion signal is delivered after the close was requested.
         self.dialog._download_finished(result)
-        self.assertFalse(self.tempdir.exists())
-        self.assertIsNone(self.dialog._download_result)
+        self.assertTrue(self.tempdir.exists())
         self.assertFalse(self.dialog.complete_page.isVisible())
         worker.isRunning.return_value = False
         for fn in captured:
             fn()
+        self.assertFalse(self.tempdir.exists())
         self.assertFalse(self.dialog.isVisible())
 
     def test_download_completing_after_cancel_is_discarded(self):
@@ -367,22 +396,24 @@ class DownloadCleanupTests(_DialogTestBase, unittest.TestCase):
         with patch.object(url_dialog.QTimer, "singleShot"):
             self.dialog.reject()
         self._complete_download()
-        self.assertFalse(self.tempdir.exists())
+        self.assertTrue(self.tempdir.exists())
         worker.isRunning.return_value = False
         self.dialog._recheck_close()
+        self.assertFalse(self.tempdir.exists())
         self.assertFalse(self.dialog.isVisible())
 
     def test_install_keeps_file_until_backend_returns(self):
         result = self._complete_download(kind="deb")
+        observed = []
         def backend(*args, **kwargs):
-            self.assertTrue(result.path.exists())
-            result = MagicMock(returncode=1)
-            result.stdout = ''
-            result.stderr = ''
-            return result
+            observed.append(result.path.exists())
+            return MagicMock(returncode=1, stdout='', stderr='')
         with patch.object(url_dialog.subprocess, "run", side_effect=backend), \
              patch.object(url_dialog.QMessageBox, "warning", return_value=0):
             self.dialog._review_and_install()
+            self.dialog.reject()
+            self.drain()
+        self.assertEqual(observed, [True])
         self.assertFalse(self.tempdir.exists())
 
 

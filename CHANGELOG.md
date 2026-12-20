@@ -1,6 +1,31 @@
 # AppInstall Changelog
 
-## 2.0.0 — Unified engine, recovery & diagnostics (candidate, not yet published)
+## 2.0.1 — Ember Split install experience & hardening (published stable release)
+
+- Ember Split installation flow hosted in native Qt Quick dialogs: literal
+  package metadata and approval are presented before anything is installed,
+  container stages are guarded, and results report the verified installed
+  version — success is never reported before the installation is proven.
+- URL downloads run through the same verified Ember workflow, including
+  approval, replacement and cleanup handling; all thirteen format routes are
+  qualified with paired benchmark samples.
+- Duplicate-installation detection with a doctor check and safe migration of
+  existing records.
+- Desktop shortcuts are created through the XDG desktop directory with
+  ownership safety, atomic writes (mkstemp, content-hash recheck and atomic
+  replace) and complete Exec escaping; uninstalling an application removes
+  its managed shortcut.
+- Ember artwork is delivered as a cached image (no per-open PNG encode or
+  base64): first paint improves 42–66 ms per dialog and idle/peak RSS drops
+  roughly 9.5 MiB on the static dialogs; process-wide unique artwork keys
+  stop cross-dialog pixel leaks.
+- The approved Ember Split design is preserved exactly; all package formats
+  and security safeguards are unchanged. Qualification: the full unittest
+  suite plus the hosted matrix; the Ubuntu 24.04 Debian-container row is
+  blocked by an external Canonical legacy-edge sync gap (documented with
+  evidence; not an Arch/CachyOS blocker).
+
+## 2.0.0 — Unified engine, recovery & diagnostics (published stable release)
 
 - Unified installation engine (`install_engine.py`): content-based detection
   (magic bytes and archive listings, never extensions alone), passive

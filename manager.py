@@ -90,8 +90,11 @@ def icon_pixmap(app):
     """Return a 64x64 pixmap for an app record, falling back to the generic icon."""
     from qt_compat import QtGui
     QIcon = QtGui.QIcon
-    icon = app.get('icon') or ''
-    if icon and Path(icon).is_file():
+    # The shared resolver validates the bytes and resolves Flatpak export
+    # symlinks, so a real icon is shown whenever one genuinely exists.
+    import icon_resolver
+    icon = icon_resolver.resolve_icon(app)
+    if icon:
         pixmap = QPixmap(icon)
         if not pixmap.isNull():
             return pixmap
@@ -466,8 +469,13 @@ def build_app_record(key, raw, source):
     icon_valid = None
     if icon and Path(icon).is_file() and Path(icon).suffix.lower() in ('.png', '.webp', '.svg', '.xpm'):
         try:
-            import catalog_artwork as _artwork
-            icon_valid = _artwork.valid_icon_file(Path(icon))
+            # The shared resolver validates the bytes, resolves Flatpak
+            # export symlinks inside the allowed roots, and trusts the
+            # manifest-recorded AppImage generation directory of this very
+            # record — so a legitimate icon is not flagged while a genuinely
+            # broken one is.
+            import icon_resolver as _resolver
+            icon_valid = _resolver.valid_icon_source(icon, raw)
         except Exception:
             icon_valid = None
         if icon_valid is False:
@@ -511,7 +519,10 @@ def build_app_record(key, raw, source):
             status = STATUS_MISSING
         elif status == STATUS_NEEDS_REPAIR:
             status = STATUS_NEEDS_REPAIR
-        else:
+        elif any(problem != 'invalid icon' for problem in problems):
+            # Owner physical-test regression (ed23c59): an unusable icon
+            # alone never marks a healthy app broken — it keeps Open and
+            # stays out of the attention group while the problem is listed.
             status = STATUS_STALE
     elif status == STATUS_UNKNOWN:
         status = STATUS_INSTALLED
@@ -730,6 +741,41 @@ def inspect_application_updates(inventory=None, *, engine=None, force=False, can
 
 def can_uninstall(app):
     return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm', 'portable-archive')
+
+
+def can_forget(app):
+    """True only for confirmed-absent, non-container records.
+
+    Owner physical-test finding (v2.0.1): records of applications removed
+    outside AppInstall stay registered forever. Forgetting is offered only
+    when the inventory has already confirmed the payload is gone; container
+    records are never forgettable here because their status cannot be
+    confirmed without engine inspection.
+    """
+    if app['format'] in ('deb', 'rpm'):
+        return False
+    return app.get('status') == STATUS_MISSING
+
+
+def forget_stale_record(app):
+    """Explicitly forget a confirmed stale record (record-only removal).
+
+    Refuses unless diagnostics_core.forget_record can confirm the payload's
+    absence; never deletes personal application data.
+    """
+    if not can_forget(app):
+        raise RuntimeError(
+            'This record is not a confirmed stale entry; its install status '
+            'could not be verified, so it was kept.')
+    message = core.forget_record(app['key'])
+    try:
+        favorites = set(settings.read().get('favorites', []))
+        if app['key'] in favorites:
+            favorites.discard(app['key'])
+            settings.update('favorites', sorted(favorites))
+    except OSError:
+        pass
+    return message
 
 
 def can_reinstall(app):
