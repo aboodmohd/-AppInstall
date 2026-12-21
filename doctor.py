@@ -97,6 +97,35 @@ def _journal_checks(checks):
                                 'AppInstall will not delete it.'))
 
 
+def _pending_upgrade_check(checks):
+    """U-F4: surface an interrupted DEB/RPM package upgrade.
+
+    A pending-upgrade marker is left behind only when an upgrade was started
+    but never verified (a kill/power loss); a clean failure is already recorded
+    as needs-repair on the registry record. Read-only detection with guidance.
+    """
+    try:
+        import repository_upgrades
+        pending = repository_upgrades.pending_upgrade()
+    except Exception as error:
+        _finding(checks, 'pending-upgrade', 'system', 'unknown',
+                 f'Pending-upgrade check unavailable: {error.__class__.__name__}.')
+        return
+    if not pending:
+        _finding(checks, 'pending-upgrade', 'system', 'pass',
+                 'No interrupted package upgrade is pending.')
+        return
+    key = pending.get('key') or 'an application'
+    target = pending.get('target_version') or 'a newer version'
+    _finding(checks, 'pending-upgrade', 'system', 'fail',
+             f'Package upgrade of {key} to {target} was started but never verified '
+             '(interrupted). The record may need repair.',
+             repair=_guided('Re-run the update for this application from the Updates tab to '
+                            'complete or re-verify it, or mark it for repair. AppInstall will '
+                            'not guess the package-manager state; the container and your data '
+                            'are untouched.'))
+
+
 def _installed_appinstall_version():
     """Best-effort installed AppInstall version ('' when none is detectable)."""
     home = Path.home()
@@ -284,6 +313,7 @@ def run_doctor(app_id=None, include_storage=False):
     section('registry', lambda: _registry_checks(checks))
     section('journals', lambda: _journal_checks(checks))
     section('trust-floor', lambda: _trust_state_checks(checks))
+    section('pending-upgrade', lambda: _pending_upgrade_check(checks))
     section('duplicate-installation', lambda: _duplicate_installation_check(checks))
     inventory = []
     try:
