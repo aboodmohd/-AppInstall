@@ -351,6 +351,25 @@ class NativeDispatchTests(unittest.TestCase):
             engine._refuse_native_downgrade('deb', '3.0', '2.0')
             engine._refuse_native_downgrade('deb', '1.0', '')
 
+    def test_native_rpm_downgrade_refused(self):
+        # Recheck 3: RPM compares via rpm.vercmp; '-1' (older) is refused.
+        older = type('R', (), {'returncode': 0, 'stdout': '-1\n'})()
+        with patch.object(engine.subprocess, 'run', return_value=older) as run:
+            with self.assertRaises(RuntimeError):
+                engine._refuse_native_downgrade('rpm', '1.0', '2.0')
+        self.assertIn('vercmp', run.call_args.args[0][-1])
+
+    def test_native_rpm_newer_version_allowed(self):
+        newer = type('R', (), {'returncode': 0, 'stdout': '1\n'})()
+        with patch.object(engine.subprocess, 'run', return_value=newer):
+            engine._refuse_native_downgrade('rpm', '3.0', '2.0')  # no raise
+
+    def test_native_rpm_malformed_version_skips_comparison(self):
+        # The whitelist blocks injection; a malformed version skips rpm compare.
+        with patch.object(engine.subprocess, 'run') as run:
+            engine._refuse_native_downgrade('rpm', '1.0"); rm -rf /; echo "', '2.0')
+        run.assert_not_called()
+
     def _native_planned(self):
         info = {'kind': 'deb', 'name': 'demo', 'version': '1.0', 'file': '/tmp/x.deb',
                 'sha256': 'a' * 64, 'size': 10}

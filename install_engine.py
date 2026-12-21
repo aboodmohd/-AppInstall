@@ -606,14 +606,36 @@ def _native_installed_version(kind, name):
     return probe.stdout.strip()
 
 
+_RPM_VERSION_RE = re.compile(r'^[A-Za-z0-9._:+~^-]+$')
+
+
 def _refuse_native_downgrade(kind, version, installed):
-    """Raise when ``version`` is older than the installed ``installed``."""
+    """Raise when ``version`` is older than the installed ``installed``.
+
+    E-F3 / recheck 3: DEB compares via ``dpkg --compare-versions``; RPM
+    compares via ``rpm.vercmp``. Both version strings are validated against a
+    strict whitelist before any interpolation, so a crafted version cannot
+    inject into the comparison. If the RPM tooling is unavailable the manager's
+    own ordering applies (the audit marks dnf/zypper environment-dependent).
+    """
     if not installed:
         return
     if kind == 'deb':
         probe = subprocess.run(['dpkg', '--compare-versions', version, 'lt', installed],
                                capture_output=True)
         if probe.returncode == 0:
+            raise RuntimeError('Downgrades are not supported.')
+    elif kind == 'rpm':
+        if not (_RPM_VERSION_RE.fullmatch(version) and _RPM_VERSION_RE.fullmatch(installed)):
+            return
+        try:
+            probe = subprocess.run(
+                ['rpm', '--eval',
+                 f'%{{lua:print(rpm.vercmp("{version}", "{installed}"))}}'],
+                capture_output=True, text=True)
+        except OSError:
+            return
+        if probe.returncode == 0 and probe.stdout.strip() == '-1':
             raise RuntimeError('Downgrades are not supported.')
 
 
