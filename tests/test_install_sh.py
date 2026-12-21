@@ -38,6 +38,10 @@ def run_sourced(snippet, env_extra=None, home=None, path_prepend=None):
     # desktop configuration via XDG overrides.
     env["XDG_DATA_HOME"] = str(Path(home) / ".local" / "share")
     env["XDG_CONFIG_HOME"] = str(Path(home) / ".config")
+    # U-F6: the harness represents the test/CI context, where the release-source
+    # test hooks are permitted. Production runs never set this (see
+    # test_test_hooks_are_inert_without_the_gate).
+    env["APPINSTALL_TEST_HOOKS"] = "1"
     if path_prepend:
         env["PATH"] = str(path_prepend) + os.pathsep + env["PATH"]
     if env_extra:
@@ -89,6 +93,33 @@ class UpdateErrorMarkerTests(unittest.TestCase):
         self.assertEqual(rc, 4)
         self.assertIn('APPINSTALL_UPDATE_ERROR=network:', err)
         self.assertIn('proxy', err.lower())
+
+
+class TestHookGateTests(unittest.TestCase):
+    """U-F6: the release-source test hooks are inert without the gate."""
+
+    def test_test_hooks_are_inert_without_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "releases.json"
+            path.write_text("{}")
+            rc, out, err = run_sourced(
+                'printf "%s|%s" "$TEST_RELEASES_JSON" "$TEST_OS_RELEASE"',
+                env_extra={"APPINSTALL_TEST_HOOKS": "0",
+                           "APPINSTALL_TEST_RELEASES_JSON": str(path),
+                           "APPINSTALL_TEST_OS_RELEASE": str(path)})
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), "|")
+
+    def test_test_hooks_active_with_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "releases.json"
+            path.write_text("{}")
+            rc, out, err = run_sourced(
+                'printf "%s" "$TEST_RELEASES_JSON"',
+                env_extra={"APPINSTALL_TEST_HOOKS": "1",
+                           "APPINSTALL_TEST_RELEASES_JSON": str(path)})
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), str(path))
 
 class UninstallCompatibilityTests(unittest.TestCase):
     def test_uninstall_continues_with_older_helper(self):

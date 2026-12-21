@@ -169,10 +169,15 @@ def _version(text):
 def installed_version(launcher):
     if launcher.is_symlink() or not launcher.is_file():
         raise PortableUpdateError("Portable AppInstall user launcher is missing or is a symlink.")
-    match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$', launcher.read_bytes()[:128 * 1024])
-    if not match:
+    # U-F8: require exactly one VERSION line. A crafted launcher carrying
+    # several must be refused, not silently reported by its first match.
+    matches = re.findall(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                         launcher.read_bytes()[:128 * 1024])
+    if not matches:
         raise PortableUpdateError("Portable launcher has no recognizable release version.")
-    result = match[1].decode("ascii")
+    if len(matches) > 1:
+        raise PortableUpdateError("Portable launcher carries multiple release versions; refusing an ambiguous identity.")
+    result = matches[0].decode("ascii")
     _version(result)
     return result
 

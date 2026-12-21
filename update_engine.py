@@ -226,11 +226,17 @@ class UpdateEngine:
         if not COMMIT_RE.fullmatch(remote):
             raise RuntimeError("Remote Flatpak commit is invalid.")
         state = AVAILABLE if local.lower() != remote.lower() else UP_TO_DATE
+        # U-F9: Flatpak commit hashes are not chronologically ordered, so a
+        # differing remote commit is not provably an upgrade (it may be a
+        # rollback). Label it direction-agnostically instead of claiming a
+        # "new" commit; Flatpak itself decides upgrade vs reinstall on apply.
         return self._candidate(
             app, state, source=origin, mechanism="flatpak-ref",
             installed_version=_clean(app.get("version")) if app.get("version") not in (None, "unknown") else local[:12],
             available_version=remote[:12] if state == AVAILABLE else "",
-            reason=("New commit available for " + ref if state == AVAILABLE
+            reason=("Remote Flatpak commit differs from the installed commit for " + ref
+                    + "; applying it may be an upgrade or a reinstall, which Flatpak decides."
+                    if state == AVAILABLE
                     else "Installed Flatpak commit matches the remote."),
             requires_review=state == AVAILABLE,
             reference=ref, installed_revision=local.lower(),

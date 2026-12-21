@@ -619,8 +619,17 @@ REANCHOR_TRUST="${REANCHOR_TRUST:-0}"
 
 # Test hooks (only used by tests/test_install_sh.py and CI; undocumented on
 # purpose so they don't become false compatibility claims in real usage).
-TEST_OS_RELEASE="${APPINSTALL_TEST_OS_RELEASE:-}"
-TEST_RELEASES_JSON="${APPINSTALL_TEST_RELEASES_JSON:-}"
+# U-F6: the hooks stay inert unless APPINSTALL_TEST_HOOKS=1 is also set, so a
+# stray APPINSTALL_TEST_RELEASES_JSON / APPINSTALL_TEST_OS_RELEASE in a
+# production environment cannot redirect release resolution to a local source.
+TEST_HOOKS_ENABLED="${APPINSTALL_TEST_HOOKS:-0}"
+if [[ "$TEST_HOOKS_ENABLED" == 1 ]]; then
+  TEST_OS_RELEASE="${APPINSTALL_TEST_OS_RELEASE:-}"
+  TEST_RELEASES_JSON="${APPINSTALL_TEST_RELEASES_JSON:-}"
+else
+  TEST_OS_RELEASE=""
+  TEST_RELEASES_JSON=""
+fi
 
 STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/installer"
 LOG_FILE=""
@@ -1357,6 +1366,7 @@ pkg_installed_state_hint() { # installed_version target_version -> words for dry
   case "$(version_relation "$1" "$2" "${3:-arch}")" in
     eq) printf 'skip (already this version)\n' ;;
     gt) printf 'skip (installed %s is newer)\n' "$1" ;;
+    unk) printf 'refuse (cannot compare %s with %s)\n' "$1" "$2" ;;
     *)  printf "upgrade %s -> %s\n" "$1" "$2" ;;
   esac
 }
@@ -1898,13 +1908,19 @@ main() {
         info "Installed AppInstall ${installed_rel} appears newer than stable ${pkg_ver}. Not downgrading."
         already_current=1
         ;;
-      lt|unk)
+      lt)
         if ask "Upgrade the installed AppInstall (${installed_rel} → ${pkg_ver})? Close any running AppInstall window first." y; then
           info "Upgrading: ${installed_rel} → ${pkg_ver}."
         else
           info "Keeping existing version ${installed_rel}; nothing was changed."
           return 0
         fi
+        ;;
+      unk)
+        # U-F7: an unknown relation means the version-comparison tool is
+        # unavailable or the versions are malformed. Refuse to guess an
+        # upgrade direction rather than risk a downgrade or a mis-decision.
+        die 5 "Cannot compare installed AppInstall ${installed_rel} with stable ${pkg_ver} (version-comparison tool unavailable or versions malformed). Refusing to guess; nothing was changed. Install the distribution's vercmp/dpkg/rpm comparison tooling, or use the portable archive (install-user.sh)."
         ;;
     esac
   else

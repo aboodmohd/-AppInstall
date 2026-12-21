@@ -590,6 +590,16 @@ class ManifestValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(rm.ManifestError, 'revision'):
             rm.package_identity('abood-appinstall-1.10.4-0-any.pkg.tar.zst')
 
+    def test_compare_versions_rejects_malformed_input(self):
+        # U-F5: a malformed version raises a clean ManifestError, never a bare
+        # int() ValueError from unvalidated parsing.
+        for bad in ('1.0', 'v1.0.0', '', '1.0.0.0', '1.0.x', ' 1.0.0', None, 200):
+            with self.subTest(bad=bad):
+                with self.assertRaises(rm.ManifestError):
+                    rm.compare_versions(bad, '1.0.0')
+                with self.assertRaises(rm.ManifestError):
+                    rm.compare_versions('1.0.0', bad)
+
     def test_sha256sums_must_match_exactly(self):
         value = manifest()
         text = rm.sha256sums_text(value)

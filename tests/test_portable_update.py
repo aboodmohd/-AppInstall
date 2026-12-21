@@ -155,6 +155,19 @@ class PortableInstallTests(unittest.TestCase):
             with self.assertRaises(portable.PortableUpdateError):
                 portable.require_user_install(state=self.state, home=self.home)
 
+    def test_installed_version_refuses_ambiguous_launcher(self):
+        # U-F8: a launcher carrying more than one VERSION line is refused
+        # instead of silently reporting its first match.
+        launcher = self.bin / "abood-appinstall"
+        launcher.write_bytes(b'#!/bin/sh\nVERSION="1.0.0"\nVERSION="2.0.0"\n')
+        with self.assertRaises(portable.PortableUpdateError):
+            portable.installed_version(launcher)
+        launcher.write_bytes(b'#!/bin/sh\nVERSION="1.0.0"\n')
+        self.assertEqual(portable.installed_version(launcher), "1.0.0")
+        launcher.write_bytes(b'#!/bin/sh\n')
+        with self.assertRaises(portable.PortableUpdateError):
+            portable.installed_version(launcher)
+
     def test_unpacks_only_regular_files_below_expected_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "valid.tar.gz"

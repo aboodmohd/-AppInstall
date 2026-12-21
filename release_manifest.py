@@ -181,7 +181,15 @@ def package_identity(name):
 
 
 def compare_versions(first, second):
-    """Order release versions numerically; revisions do not order releases."""
+    """Order release versions numerically; revisions do not order releases.
+
+    U-F5: both inputs must be well-formed dotted triples; a malformed version
+    raises a clean ManifestError instead of an unvalidated int() ValueError.
+    """
+    if not isinstance(first, str) or not VERSION.fullmatch(first):
+        raise ManifestError('Invalid release version for comparison: ' + repr(first))
+    if not isinstance(second, str) or not VERSION.fullmatch(second):
+        raise ManifestError('Invalid release version for comparison: ' + repr(second))
     left, right = tuple(map(int, first.split('.'))), tuple(map(int, second.split('.')))
     return (left > right) - (left < right)
 

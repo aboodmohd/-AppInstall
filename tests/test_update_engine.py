@@ -177,6 +177,16 @@ class FlatpakUpdateTests(unittest.TestCase):
         self.assertEqual(value.state, updates.UP_TO_DATE)
         self.assertFalse(value.requires_review)
 
+    def test_differing_commit_reason_is_direction_agnostic(self):
+        # U-F9: Flatpak commits are not chronologically ordered, so a
+        # differing remote commit (which could be a rollback, not an upgrade)
+        # is labelled without claiming it is a "new" commit.
+        run = FakeRunner(self.responses("b" * 64))
+        value = updates.UpdateEngine(runner=run).check_one(app())
+        self.assertEqual(value.state, updates.AVAILABLE)
+        self.assertNotIn("New commit", value.reason)
+        self.assertIn("differs", value.reason)
+
     def test_missing_or_forged_flatpak_identity_never_runs(self):
         for raw in ({"appid": "bad-app"}, {"appid": "--system"},
                     {"appid": "org.example.Wrong"}):
