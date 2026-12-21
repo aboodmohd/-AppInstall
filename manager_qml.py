@@ -830,6 +830,29 @@ class RepositoryApplyWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+class UninstallWorker(QtCore.QThread):
+    """GUI-F3: run a backend uninstall off the GUI thread.
+
+    Flatpak uninstalls can block for minutes (300 s backend timeout) and
+    DEB/RPM removals run apt/dnf inside a Distrobox; inline they froze the
+    whole window with no progress or cancel.
+    """
+
+    done = QtCore.Signal(str)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, app, cleanup, parent=None):
+        super().__init__(parent)
+        self._app = app
+        self._cleanup = set(cleanup)
+
+    def run(self):
+        try:
+            self.done.emit(manager.uninstall_app(self._app, cleanup=self._cleanup))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
 class AppImagePrepareWorker(QtCore.QThread):
     """Download and inspect a changed AppImage without modifying its launcher."""
 
@@ -944,6 +967,7 @@ class Bridge(QtCore.QObject):
         self._app_update_snapshot = []
         self._app_update_busy = False
         self._flatpak_preflight_worker = None
+        self._uninstall_worker = None
         self._repository_preview_worker = None
         self._repository_apply_worker = None
         self._repository_pending_key = None
@@ -2242,8 +2266,27 @@ class Bridge(QtCore.QObject):
         dialog.open()
 
     def _uninstall_confirmed(self, app, cleanup):
-        self._guard(lambda: manager.uninstall_app(app, cleanup=set(cleanup)),
-                    None, 'Uninstall failed', refresh=True)
+        # GUI-F3: uninstall runs on a worker so the GUI stays responsive; a
+        # second uninstall is refused while one is in flight.
+        worker = self._uninstall_worker
+        if worker is not None and worker.isRunning():
+            self._set_status('An uninstall is already running. Wait for it to finish.')
+            return
+        worker = UninstallWorker(app, cleanup, self)
+        self._uninstall_worker = worker
+        self._set_status('Uninstalling ' + app['name'] + '…')
+        worker.done.connect(self._uninstall_finished)
+        worker.failed.connect(self._uninstall_failed)
+        worker.start()
+
+    def _uninstall_finished(self, message):
+        self._uninstall_worker = None
+        self._set_status(str(message))
+        self.refresh()
+
+    def _uninstall_failed(self, error):
+        self._uninstall_worker = None
+        self._set_status('Uninstall failed: ' + str(error))
 
     @QtCore.Slot(str)
     def forgetRecord(self, key):
@@ -2610,6 +2653,11 @@ class Bridge(QtCore.QObject):
             self._set_app_update_status(
                 'Finish the running application update before closing. '
                 'Do not interrupt a package transaction or an atomic AppImage replacement.')
+            return False
+        if self._uninstall_worker is not None and self._uninstall_worker.isRunning():
+            self._set_status(
+                'Finish the running uninstall before closing. Do not interrupt a '
+                'package transaction.')
             return False
         if (self._appimage_prepare_worker is not None
                 and self._appimage_prepare_worker.isRunning()):

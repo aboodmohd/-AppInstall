@@ -584,6 +584,7 @@ class BridgeEntryPointsTests(QmlManagerBase):
              patch.object(manager, 'uninstall_cleanup_items', return_value=cleanup) as items, \
              patch.object(manager, 'UninstallDialog') as dialog, \
              patch.object(manager, 'uninstall_app', return_value='removed') as uninstall, \
+             patch.object(manager_qml, 'UninstallWorker') as worker_cls, \
              patch.object(self.bridge, 'refresh'):
             instance = dialog.return_value
             instance.selected_paths.return_value = ['/tmp/stale-file']
@@ -594,7 +595,11 @@ class BridgeEntryPointsTests(QmlManagerBase):
         items.assert_called_once_with(self.apps[0])
         dialog.assert_called_once_with(self.apps[0], cleanup, self.anchor)
         instance.open.assert_called_once()
-        uninstall.assert_called_once_with(self.apps[0], cleanup=set(['/tmp/stale-file']))
+        # GUI-F3: the uninstall is handed to a worker with the selection, not
+        # run inline on the GUI thread.
+        worker_cls.assert_called_once_with(self.apps[0], ['/tmp/stale-file'], self.bridge)
+        worker_cls.return_value.start.assert_called_once_with()
+        uninstall.assert_not_called()
 
     def test_uninstall_refused_when_backend_refuses(self):
         with patch.object(manager, 'can_uninstall', return_value=False), \
@@ -602,6 +607,24 @@ class BridgeEntryPointsTests(QmlManagerBase):
             self.bridge.uninstallApp('appimage:example')
         dialog.assert_not_called()
         self.assertIn('not supported', self.bridge._status_text)
+
+    def test_uninstall_worker_runs_off_thread_and_reports(self):
+        # GUI-F3: the worker executes the uninstall and reports via signals.
+        worker = manager_qml.UninstallWorker(self.apps[0], [])
+        results = []
+        worker.done.connect(results.append)
+        with patch.object(manager, 'uninstall_app', return_value='Application removed.'):
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+        self.assertEqual(results, ['Application removed.'])
+
+    def test_uninstall_refused_while_one_running(self):
+        worker = Mock()
+        worker.isRunning.return_value = True
+        self.bridge._uninstall_worker = worker
+        self.bridge._uninstall_confirmed(self.apps[0], [])
+        self.assertIn('already running', self.bridge._status_text)
 
     def test_repair_routes_through_manager(self):
         with patch.object(manager, 'repair_launcher', return_value='repaired') as repair, \
