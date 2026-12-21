@@ -362,11 +362,13 @@ class ExportConflict(RuntimeError):
         self.transaction = transaction
 
 
-class ContainerBusyError(RuntimeError):
+class ContainerBusyError(BlockingIOError):
     """Raised when another AppInstall container operation holds the lock.
 
     GUI-F4: callers (health checks, status reads) must surface this as a clear
-    "busy" state instead of an opaque BlockingIOError traceback.
+    "busy" state instead of an opaque BlockingIOError traceback. It subclasses
+    BlockingIOError so existing ``except BlockingIOError`` busy handlers
+    (launch_monitor, integration) keep working unchanged.
     """
 
 
