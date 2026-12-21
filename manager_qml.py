@@ -230,26 +230,34 @@ class AppModel(QtCore.QAbstractListModel):
             self.HasDesktopShortcutRole: b'hasDesktopShortcut',
         }
 
+    def _launcher_fact(self, app):
+        """Launcher existence for one app, memoised on its own (GUI-F7).
+
+        Grouping only needs this fact, so it is cached separately from the
+        heavier icon/size/shortcut facts to keep a grouped refilter from
+        forcing unrelated disk work on every app.
+        """
+        key = app['key']
+        cache = self._derived_cache.setdefault(key, {})
+        if 'launcher_exists' not in cache:
+            cache['launcher_exists'] = manager._launcher_exists(app, key)
+        return cache['launcher_exists']
+
     def _derived_for(self, app):
         """Disk-backed facts for one app, memoised per app key (GUI-F6/F7)."""
         key = app['key']
-        cached = self._derived_cache.get(key)
-        if cached is not None:
-            return cached
-        import desktop_shortcuts
-        import icon_resolver
-        raw = app.get('raw') or {}
-        launcher = raw.get('standalone_launcher') or ''
-        icon_path = icon_resolver.resolve_icon(app)
-        derived = {
-            'size_text': manager.format_size(manager.app_disk_usage(app)),
-            'icon_url': ('file://' + icon_path) if icon_path else '',
-            'launcher_exists': manager._launcher_exists(app, key),
-            'has_standalone_launcher': bool(launcher) and Path(launcher).is_file(),
-            'can_add_shortcut': desktop_shortcuts.can_add_shortcut(app),
-        }
-        self._derived_cache[key] = derived
-        return derived
+        cache = self._derived_cache.setdefault(key, {})
+        if 'size_text' not in cache:
+            import desktop_shortcuts
+            import icon_resolver
+            raw = app.get('raw') or {}
+            launcher = raw.get('standalone_launcher') or ''
+            icon_path = icon_resolver.resolve_icon(app)
+            cache['size_text'] = manager.format_size(manager.app_disk_usage(app))
+            cache['icon_url'] = ('file://' + icon_path) if icon_path else ''
+            cache['has_standalone_launcher'] = bool(launcher) and Path(launcher).is_file()
+            cache['can_add_shortcut'] = desktop_shortcuts.can_add_shortcut(app)
+        return cache
 
     def rowCount(self, parent=QtCore.QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
@@ -295,7 +303,7 @@ class AppModel(QtCore.QAbstractListModel):
             return name[0].upper()
         if role == self.CanOpenRole:
             return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm') \
-                and self._derived_for(app)['launcher_exists']
+                and self._launcher_fact(app)
         if role == self.CanUninstallRole:
             return manager.can_uninstall(app)
         if role == self.CanUpdateRole:
@@ -377,9 +385,10 @@ class AppModel(QtCore.QAbstractListModel):
         self.refilter()
 
     def _needs_attention(self, app):
-        # Launcher existence is memoised (GUI-F7), so grouping over a large
-        # library does not re-scan the filesystem on every refilter.
-        return app['status'] != 'installed' or not self._derived_for(app)['launcher_exists']
+        # Launcher existence is memoised on its own (GUI-F7), so grouping over
+        # a large library neither re-scans the filesystem on every refilter nor
+        # forces unrelated icon/size work.
+        return app['status'] != 'installed' or not self._launcher_fact(app)
 
     def refilter(self):
         self.beginResetModel()
