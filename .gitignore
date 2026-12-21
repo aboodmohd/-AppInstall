@@ -12,3 +12,8 @@ opencode.rpm
 
 # Leaked test HOME fixtures (should be cleaned by tests; guard against accidents)
 tests/.test-home-*/
+
+# Coverage data (test artifacts)
+.coverage
+.coverage.*
+htmlcov/
