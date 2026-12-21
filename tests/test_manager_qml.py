@@ -161,6 +161,30 @@ class AppModelTests(QmlManagerBase):
         self.model.setSearch('')
         self.assertEqual(self.model.rowCount(), 2)
 
+    def test_set_search_does_not_touch_disk_after_cache(self):
+        # GUI-F6/F7: once the per-app disk facts are memoised, typing and
+        # regrouping must not re-scan the filesystem.
+        self.load_inventory([
+            ('appimage:a', self.stage_installed_appimage('appimage:a', 'App A')),
+            ('appimage:b', self.stage_installed_appimage('appimage:b', 'App B')),
+        ])
+        for row in range(self.model.rowCount()):
+            index = self.model.index(row, 0)
+            self.model.data(index, self.model.SizeTextRole)
+            self.model.data(index, self.model.IconUrlRole)
+            self.model.data(index, self.model.CanOpenRole)
+        calls = []
+        with patch.object(manager, 'app_disk_usage',
+                          side_effect=lambda app: calls.append('size')), \
+             patch.object(manager, '_launcher_exists',
+                          side_effect=lambda app, key: calls.append('launcher')), \
+             patch('icon_resolver.resolve_icon',
+                   side_effect=lambda app: calls.append('icon')):
+            self.model.setSearch('a')
+            self.model.groupLibrary()
+            self.model.setSearch('')
+        self.assertEqual(calls, [])
+
     def test_format_and_status_filters(self):
         self.load_inventory([
             ('appimage:example', self.stage_installed_appimage('appimage:example', 'Example App')),

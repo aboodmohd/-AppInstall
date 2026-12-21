@@ -185,6 +185,11 @@ class AppModel(QtCore.QAbstractListModel):
         self._sort_key = 'name-asc'
         self._group_library = False
         self._attention_keys = set()
+        # GUI-F6/F7: per-app derived facts that require disk I/O (icon
+        # resolution, size scan, launcher/shortcut existence). Computed lazily
+        # and memoised per app key; cleared only when the inventory changes, so
+        # keystroke-driven refilters never touch the filesystem again.
+        self._derived_cache = {}
 
     countChanged = QtCore.Signal()
 
@@ -225,6 +230,27 @@ class AppModel(QtCore.QAbstractListModel):
             self.HasDesktopShortcutRole: b'hasDesktopShortcut',
         }
 
+    def _derived_for(self, app):
+        """Disk-backed facts for one app, memoised per app key (GUI-F6/F7)."""
+        key = app['key']
+        cached = self._derived_cache.get(key)
+        if cached is not None:
+            return cached
+        import desktop_shortcuts
+        import icon_resolver
+        raw = app.get('raw') or {}
+        launcher = raw.get('standalone_launcher') or ''
+        icon_path = icon_resolver.resolve_icon(app)
+        derived = {
+            'size_text': manager.format_size(manager.app_disk_usage(app)),
+            'icon_url': ('file://' + icon_path) if icon_path else '',
+            'launcher_exists': manager._launcher_exists(app, key),
+            'has_standalone_launcher': bool(launcher) and Path(launcher).is_file(),
+            'can_add_shortcut': desktop_shortcuts.can_add_shortcut(app),
+        }
+        self._derived_cache[key] = derived
+        return derived
+
     def rowCount(self, parent=QtCore.QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
 
@@ -246,7 +272,7 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.ContainerRole:
             return app.get('container') or ''
         if role == self.SizeTextRole:
-            return manager.format_size(manager.app_disk_usage(app))
+            return self._derived_for(app)['size_text']
         if role == self.StatusRole:
             return app['status']
         if role == self.StatusLabelRole:
@@ -262,18 +288,14 @@ class AppModel(QtCore.QAbstractListModel):
             # export symlinks to their real target and searches icon themes,
             # so a real icon is published whenever one genuinely exists.
             # Unresolvable icons stay empty and the QML letter-avatar
-            # fallback is used instead.
-            import icon_resolver
-            icon_path = icon_resolver.resolve_icon(app)
-            if not icon_path:
-                return ''
-            return 'file://' + icon_path
+            # fallback is used instead. Memoised per app (GUI-F6).
+            return self._derived_for(app)['icon_url']
         if role == self.InitialRole:
             name = app['name'] or '?'
             return name[0].upper()
         if role == self.CanOpenRole:
             return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm') \
-                and manager._launcher_exists(app, app['key'])
+                and self._derived_for(app)['launcher_exists']
         if role == self.CanUninstallRole:
             return manager.can_uninstall(app)
         if role == self.CanUpdateRole:
@@ -289,15 +311,15 @@ class AppModel(QtCore.QAbstractListModel):
             return ('attention' if app['key'] in self._attention_keys else 'installed') \
                 if self._group_library and self._status is None else ''
         if role == self.HasStandaloneLauncherRole:
-            raw = app.get('raw') or {}
-            launcher = raw.get('standalone_launcher') or ''
-            return bool(launcher) and Path(launcher).is_file()
+            return self._derived_for(app)['has_standalone_launcher']
         if role == self.CanAddShortcutRole:
             # Eligibility is a safely launchable target (standalone launcher
             # or a validated native Flatpak Exec), never icon availability.
-            import desktop_shortcuts
-            return desktop_shortcuts.can_add_shortcut(app)
+            return self._derived_for(app)['can_add_shortcut']
         if role == self.HasDesktopShortcutRole:
+            # Deliberately live, not memoised: a desktop shortcut can be added
+            # or removed out of band, and that never triggers an inventory
+            # refresh, so the cached value would go stale.
             import desktop_shortcuts
             return desktop_shortcuts.has_shortcut(app['key'])
         if role == self.CanForgetRole:
@@ -316,6 +338,8 @@ class AppModel(QtCore.QAbstractListModel):
 
     def refresh_inventory(self, inventory):
         self._inventory = list(inventory)
+        # New inventory invalidates every memoised disk-derived fact (GUI-F6).
+        self._derived_cache.clear()
         self.refilter()
 
     def set_favorites(self, favorites):
@@ -326,6 +350,9 @@ class AppModel(QtCore.QAbstractListModel):
 
     @QtCore.Slot(str)
     def setSearch(self, text):
+        # GUI-F7: the per-keystroke filesystem cost is gone because launcher /
+        # icon / size facts are memoised per app (_derived_for), so a refilter
+        # triggered by typing no longer re-scans the disk.
         self._search = text.strip().casefold()
         self.refilter()
 
@@ -349,9 +376,10 @@ class AppModel(QtCore.QAbstractListModel):
         self._group_library = True
         self.refilter()
 
-    @staticmethod
-    def _needs_attention(app):
-        return app['status'] != 'installed' or not manager._launcher_exists(app, app['key'])
+    def _needs_attention(self, app):
+        # Launcher existence is memoised (GUI-F7), so grouping over a large
+        # library does not re-scan the filesystem on every refilter.
+        return app['status'] != 'installed' or not self._derived_for(app)['launcher_exists']
 
     def refilter(self):
         self.beginResetModel()
