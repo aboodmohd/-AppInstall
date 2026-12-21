@@ -389,6 +389,20 @@ class DownloadTests(unittest.TestCase):
         result = self._download([data])
         self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
 
+    def test_download_progress_is_throttled(self):
+        # GUI-F12: progress emissions are capped to ~10 Hz, not one per chunk.
+        # 200 chunks arrive in well under the 100 ms window, so only the first
+        # and the terminal update may fire.
+        chunks = [b"x" * 1000 for _ in range(200)]
+        total = sum(len(chunk) for chunk in chunks)
+        emissions = []
+        result = self._download(chunks, content_length=total,
+                                progress=emissions.append)
+        self.assertEqual(result.size, total)
+        self.assertGreaterEqual(len(emissions), 1)
+        self.assertLessEqual(len(emissions), 3)
+        self.assertEqual(emissions[-1]["bytes_downloaded"], total)
+
     def test_download_extension_added(self):
         data = b"\x7fELF" + b"\x00" * 4 + b"AI" + b"\x00" * 40
         result = self._download([data])

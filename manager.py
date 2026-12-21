@@ -2363,12 +2363,14 @@ class ManagerWindow(QMainWindow):
         """Best-effort desktop notification; headless-safe."""
         if not settings.read().get('notifications', False):
             return
+        # GUI-F11: run notify-send asynchronously via QProcess so a wedged
+        # notification daemon cannot freeze the GUI; QProcess reaps the child.
         try:
-            subprocess.run(
-                ['notify-send', 'AppInstall',
-                 f'Version {tag} is available'],
-                capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
+            process = QProcess(self)
+            process.finished.connect(process.deleteLater)
+            process.start('notify-send',
+                          ['AppInstall', f'Version {tag} is available'])
+        except (OSError, RuntimeError):
             pass
 
     def _show_update_details(self, title, text):
