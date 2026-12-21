@@ -427,6 +427,18 @@ class PortableInstallTests(unittest.TestCase):
         with self.assertRaises(portable.PortableUpdateError):
             portable.reanchor_trust(installation, tag="v9.9.9")
 
+    def test_reanchor_flag_aliases(self):
+        # U-F1 recheck: the canonical --reanchor-trust (matching the native
+        # installer) and the --re-anchor-trust compatibility alias both drive
+        # the same re-anchor action.
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        for flag in ("--reanchor-trust", "--re-anchor-trust"):
+            with self.subTest(flag=flag), \
+                 patch.object(portable, "require_user_install", return_value=installation), \
+                 patch.object(portable, "reanchor_trust", return_value="v1.8.1") as reanchor:
+                self.assertEqual(portable.main([flag]), 0)
+                reanchor.assert_called_once_with(installation, None)
+
     def test_reanchor_refuses_mismatched_installed_payload(self):
         self.require_nonroot()
         content = archive_bytes("1.8.1")

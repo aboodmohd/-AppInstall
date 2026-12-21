@@ -1,8 +1,12 @@
 """Keep PKGBUILD local-source checksums aligned with checked-in files."""
 import ast
 import hashlib
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +67,39 @@ class PackagePayloadTests(unittest.TestCase):
         missing = {name for name in imported & local if name not in installed}
         self.assertEqual(missing, set(),
                          f"portable_update.py imports modules package() drops: {sorted(missing)}")
+
+    def test_staged_package_payload_is_importable(self):
+        # PKG-1 / recheck: actually run package() into a staging pkgdir and
+        # import the shipped helper from there, isolated from the source
+        # checkout. A payload that lists a module but fails to import it (the
+        # original PKG-1 defect) is caught here, not just by static parity.
+        with tempfile.TemporaryDirectory() as tmp:
+            pkgdir = Path(tmp) / "pkgdir"
+            pkgdir.mkdir()
+            stage = subprocess.run(
+                ["bash", "-c",
+                 f'set -euo pipefail; srcdir="{ROOT}"; pkgdir="{pkgdir}"; '
+                 f'source "{ROOT / "PKGBUILD"}"; package'],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(stage.returncode, 0, stage.stderr)
+            staged_lib = pkgdir / "usr/lib" / "abood-appinstall"
+            for module in ("portable_update.py", "release_manifest.py",
+                           "source_transaction.py", "staging.py", "integration.py"):
+                self.assertTrue((staged_lib / module).is_file(),
+                                f"package() did not stage {module}")
+            # Import from the staged payload only. cwd is a neutral directory
+            # and PYTHONPATH points solely at the staged lib, so the source
+            # checkout cannot satisfy the import.
+            neutral = Path(tmp) / "neutral"
+            neutral.mkdir()
+            env = {"PYTHONPATH": str(staged_lib), "PATH": os.environ.get("PATH", ""),
+                   "HOME": str(neutral)}
+            proc = subprocess.run(
+                [sys.executable, "-c",
+                 "import portable_update, release_manifest, source_transaction, staging"],
+                cwd=str(neutral), env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0,
+                             f"staged payload failed to import: {proc.stderr}")
 
 
 if __name__ == "__main__":

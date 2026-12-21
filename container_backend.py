@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from urllib.parse import urlparse
@@ -147,20 +148,40 @@ def command(args, **kwargs):
         timeout = kwargs.pop('timeout', PROGRESS_TIMEOUT)
         process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
         chunks = []
-        deadline = time.monotonic() + timeout
+        # E-F2 / recheck: a streaming read blocks inside readline, so a
+        # between-line deadline check cannot catch a child that produces no
+        # output and hangs (or one that chatters past the limit). A watchdog
+        # kills the child at the deadline; readline then sees EOF and the loop
+        # unwinds into the timeout error, with full child/pipe cleanup either
+        # way.
+        timed_out = []
+
+        def _fire():
+            timed_out.append(True)
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(timeout, _fire)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             for line in iter(process.stdout.readline, b''):
-                if time.monotonic() > deadline:
-                    raise RuntimeError('Container command exceeded its time limit.')
                 chunks.append(line); reporter(line.decode(errors='replace').rstrip())
             process.stdout.close()
-            status = process.wait(timeout=max(1, deadline - time.monotonic()))
+            if timed_out:
+                raise RuntimeError('Container command exceeded its time limit.')
+            status = process.wait(timeout=5)
             content = b''.join(chunks)
         except BaseException:
             # Reporter or I/O failure (or timeout): never orphan the child,
             # its stdout pipe, or a zombie. E-F2 cleanup guarantee.
+            watchdog.cancel()
             _terminate(process)
             raise
+        else:
+            watchdog.cancel()
     else:
         kwargs.setdefault('timeout', 120)
         result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
@@ -189,6 +210,12 @@ def archive(data, option, member=None):
             try:
                 process.stdin.write(data)
             except BrokenPipeError:
+                pass
+            # Signal EOF to bsdtar; without closing stdin it waits for more
+            # input while we wait for its listing, deadlocking the pipe.
+            try:
+                process.stdin.close()
+            except OSError:
                 pass
             lines = []
             for line in process.stdout:
@@ -323,11 +350,15 @@ def inspect_package(file):
     allowed = {'x86_64': {'amd64','x86_64'}, 'aarch64': {'arm64','aarch64'}}.get(host,set()) | {'all','noarch'}
     if arch not in allowed:
         raise ValueError('Unsupported package architecture: '+arch)
-    blocked = ('/lib/modules/', '/boot/', '/systemd/system/', '/init.d/', '/udev/rules.d/')
-    # E-F17: match by path-component prefix, not substring. A substring match
-    # false-positived on legitimate paths that merely contain the blocked text
-    # (e.g. /usr/share/boot/... contains "/boot/"). Every blocked entry ends
-    # with "/", so startswith() means "the file is under that directory".
+    # E-F17: match by path-component prefix, not substring (a substring match
+    # false-positived on legitimate paths that merely contain the blocked text,
+    # e.g. /usr/share/boot/... contains "/boot/"). The usr-merge variants are
+    # listed explicitly so system services/modules under /usr/lib are still
+    # caught. Every entry ends with "/", so startswith() means "under that dir".
+    blocked = ('/lib/modules/', '/usr/lib/modules/', '/boot/',
+               '/systemd/system/', '/usr/lib/systemd/system/',
+               '/init.d/', '/etc/init.d/', '/usr/lib/init.d/',
+               '/udev/rules.d/', '/usr/lib/udev/rules.d/', '/etc/udev/rules.d/')
     if any(('/'+file.lstrip('./')).startswith(part)
            for file in files for part in blocked):
         raise ValueError('System packages, kernel modules, drivers and services are unsupported.')

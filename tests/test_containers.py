@@ -131,6 +131,28 @@ class ContainerTests(unittest.TestCase):
                 reporter, timeout=1)
         self.assertIn('time limit', str(caught.exception))
 
+    def test_progress_path_enforces_timeout_on_silent_hang(self):
+        # Recheck 2: a child that produces NO output and hangs must still be
+        # killed at the deadline. The old between-line deadline check could
+        # never fire here because readline blocks; the watchdog can.
+        created = []
+        real_popen = c.subprocess.Popen
+        def spy(*a, **k):
+            proc = real_popen(*a, **k)
+            created.append(proc)
+            return proc
+        token = c.PROGRESS.set(lambda line: None)
+        try:
+            with patch.object(c.subprocess, 'Popen', side_effect=spy):
+                with self.assertRaises(RuntimeError) as caught:
+                    c.command(['/bin/sh', '-c', 'sleep 30'], timeout=1)
+        finally:
+            c.PROGRESS.reset(token)
+        self.assertIn('time limit', str(caught.exception))
+        self.assertEqual(len(created), 1)
+        # The child was killed and reaped, not orphaned.
+        self.assertIsNotNone(created[0].poll())
+
     # --- GUI-F4 regression: a held operation lock surfaces as a clear busy
     # error, and a read-only open never rewrites interrupted statuses. ---
 

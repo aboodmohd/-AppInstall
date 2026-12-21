@@ -692,13 +692,16 @@ def main(argv=None):
     actions.add_argument("--desktop-check", "--check", action="store_true")
     actions.add_argument("--desktop-update", "--update", metavar="VERSION_TAG")
     actions.add_argument("--recover-trust", action="store_true")
-    actions.add_argument("--re-anchor-trust", metavar="TAG", nargs="?", const="",
+    # U-F1 recheck: --reanchor-trust is the canonical name (matching the native
+    # installer); --re-anchor-trust is kept as a compatibility alias.
+    actions.add_argument("--reanchor-trust", "--re-anchor-trust", metavar="TAG",
+                         nargs="?", const="",
                          help="re-verify the installed version's official release and re-anchor trust")
     options = parser.parse_args(argv)
     try:
         installation = require_user_install()
-        if options.re_anchor_trust is not None:
-            reanchor_trust(installation, options.re_anchor_trust or None)
+        if options.reanchor_trust is not None:
+            reanchor_trust(installation, options.reanchor_trust or None)
             print("Trust state re-anchored for installed v" + installation[0] + ".")
             return 0
         if options.recover_trust:

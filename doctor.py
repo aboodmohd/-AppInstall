@@ -173,9 +173,10 @@ def _trust_state_checks(checks):
                  'is installed; signed updates are blocked until trust is re-anchored.',
                  repair=_guided('Re-anchor trust to the installed version\'s official signed '
                                 'release — this re-verifies the release and advances the floor '
-                                'without reinstalling. Portable: run the portable updater with '
-                                '--re-anchor-trust. Native: run install.sh --reanchor-trust. If a '
-                                'signed update is pending recovery, run --recover-trust first.'))
+                                'without reinstalling. Both installers use --reanchor-trust '
+                                '(the portable updater also accepts the --re-anchor-trust alias); '
+                                'native runs it via install.sh. If a signed update is pending '
+                                'recovery, run --recover-trust first.'))
     else:
         _finding(checks, 'trust-floor', 'system', 'pass',
                  f'Trust floor is consistent with the installed AppInstall version ({installed}).')
