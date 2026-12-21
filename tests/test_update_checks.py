@@ -127,12 +127,16 @@ class NotificationTests(unittest.TestCase):
         from qt_compat import QtWidgets
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         window = manager.ManagerWindow()
-        with patch('subprocess.run') as run:
+        # GUI-F11: notify-send now runs asynchronously via QProcess instead of a
+        # blocking subprocess.run, so assert the QProcess is started with it.
+        started = []
+        with patch.object(manager, 'QProcess') as qprocess:
+            instance = qprocess.return_value
+            instance.start = lambda program, args=(): started.append(
+                (program, list(args)))
             window._notify_update('v1.4.0')
-            run.assert_called_once()
-            args = run.call_args.args[0]
-            self.assertEqual(args[0], 'notify-send')
-            self.assertIn('v1.4.0', args[2])
+        self.assertTrue(any(program == 'notify-send' for program, _ in started))
+        self.assertTrue(any('v1.4.0' in ' '.join(args) for _, args in started))
         window.close()
 
     def test_notification_skipped_when_disabled(self):
@@ -140,9 +144,10 @@ class NotificationTests(unittest.TestCase):
         from qt_compat import QtWidgets
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         window = manager.ManagerWindow()
-        with patch('subprocess.run') as run:
+        # GUI-F11: when notifications are disabled no QProcess is started.
+        with patch.object(manager, 'QProcess') as qprocess:
             window._notify_update('v1.4.0')
-            run.assert_not_called()
+            qprocess.assert_not_called()
         window.close()
 
     def test_notification_headless_safe(self):
