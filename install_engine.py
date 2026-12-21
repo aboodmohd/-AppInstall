@@ -193,25 +193,36 @@ def _member_bytes(path, name, limit=MEMBER_READ_LIMIT):
         # (e.g. --use-compress-program=... executes during inspection).
         if name.startswith('-'):
             raise ValueError(f'Unsafe archive member name: {name!r}')
+        # E-F4: stream only ``limit + 1`` bytes from bsdtar instead of
+        # communicate()-ing the whole member. A crafted multi-gigabyte member
+        # must not be buffered into RAM just to slice off the first bytes.
         proc = subprocess.Popen(['bsdtar', '-xOf', str(Path(path).resolve()), '--', name],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        chunks = []
+        received = 0
         try:
-            data, _ = proc.communicate(timeout=LIST_TIMEOUT)
-            return data[:limit + 1]
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                data, _ = proc.communicate(timeout=10)
-            except Exception:
-                return b''
-            return data[:limit + 1]
+            while received <= limit:
+                chunk = proc.stdout.read(min(65536, limit + 1 - received))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+            return b''.join(chunks)[:limit + 1]
         except Exception:
+            return b''
+        finally:
             try:
                 proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            try:
                 proc.wait(timeout=10)
             except Exception:
                 pass
-            return b''
 
 
 def _is_own_portable(members):

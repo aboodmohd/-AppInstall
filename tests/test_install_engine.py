@@ -236,6 +236,58 @@ class CliConfirmationTests(unittest.TestCase):
             captured['confirmer']({'inspection': {'name': 'demo', 'kind': 'appimage'}})
 
 
+class MemberReadTests(unittest.TestCase):
+    """E-F4: the bsdtar member fallback must stream a bounded prefix, never
+    buffer an attacker-sized member into RAM."""
+
+    def test_bsdtar_member_read_is_bounded_and_reaps_process(self):
+        limit = 1000
+        huge = b'x' * (16 * 1024 * 1024)
+
+        class FakeStdout:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+                self.total_read = 0
+                self.closed = False
+
+            def read(self, size):
+                chunk = self.data[self.pos:self.pos + size]
+                self.pos += len(chunk)
+                self.total_read += len(chunk)
+                return chunk
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, stdout):
+                self.stdout = stdout
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        stdout = FakeStdout(huge)
+        proc = FakeProc(stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Not a zip and not a tar, so _member_bytes falls through to bsdtar.
+            path = Path(tmp) / 'not-a-tar.bin'
+            path.write_bytes(b'\x00\x01\x02\x03')
+            with patch.object(engine.subprocess, 'Popen', return_value=proc):
+                data = engine._member_bytes(path, 'member', limit=limit)
+        self.assertEqual(len(data), limit + 1)
+        self.assertEqual(data, b'x' * (limit + 1))
+        # Only the bounded prefix was pulled from the pipe, and the child was
+        # killed, its stdout closed and it was reaped.
+        self.assertLessEqual(stdout.total_read, limit + 1)
+        self.assertTrue(stdout.closed)
+        self.assertTrue(proc.killed)
+
+
 class NativeDispatchTests(unittest.TestCase):
     """E-F3: the native deb/rpm dispatch must pass the real installed version,
     refuse downgrades, and never install with a blank installed version."""
