@@ -1194,6 +1194,27 @@ def update_managed(key, new_path):
             'warnings': warnings}
 
 
+def _confirm_install_cli(planned):
+    """Interactive confirmation for the CLI ``--install`` path.
+
+    E-F1: without this, ``--install`` without ``--yes`` passed a null confirmer
+    and ``confirm_plan=False``, so the engine installed silently. Require an
+    explicit answer on a TTY; refuse outright when there is no TTY.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise InstallationCancelled(
+            'Refusing to install without confirmation: re-run with --yes to '
+            'accept the install plan non-interactively.')
+    info = planned.get('inspection', {})
+    label = info.get('name') or info.get('file') or planned.get('backend') or 'this package'
+    print(f"Install {label} ({info.get('kind', 'unknown')})?")
+    try:
+        answer = input('Proceed? [y/N] ').strip().lower()
+    except EOFError:
+        answer = ''
+    return answer in ('y', 'yes')
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     extract = '--extract' in argv
@@ -1224,8 +1245,8 @@ def main(argv=None):
             print(json.dumps(plan(target, preview=preview), indent=2, default=str))
         else:
             outcome = install_file(target, extract=extract,
-                                   confirmer=(lambda p: True) if yes else None,
-                                   confirm_plan=yes)
+                                   confirmer=(lambda p: True) if yes else _confirm_install_cli,
+                                   confirm_plan=True)
             print(json.dumps(outcome, indent=2, default=str))
     except Exception as error:
         print(f'install_engine: {error}', file=sys.stderr)

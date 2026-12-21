@@ -177,6 +177,64 @@ class GenuineAppImageTests(unittest.TestCase):
                                 confirmer=lambda planned: False)
         self.assertFalse(destination.exists() and any(destination.iterdir()))
 
+    def test_cli_install_without_yes_refuses_without_tty(self):
+        # E-F1: `install_engine.py --install X` with no --yes and no TTY must
+        # refuse instead of installing silently.
+        image = self.make_appimage()
+        destination = self.root / 'Applications'
+        with patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            code = engine.main(['--install', str(image)])
+        self.assertEqual(code, 1)
+        self.assertFalse(destination.exists() and any(destination.iterdir()))
+
+
+class CliConfirmationTests(unittest.TestCase):
+    def test_confirm_cli_refuses_without_tty(self):
+        with patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            with self.assertRaises(engine.InstallationCancelled):
+                engine._confirm_install_cli({'inspection': {'name': 'demo', 'kind': 'appimage'}})
+
+    def test_confirm_cli_accepts_and_declines_on_tty(self):
+        planned = {'inspection': {'name': 'demo', 'kind': 'appimage'}}
+        with patch.object(sys.stdin, 'isatty', return_value=True), \
+             patch.object(sys.stdout, 'isatty', return_value=True), \
+             patch('builtins.input', return_value='y'):
+            self.assertTrue(engine._confirm_install_cli(planned))
+        with patch.object(sys.stdin, 'isatty', return_value=True), \
+             patch.object(sys.stdout, 'isatty', return_value=True), \
+             patch('builtins.input', return_value='n'):
+            self.assertFalse(engine._confirm_install_cli(planned))
+
+    def test_main_yes_auto_confirms_and_passes_confirm_plan(self):
+        captured = {}
+
+        def fake_install_file(path, **kwargs):
+            captured.update(kwargs)
+            return {'kind': 'appimage'}
+
+        with patch.object(engine, 'install_file', side_effect=fake_install_file):
+            self.assertEqual(engine.main(['--yes', '--install', 'demo.tar.gz']), 0)
+        self.assertTrue(captured['confirm_plan'])
+        self.assertTrue(captured['confirmer']({'inspection': {}}))
+
+    def test_main_without_yes_uses_interactive_confirmer(self):
+        captured = {}
+
+        def fake_install_file(path, **kwargs):
+            captured.update(kwargs)
+            return {'kind': 'appimage'}
+
+        with patch.object(engine, 'install_file', side_effect=fake_install_file), \
+             patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            self.assertEqual(engine.main(['--install', 'demo.tar.gz']), 0)
+        self.assertTrue(captured['confirm_plan'])
+        self.assertIs(captured['confirmer'], engine._confirm_install_cli)
+        with self.assertRaises(engine.InstallationCancelled):
+            captured['confirmer']({'inspection': {'name': 'demo', 'kind': 'appimage'}})
+
 
 class GenuineDebTests(unittest.TestCase):
     def setUp(self):
