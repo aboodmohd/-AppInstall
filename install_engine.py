@@ -740,12 +740,30 @@ def _install_flatpak_inner(info, kind):
         ref = f'app/{appid}/{arch}/{branch}'
     if not ref or not _APPID.fullmatch(appid):
         raise VerificationError('Could not verify the Flatpak application identity.')
-    probe = subprocess.run(['flatpak', 'info', '--user', ref], capture_output=True)
-    already = probe.returncode == 0
     warnings = []
+    try:
+        probe = subprocess.run(['flatpak', 'info', '--user', ref],
+                               capture_output=True, timeout=60)
+        already = probe.returncode == 0
+    except subprocess.TimeoutExpired:
+        # E-F10: bound the pre-install probe so a hung flatpak cannot block the
+        # install indefinitely. Proceed (flatpak install validates the ref and
+        # is idempotent) and surface the uncertainty as a warning.
+        already = False
+        warnings.append('Could not query the installed Flatpak refs in time; the '
+                        'install will validate the reference.')
     if not already:
         _run_flatpak(['install', '--user', '--noninteractive', '-y', source])
-    _verify(info, dict(application_id=appid, ref=ref))
+    try:
+        _verify(info, dict(application_id=appid, ref=ref))
+    except VerificationError as error:
+        # E-F10: the package was installed but could not be verified. Fail loud
+        # (never silently track an unverified install) but say so, and point at
+        # repair rather than reporting an untracked bare failure.
+        raise VerificationError(
+            'The Flatpak application was installed but could not be verified '
+            f'({error}). Run "appinstall doctor" to inspect it, or remove it with '
+            'flatpak --user uninstall and try again.') from error
     try:
         import launch_monitor
         export = launch_monitor.native_flatpak_export(appid)

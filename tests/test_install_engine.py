@@ -357,6 +357,36 @@ class NativeDispatchTests(unittest.TestCase):
         return {'inspection': info, 'backend': 'native-deb',
                 'mutating_supported': True, 'blocked_until': None}
 
+    def test_flatpak_probe_timeout_is_bounded(self):
+        # E-F10: a hung `flatpak info` probe must not block the install; the
+        # install proceeds and the uncertainty is surfaced as a warning.
+        info = {'file': '/tmp/app.flatpak', 'kind': 'flatpak',
+                'package_id': 'flatpak:org.example.App', 'version': '1.0',
+                'sha256': 'a' * 64, 'size': 10}
+        launched = []
+
+        def fake_run(args, **kwargs):
+            if list(args)[:2] == ['flatpak', 'info']:
+                raise subprocess.TimeoutExpired(list(args), 60)
+            return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        def fake_flatpak(args, **kwargs):
+            launched.append(list(args))
+
+        import launch_monitor
+        with patch.object(engine.subprocess, 'run', side_effect=fake_run), \
+             patch.object(engine, '_flatpak_bundle_ref',
+                          return_value='app/org.example.App/x86_64/stable'), \
+             patch.object(engine, '_run_flatpak', side_effect=fake_flatpak), \
+             patch.object(engine, '_verify'), \
+             patch.object(launch_monitor, 'native_flatpak_export', return_value=None), \
+             patch.object(launch_monitor, 'adopt_flatpak'):
+            result = engine._install_flatpak_inner(info, 'flatpak')
+        # _run_flatpak prepends 'flatpak', so the patched recorder sees the bare
+        # subcommand ('install', ...).
+        self.assertTrue(any(cmd[:1] == ['install'] for cmd in launched))
+        self.assertTrue(any('refs in time' in warning for warning in result['warnings']))
+
     def test_native_install_blocks_downgrade_before_installing(self):
         import contextlib
         import native_backend
