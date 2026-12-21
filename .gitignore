@@ -9,3 +9,6 @@ __pycache__/
 *.log
 .launch-*.tmp
 opencode.rpm
+
+# Leaked test HOME fixtures (should be cleaned by tests; guard against accidents)
+tests/.test-home-*/
