@@ -879,5 +879,108 @@ class UninstallHintTests(unittest.TestCase):
         self.assertNotIn("$0 --uninstall", lines[0])
 
 
+class NativeReanchorTrustTests(unittest.TestCase):
+    """U-F1 native side: --reanchor-trust re-verifies the installed version's
+    official signed release and advances the floor without installing."""
+
+    RELEASE = {
+        "tag_name": "v2.0.1", "draft": False, "prerelease": False,
+        "assets": [
+            {"name": "abood-appinstall-2.0.1-1-any.pkg.tar.zst", "size": 10,
+             "browser_download_url": "https://github.com/aboodmohd/-AppInstall/releases/download/v2.0.1/abood-appinstall-2.0.1-1-any.pkg.tar.zst"},
+            {"name": "SHA256SUMS", "size": 10,
+             "browser_download_url": "https://github.com/aboodmohd/-AppInstall/releases/download/v2.0.1/SHA256SUMS"},
+            {"name": "appinstall-release.json", "size": 10,
+             "browser_download_url": "https://github.com/aboodmohd/-AppInstall/releases/download/v2.0.1/appinstall-release.json"},
+            {"name": "appinstall-release.json.asc", "size": 10,
+             "browser_download_url": "https://github.com/aboodmohd/-AppInstall/releases/download/v2.0.1/appinstall-release.json.asc"},
+        ],
+    }
+
+    def resolve_tag(self, tag, family="arch"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "release.json"
+            path.write_text(json.dumps(self.RELEASE))
+            rc, out, err = run_sourced(
+                f'api_get() {{ cat "{path}"; }}; resolve_release_for_tag {family} {tag}',
+                env_extra={})
+            return rc, out.strip(), err.strip()
+
+    def test_resolve_release_for_tag_rejects_malformed_tag(self):
+        for tag in ("v1.0", "2.0.1", "v1.0.0rc1", "", "vx.y.z"):
+            with self.subTest(tag=tag):
+                rc, _, err = self.resolve_tag(tag)
+                self.assertEqual(rc, 2, err)
+
+    def test_resolve_release_for_tag_enforces_tag_match(self):
+        rc, line, err = self.resolve_tag("v2.0.1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(line.split("|")[0], "v2.0.1")
+        # A different requested tag must be refused even though the release
+        # document is otherwise valid.
+        rc, _, err = self.resolve_tag("v9.9.9")
+        self.assertNotEqual(rc, 0)
+
+    def test_reanchor_refuses_without_installed_package(self):
+        rc, _, err = run_sourced('reanchor_native_trust arch ""')
+        self.assertEqual(rc, 2)
+        self.assertIn("No installed native AppInstall package", err)
+
+    def test_reanchor_dry_run_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "release.json"
+            path.write_text(json.dumps(self.RELEASE))
+            rc, out, err = run_sourced(f"""
+                api_get() {{ cat "{path}"; }}
+                download_to() {{ echo DOWNLOAD >&2; return 0; }}
+                DRY_RUN=1 reanchor_native_trust arch 2.0.1-1
+            """)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("[dry-run]", out)
+            self.assertIn("advance the trust floor", out)
+            self.assertNotIn("DOWNLOAD", err)
+
+    def test_reanchor_advances_floor_and_installs_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "release.json"
+            path.write_text(json.dumps(self.RELEASE))
+            rc, out, err = run_sourced(f"""
+                api_get() {{ cat "{path}"; }}
+                download_to() {{ return 0; }}
+                verify_signed_release() {{ VERIFY=1; return 0; }}
+                verify_checksums() {{ return 0; }}
+                verify_native_payload() {{ return 0; }}
+                installed_version() {{ printf '2.0.1-1\\n'; }}
+                advance_signed_release() {{ ADVANCE=1; return 0; }}
+                install_package_file() {{ echo INSTALL_CALLED >&2; return 1; }}
+                stage_native_evidence() {{ echo STAGE_CALLED >&2; return 1; }}
+                reanchor_native_trust arch 2.0.1-1
+                printf 'VERIFY=%s ADVANCE=%s\\n' "$VERIFY" "$ADVANCE"
+            """)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("VERIFY=1 ADVANCE=1", out)
+            self.assertNotIn("INSTALL_CALLED", err)
+            self.assertNotIn("STAGE_CALLED", err)
+            self.assertIn("re-anchored", out)
+
+    def test_reanchor_refuses_payload_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "release.json"
+            path.write_text(json.dumps(self.RELEASE))
+            rc, out, err = run_sourced(f"""
+                api_get() {{ cat "{path}"; }}
+                download_to() {{ return 0; }}
+                verify_signed_release() {{ return 0; }}
+                verify_checksums() {{ return 0; }}
+                verify_native_payload() {{ return 1; }}
+                installed_version() {{ printf '2.0.1-1\\n'; }}
+                advance_signed_release() {{ echo ADVANCE_CALLED >&2; return 0; }}
+                reanchor_native_trust arch 2.0.1-1
+            """)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("payload does not match", err)
+            self.assertNotIn("ADVANCE_CALLED", err)
+
+
 if __name__ == "__main__":
     unittest.main()
