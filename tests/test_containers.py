@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -156,6 +157,36 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(repair.registry['deb:x']['status'], 'needs-repair')
             finally:
                 repair.close()
+
+    # --- E-F6 / E-F7 regression: bounded package cache + bounded inspect ---
+
+    def test_prune_package_cache_removes_unreferenced_old_entries(self):
+        packages = c.state_dir()/'packages'
+        packages.mkdir(parents=True, exist_ok=True)
+        orphan_old = packages/('a'*64 + '.deb')
+        orphan_old.write_bytes(b'x')
+        os.utime(orphan_old, (0, 0))  # far outside any grace window
+        orphan_recent = packages/('b'*64 + '.deb')
+        orphan_recent.write_bytes(b'y')
+        referenced = packages/('c'*64 + '.rpm')
+        referenced.write_bytes(b'z')
+        registry = {'deb:app': {'sha256': 'c'*64}}
+        removed = c.prune_package_cache(grace_seconds=3600, now=time.time(),
+                                        registry=registry)
+        self.assertIn(orphan_old.name, removed)
+        self.assertNotIn(orphan_recent.name, removed)  # within grace window
+        self.assertFalse(orphan_old.exists())
+        self.assertTrue(orphan_recent.exists())
+        self.assertTrue(referenced.exists())  # referenced entries are never pruned
+
+    def test_inspect_package_refuses_oversized_file(self):
+        big = self.root/'huge.rpm'
+        with big.open('wb') as stream:
+            stream.truncate(4096)  # sparse: a real size without real bytes
+        with patch.object(c, 'MAX_PACKAGE_BYTES', 1024):
+            with self.assertRaises(ValueError) as caught:
+                c.inspect_package(big)
+        self.assertIn('too large', str(caught.exception))
 
     def test_fresh_install_proceeds_when_package_query_fails(self):
         engine = self.engine()

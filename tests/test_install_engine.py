@@ -96,6 +96,26 @@ class DetectionTests(unittest.TestCase):
                        'manager_qml.py': '# code\n'})
         self.assertEqual(engine.detect(archive)['kind'], 'appinstall-portable')
 
+    def test_renamed_arch_package_detected_by_content(self):
+        # E-F13: a root-level .PKGINFO makes it an Arch package even when the
+        # archive name does not end in .pkg.tar.{zst,xz}.
+        archive = self.root / 'mystery-renamed.tar.gz'
+        _tar(archive, {
+            '.PKGINFO': 'pkgname = cool\npkgver = 1.2\npkgrel = 1\narch = x86_64\n',
+            'usr/bin/cool': '#!/bin/sh\necho cool\n',
+        }, mode='w:gz')
+        self.assertEqual(engine.detect(archive)['kind'], 'arch-package')
+
+    def test_nested_pkginfo_decoy_is_not_an_arch_package(self):
+        # E-F13: only a ROOT-level .PKGINFO counts; a nested decoy inside a
+        # portable archive must not be mistaken for a privileged pacman payload.
+        archive = self.root / 'decoy.tar.gz'
+        _tar(archive, {
+            'payload/.PKGINFO': 'pkgname = decoy\npkgver = 1.0\n',
+            'payload/run.sh': '#!/bin/sh\necho hi\n',
+        }, mode='w:gz')
+        self.assertNotEqual(engine.detect(archive)['kind'], 'arch-package')
+
     def test_zip_symlink_member_is_flagged_not_followed(self):
         archive = self.root / 'linked.zip'
         with zipfile.ZipFile(archive, 'w') as bundle:

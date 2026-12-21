@@ -73,7 +73,17 @@ def install(info):
         args = [manager,'--assumeyes','upgrade' if info['installed'] else 'install',info['file']]
     else:
         args = [manager,'--non-interactive','install','--no-allow-downgrade',info['file']]
-    subprocess.run(['pkexec',*args], stdin=subprocess.DEVNULL, check=True)
+    # E-F9: capture the helper's output so a failure surfaces an actionable,
+    # bounded detail instead of a bare "exit status 1".
+    try:
+        result = subprocess.run(['pkexec',*args], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+    except OSError as error:
+        raise RuntimeError('Could not run the authentication helper: '+str(error))
+    if result.returncode:
+        detail = (result.stderr or result.stdout or '').strip()[-2000:]
+        raise RuntimeError('Package manager failed (exit '+str(result.returncode)+').'+
+                           (' Detail: '+detail if detail else ''))
     print('Installation complete. Find the application in your application menu.')
 
 if __name__ == '__main__':

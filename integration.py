@@ -381,8 +381,15 @@ with registration_transaction() as (transaction, container_guard):
         # transaction committed; it never replaces an existing floor.
         evidence = release_manifest.authenticated_install_path()
         if os.path.lexists(evidence):
-            incoming = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
-                                 (root / 'appinstall').read_bytes())[1].decode()
+            # E-F11: a missing/unparseable VERSION line must produce a clean
+            # error, not a TypeError from indexing a None match.
+            version_match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                                      (root / 'appinstall').read_bytes())
+            if not version_match:
+                raise SystemExit(
+                    'AppInstall authenticated install could not read the release '
+                    'version from the packaged launcher; nothing was recorded.')
+            incoming = version_match[1].decode()
             try:
                 recorded = release_manifest.initialize_authenticated_trust(evidence, incoming)
                 if not recorded:

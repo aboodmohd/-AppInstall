@@ -273,14 +273,27 @@ def detect(path, url_hint=None):
         except (ValueError, OSError, zipfile.BadZipFile) as error:
             raise UnknownFormatError(f'{path.name}: archive cannot be listed: {error}')
         names = [m['name'] for m in members]
-        # Arch packages are privileged (pacman): require a root-level
-        # .PKGINFO in a .pkg.tar.{zst,xz} package, never a nested decoy
-        # .PKGINFO inside an arbitrary portable archive.
-        def _root_pkginfo(n):
-            return (n[2:] if n.startswith('./') else n) == '.PKGINFO'
-        if any(_root_pkginfo(n) for n in names) and \
-                path.name.lower().endswith(('.pkg.tar.zst', '.pkg.tar.xz')):
-            return found('arch-package', 'archive-listing-pkginfo', 'listed-content')
+        # E-F13: Arch packages are identified by their content, not their file
+        # name. A root-level .PKGINFO whose bytes look like a pacman control
+        # file is an Arch package even when the archive has been renamed; a
+        # nested decoy .PKGINFO inside an arbitrary portable archive still does
+        # not match (only a root-level entry is considered).
+        def _root_pkginfo_member():
+            for member in members:
+                member_name = member['name']
+                stripped = member_name[2:] if member_name.startswith('./') else member_name
+                if stripped == '.PKGINFO':
+                    return member
+            return None
+        pkginfo_member = _root_pkginfo_member()
+        if pkginfo_member is not None:
+            try:
+                pkginfo_head = _member_bytes(path, pkginfo_member['name'],
+                                             4096).decode('utf-8', 'replace')
+            except (ValueError, OSError):
+                pkginfo_head = ''
+            if 'pkgname' in pkginfo_head or 'pkgver' in pkginfo_head:
+                return found('arch-package', 'archive-listing-pkginfo', 'listed-content')
         if _is_own_portable(members):
             return found('appinstall-portable', 'archive-listing-own-dist', 'listed-content')
         if is_zip and any(n.startswith(('objects/', 'refs/')) or n in ('metadata', 'summary')

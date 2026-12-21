@@ -73,6 +73,52 @@ def registry_record(key):
     return record if isinstance(record, dict) else None
 
 
+def referenced_package_digests(registry=None):
+    """Lower-cased sha256 digests referenced by any container registry record."""
+    if registry is None:
+        try:
+            registry = json.loads((state_dir()/'registry.json').read_text())
+        except (OSError, ValueError):
+            registry = {}
+    digests = set()
+    if isinstance(registry, dict):
+        for record in registry.values():
+            if isinstance(record, dict) and isinstance(record.get('sha256'), str):
+                digests.add(record['sha256'].lower())
+    return digests
+
+
+def prune_package_cache(grace_seconds=86400, now=None, registry=None):
+    """E-F6: bound the content-addressed package cache.
+
+    Passive previews stage a cache entry (``packages/<sha256>.<kind>``) that is
+    never installed; without pruning this grows without bound. Remove entries
+    that no registry record references and that are older than the grace
+    window. Referenced entries are always kept, and nothing is deleted inside
+    the grace window. Returns the removed file names.
+    """
+    packages = state_dir()/'packages'
+    if not packages.is_dir() or packages.is_symlink():
+        return []
+    referenced = referenced_package_digests(registry)
+    now = time.time() if now is None else now
+    removed = []
+    for entry in sorted(packages.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        stem = entry.name.split('.', 1)[0].lower()
+        if stem in referenced:
+            continue
+        try:
+            if now - entry.stat().st_mtime < grace_seconds:
+                continue
+            entry.unlink()
+            removed.append(entry.name)
+        except OSError:
+            continue
+    return removed
+
+
 # Bounded lifetime for streamed (PROGRESS) container commands. The non-stream
 # path already relies on subprocess.run's timeout; the streaming path below
 # enforces the same wall-clock bound so a silent child cannot hang the GUI.
@@ -193,13 +239,30 @@ def rpm_header(data, offset):
     return tags, end
 
 
+# E-F7: package inspection loads the file into memory; cap it so a hostile or
+# accidentally huge package cannot exhaust RAM. A clean refusal beats an OOM.
+MAX_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _read_package(path, limit):
+    size = path.stat().st_size
+    if size > limit:
+        raise ValueError('Package is too large to inspect safely (' + str(size) +
+                         ' bytes; limit ' + str(limit) + ').')
+    with path.open('rb') as stream:
+        data = stream.read()
+    if len(data) > limit:
+        raise ValueError('Package grew beyond the inspectable size limit while reading.')
+    return data
+
+
 def inspect_package(file):
     path = Path(file).resolve(strict=True)
     kind = path.suffix.lower().lstrip('.')
     if kind not in SPECS:
         raise ValueError('Expected a .deb or .rpm file')
     require_backend_tools('bsdtar')
-    data = path.read_bytes()
+    data = _read_package(path, MAX_PACKAGE_BYTES)
     if kind == 'deb':
         members = deb_members(data)
         if members.get('debian-binary') != b'2.0\n':
@@ -451,7 +514,20 @@ class Engine:
                     validate_apt_sources(self.enter(info, ['cat', path]).decode())
         elif info['kind'] != 'deb':
             repos = self.enter(info,['dnf','repolist','--enabled']).decode()
-            ids = [line.split()[0] for line in repos.splitlines() if line.strip() and not line.lower().startswith(('repo id','updating','repositories'))]
+            # E-F8: dnf4 prints a "repo id" header while dnf5 prints "Repo-id"
+            # (and casing varies). Normalise the first token — drop case and
+            # non-alphanumerics — so any header variant is skipped instead of
+            # being mistaken for a repository id and failing the allowlist.
+            header_markers = {'repoid', 'updating', 'repositories'}
+            ids = []
+            for line in repos.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                first = line.split()[0]
+                if re.sub(r'[^a-z0-9]', '', first.lower()) in header_markers:
+                    continue
+                ids.append(first)
             if any(repo not in ('fedora','updates','fedora-cisco-openh264') for repo in ids):
                 raise RuntimeError('Container contains unrecognized repositories. Review enabled repositories before continuing.\n'+repos)
 
