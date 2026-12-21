@@ -445,6 +445,70 @@ class LiveManagerRefreshTests(unittest.TestCase):
         self.assertEqual([a['key'] for a in self.window.filtered], ['deb:second'])
         self.assertEqual(len(self.window.cards), 1)
 
+    # --- GUI-F1 / GUI-F2 / GUI-F5 regressions -------------------------------
+
+    def test_failed_install_clears_update_tag_and_emits_signal(self):
+        from unittest.mock import Mock, patch
+        self.window.update_status.setText('Update did not complete')
+        self.window.update_tag = 'v1.0.0'
+        emitted = []
+        self.window.updateTagChanged.connect(emitted.append)
+        with patch.object(manager, 'update_process_command', return_value=('true', [])), \
+             patch.object(self.window, 'update_process', Mock()):
+            self.window._check_updates(manual=True)
+        self.assertEqual(self.window.update_tag, '')
+        self.assertEqual(emitted, [''])
+
+    def test_failed_update_check_classifies_without_nameerror(self):
+        from unittest.mock import Mock, patch
+        self.window.update_operation = 'check'
+        self.window.update_manual = False
+        process = Mock()
+        process.readAll.return_value = b'error: unable to access repository'
+        with patch.object(self.window, 'update_process', process), \
+             patch.object(self.window, '_show_update_details') as details:
+            self.window._update_finished(1, manager.QProcess.ExitStatus.NormalExit)
+        self.assertIn('Update check failed', self.window.update_status.text())
+        details.assert_not_called()
+
+    def test_app_update_worker_runs_update_off_thread(self):
+        import threading
+        from unittest.mock import patch
+        calls = []
+
+        def fake_update(app):
+            calls.append(threading.get_ident())
+            return 'Flatpak update completed.'
+
+        app = {'format': 'flatpak', 'name': 'X', 'key': 'flatpak:org.example.X',
+               'raw': {'appid': 'org.example.X'}}
+        with patch.object(manager, 'update_app', side_effect=fake_update):
+            worker = manager.AppUpdateWorker(app)
+            results = []
+            worker.done.connect(results.append)
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+        self.assertEqual(len(calls), 1)
+        self.assertNotEqual(calls[0], threading.get_ident())
+        self.assertEqual(results, ['Flatpak update completed.'])
+
+    def test_update_app_spawns_worker_instead_of_blocking(self):
+        from unittest.mock import Mock, patch
+        from qt_compat import QtWidgets
+        app = {'format': 'flatpak', 'name': 'X', 'key': 'flatpak:org.example.X',
+               'raw': {'appid': 'org.example.X'}}
+        worker = Mock()
+        worker.isRunning.return_value = False
+        with patch.object(manager, 'can_update', return_value=True), \
+             patch.object(QtWidgets.QMessageBox, 'question',
+                          return_value=QtWidgets.QMessageBox.StandardButton.Yes), \
+             patch.object(manager, 'AppUpdateWorker', return_value=worker) as spawn:
+            self.window._update_app(app)
+        spawn.assert_called_once()
+        self.assertTrue(worker.start.called)
+        self.assertIs(self.window._update_worker, worker)
+
 
 class RecordTests(unittest.TestCase):
     def setUp(self):

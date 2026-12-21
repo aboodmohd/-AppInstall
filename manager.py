@@ -978,6 +978,26 @@ class InventoryLoader(QThread):
             self.failed.emit(str(error))
 
 
+class AppUpdateWorker(QThread):
+    """Run a backend app update off the GUI thread.
+
+    ``flatpak update`` can block for minutes (up to the 600 s backend timeout);
+    running it inline froze the whole window. This keeps the GUI responsive.
+    """
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self._app = app
+
+    def run(self):
+        try:
+            self.done.emit(update_app(self._app))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
 class AppCard(QWidget):
     """One application card: icon, summary, status and permitted actions."""
 
@@ -1742,6 +1762,10 @@ def terminate_update_tree(process):
 class ManagerWindow(QMainWindow):
     """Main window of the Installed Applications Manager."""
 
+    # Emitted when a detected failed update clears the pending update tag, so
+    # any embedded view (e.g. the QML bridge) can reset its update banner.
+    updateTagChanged = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('AppInstall — My Applications')
@@ -1753,6 +1777,7 @@ class ManagerWindow(QMainWindow):
         self.cards = {}
         self.favorites = set(settings.read().get('favorites', []))
         self.loader = None
+        self._update_worker = None
         self.setAcceptDrops(True)
         self.batch_dialog = None
         self._inventory_revision = inventory_signature()
@@ -2128,12 +2153,28 @@ class ManagerWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
-        try:
-            message = update_app(app)
-            QMessageBox.information(self, 'AppInstall', message)
-            self.refresh()
-        except Exception as error:
-            QMessageBox.warning(self, 'AppInstall', 'Update failed: '+str(error))
+        worker = getattr(self, '_update_worker', None)
+        if worker is not None and worker.isRunning():
+            QMessageBox.information(
+                self, 'AppInstall', 'An application update is already running.')
+            return
+        worker = AppUpdateWorker(app, self)
+        self._update_worker = worker
+        worker.done.connect(self._app_update_finished)
+        worker.failed.connect(self._app_update_failed)
+        self.setUpdatesEnabled(False)
+        worker.start()
+
+    def _app_update_finished(self, message):
+        self._update_worker = None
+        self.setUpdatesEnabled(True)
+        QMessageBox.information(self, 'AppInstall', message)
+        self.refresh()
+
+    def _app_update_failed(self, error):
+        self._update_worker = None
+        self.setUpdatesEnabled(True)
+        QMessageBox.warning(self, 'AppInstall', 'Update failed: '+str(error))
 
     def _uninstall_app(self, app):
         if not can_uninstall(app):
@@ -2280,6 +2321,7 @@ class ManagerWindow(QMainWindow):
             except OSError:
                 pass
             import re
+            from update_engine import classify_update_failure
             match = re.search(r'^APPINSTALL_UPDATE=(v[0-9]+\.[0-9]+\.[0-9]+)$', output, re.M)
             if ok and match:
                 self.update_tag = match[1]
@@ -2290,7 +2332,7 @@ class ManagerWindow(QMainWindow):
             elif ok:
                 self.update_status.setText('AppInstall is up to date')
             else:
-                category, title, action = update_engine.classify_update_failure(output)
+                category, title, action = classify_update_failure(output)
                 self.update_status.setText('Update check failed: ' + category)
                 if self.update_manual:
                     self._show_update_details(
@@ -2341,6 +2383,12 @@ class ManagerWindow(QMainWindow):
             if not loader.wait(3000):
                 event.ignore()
                 return
+        worker = getattr(self, '_update_worker', None)
+        if worker is not None and worker.isRunning():
+            # flatpak update cannot be interrupted safely; refuse to close while
+            # it runs so the worker thread is never orphaned.
+            event.ignore()
+            return
         if self.batch_dialog is not None and self.batch_dialog.process is not None:
             self.batch_dialog.reject()
             event.ignore()
