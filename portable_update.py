@@ -27,6 +27,7 @@ from source_transaction import file_digest, sync_dir
 
 REPO = "aboodmohd/-AppInstall"
 API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest"
+API_RELEASES = "https://api.github.com/repos/" + REPO + "/releases/"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 MAX_JSON = 1024 * 1024
 MAX_ARCHIVE = 100 * 1024 * 1024
@@ -66,7 +67,9 @@ def _fetch(url, destination=None, limit=MAX_JSON):
     opener = urllib.request.build_opener(SafeRedirect())
     request = urllib.request.Request(url, headers={
         "User-Agent": "AppInstall-portable-update/1.8",
-        "Accept": "application/vnd.github+json" if url == API_URL else "application/octet-stream",
+        "Accept": ("application/vnd.github+json"
+                   if url == API_URL or url.startswith(API_RELEASES)
+                   else "application/octet-stream"),
     })
     try:
         with opener.open(request, timeout=25) as response:
@@ -140,6 +143,21 @@ def current_release():
         return parse_release(json.loads(payload.decode("utf-8")))
     except (ValueError, UnicodeError, TypeError) as error:
         raise PortableUpdateError("Invalid GitHub stable release response.") from error
+
+
+def release_for_tag(tag):
+    """Return the official published stable release metadata for one exact tag."""
+    if not isinstance(tag, str) or not tag.startswith("v") or not VERSION.fullmatch(tag[1:]):
+        raise PortableUpdateError("Invalid stable release tag.")
+    url = API_RELEASES + "tags/" + urllib.parse.quote(tag, safe="")
+    payload, _, _ = _fetch(url, limit=MAX_JSON)
+    try:
+        release = parse_release(json.loads(payload.decode("utf-8")))
+    except (ValueError, UnicodeError, TypeError) as error:
+        raise PortableUpdateError("Invalid GitHub stable release response.") from error
+    if release[1] != tag:
+        raise PortableUpdateError("Published release tag does not match the requested tag.")
+    return release
 
 
 def _version(text):
@@ -410,6 +428,94 @@ def apply_update(tag, installation, release, downloader=_fetch):
     return release_tag
 
 
+def reanchor_trust(installation, tag=None, downloader=_fetch):
+    """Re-anchor the trust floor to the installed version's signed official release."""
+    current, launcher, state = installation
+    expected_tag = "v" + current
+    if tag is not None and tag != expected_tag:
+        raise PortableUpdateError(
+            "Re-anchoring accepts only the installed version's release tag (" + expected_tag + ").")
+    release = release_for_tag(expected_tag)
+    version, release_tag, archive, manifest, signed_manifest, signature, next_signature = release
+    if release_tag != expected_tag or version != current:
+        raise PortableUpdateError("Published release does not describe the installed version.")
+    with tempfile.TemporaryDirectory(prefix="appinstall-reanchor-",
+                                     dir=_staging_root_or_error(expected_bytes=MAX_ARCHIVE)) as temp:
+        directory = Path(temp)
+        checksum, _, checksum_size = downloader(manifest["url"], limit=MAX_JSON)
+        if checksum_size != manifest["size"]:
+            raise PortableUpdateError("Checksum manifest length changed during download.")
+        signed, _, signed_size = downloader(signed_manifest["url"], limit=MAX_JSON)
+        if signed_size != signed_manifest["size"]:
+            raise PortableUpdateError("Signed release manifest length changed during download.")
+        signature_bytes, _, signature_size = downloader(signature["url"], limit=MAX_SIGNATURE)
+        if signature_size != signature["size"]:
+            raise PortableUpdateError("Release signature length changed during download.")
+        next_signature_bytes = None
+        if next_signature is not None:
+            next_signature_bytes, _, next_signature_size = downloader(
+                next_signature["url"], limit=MAX_SIGNATURE)
+            if next_signature_size != next_signature["size"]:
+                raise PortableUpdateError("Rotation signature length changed during download.")
+        manifest_file = directory / "appinstall-release.json"
+        signature_file = directory / "appinstall-release.json.asc"
+        next_signature_file = directory / "appinstall-release.json.next.asc"
+        sums_file = directory / "SHA256SUMS"
+        manifest_file.write_bytes(signed)
+        signature_file.write_bytes(signature_bytes)
+        sums_file.write_bytes(checksum)
+        if next_signature_bytes is not None:
+            next_signature_file.write_bytes(next_signature_bytes)
+        floor = _read_floor()
+        try:
+            authenticated = release_manifest.verify_manifest(
+                manifest_file, signature_file, sums_path=sums_file, tag=release_tag,
+                expected_names={"portable": archive["name"]},
+                next_signature_path=next_signature_file if next_signature_bytes is not None else None,
+                authorized_public_key=floor.get("authorized_public_key"),
+                authorized_fingerprint=floor.get("authorized_fingerprint"))
+            if authenticated["release"] != current:
+                raise PortableUpdateError("Signed release does not describe the installed version.")
+            verified_archive = release_manifest.artifact(authenticated, "portable")
+        except release_manifest.ManifestError as error:
+            raise PortableUpdateError("Release authentication failed: " + str(error)) from error
+        next_fingerprint = (release_manifest.public_key_fingerprint(authenticated["next_key"])
+                            if authenticated.get("next_key") else None)
+        archive_file = directory / archive["name"]
+        _, received, archive_size = downloader(archive["url"], destination=archive_file, limit=MAX_ARCHIVE)
+        if archive_size != archive["size"] or archive_size != verified_archive["size"] \
+                or received != verified_archive["sha256"]:
+            raise PortableUpdateError("Archive hash or size does not match SHA256SUMS.")
+        folder = unpack_archive(archive_file, directory, version)
+        with _portable_update_lock() as pending:
+            if os.path.lexists(pending):
+                raise TrustStateRecoveryRequired(
+                    "An earlier portable update has pending signed evidence; recovery is required.")
+            source_fd = os.open(state / ".source-update.lock",
+                                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(source_fd, "w") as source_lock:
+                fcntl.flock(source_lock, fcntl.LOCK_EX)
+                if (os.path.lexists(state / ".source-update")
+                        or os.path.lexists(state / ".source-update-quarantine")):
+                    raise TrustStateRecoveryRequired(
+                        "Recover the interrupted source transaction before re-anchoring trust.")
+                floor = _read_floor()
+                again, actual_launcher, actual_state = require_user_install()
+                if (again != current or actual_launcher.resolve() != launcher.resolve()
+                        or actual_state.resolve() != state.resolve()):
+                    raise TrustStateRecoveryRequired(
+                        "Installed portable version changed during trust re-anchoring.")
+                _check_installed_payload(folder, launcher, state)
+                try:
+                    trust_digest = release_manifest.check_sequence(authenticated, floor)
+                    release_manifest.advance_trust_state(
+                        authenticated, trust_digest, next_fingerprint=next_fingerprint)
+                except release_manifest.TrustStateError as error:
+                    raise TrustStateRecoveryRequired(
+                        "Portable trust re-anchoring was refused: " + str(error)) from error
+    return expected_tag
+
+
 def _read_floor(allow_legacy_missing=False):
     try:
         return release_manifest.read_trust_state()
@@ -581,9 +687,15 @@ def main(argv=None):
     actions.add_argument("--desktop-check", "--check", action="store_true")
     actions.add_argument("--desktop-update", "--update", metavar="VERSION_TAG")
     actions.add_argument("--recover-trust", action="store_true")
+    actions.add_argument("--re-anchor-trust", metavar="TAG", nargs="?", const="",
+                         help="re-verify the installed version's official release and re-anchor trust")
     options = parser.parse_args(argv)
     try:
         installation = require_user_install()
+        if options.re_anchor_trust is not None:
+            reanchor_trust(installation, options.re_anchor_trust or None)
+            print("Trust state re-anchored for installed v" + installation[0] + ".")
+            return 0
         if options.recover_trust:
             if reconcile_trust(installation):
                 print("Trust state reconciled for installed v" + installation[0] + ".")

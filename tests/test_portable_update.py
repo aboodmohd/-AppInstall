@@ -289,6 +289,146 @@ class PortableInstallTests(unittest.TestCase):
         self.assertFalse((state_path.parent / "portable-update-pending").exists())
         self.assertEqual(json.loads(state_path.read_text())["sequence"], 10)
 
+    # --- U-F1 regression: --re-anchor-trust re-verifies the installed
+    # version's official signed release and re-anchors the trust floor without
+    # reinstalling, and refuses replays, conflicting manifests and bad tags. ---
+
+    def _signed_reanchor_release(self, version, sequence, content):
+        """Genuine signed release tuple + a downloader serving its assets."""
+        from tests.test_release_manifest import artifact_set, generate_key, manifest, sign
+        gnupg = Path(self.tmp.name) / ("reanchor-gnupg-" + version + "-" + str(sequence))
+        fingerprint, public = generate_key(gnupg, "Reanchor <re@example.invalid>")
+        digest = hashlib.sha256(content).hexdigest()
+        artifacts = artifact_set(version)
+        for item in artifacts:
+            if item["family"] == "portable":
+                item.update(size=len(content), sha256=digest)
+        value = manifest(release=version, sequence=sequence, artifacts=artifacts)
+        manifest_file = Path(self.tmp.name) / ("release-" + version + "-" + str(sequence) + ".json")
+        manifest_file.write_text(json.dumps(value, sort_keys=True))
+        signature_file = Path(self.tmp.name) / ("release-" + version + "-" + str(sequence) + ".asc")
+        sign(gnupg, fingerprint, manifest_file, signature_file)
+        sums = portable.release_manifest.sha256sums_text(value).encode()
+        signed = manifest_file.read_bytes()
+        signature = signature_file.read_bytes()
+        release = portable.parse_release(stable(version))
+        release[2]["size"] = len(content)
+        release[3]["size"] = len(sums)
+        release[4]["size"] = len(signed)
+        release[5]["size"] = len(signature)
+
+        def downloader(url, destination=None, limit=0):
+            if destination is None:
+                if url.endswith(".asc"):
+                    return signature, "", len(signature)
+                if url.endswith(".json"):
+                    return signed, "", len(signed)
+                return sums, "", len(sums)
+            destination.write_bytes(content)
+            return None, digest, len(content)
+
+        return release, fingerprint, public, downloader
+
+    def _install_matching_payload(self, content, version):
+        """Place the signed archive's files where an installed tree would be."""
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / ("appinstall-" + version + "-portable.tar.gz")
+            archive.write_bytes(content)
+            folder = portable.unpack_archive(archive, Path(tmp), version)
+            launcher = self.bin / "abood-appinstall"
+            launcher.write_bytes((folder / "appinstall").read_bytes())
+            launcher.chmod(0o755)
+            for path in folder.glob("*.py"):
+                (self.state / path.name).write_bytes(path.read_bytes())
+            for directory in ("manager_ui", "install_ui"):
+                source = folder / directory
+                if source.is_dir():
+                    for path in source.rglob("*"):
+                        if path.is_file():
+                            target = self.state / path.relative_to(folder)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(path.read_bytes())
+        deployment = self.state / "deployment.json"
+        if deployment.exists():
+            deployment.unlink()
+
+    def _write_floor(self, sequence, release, fingerprint, public, manifest_sha256=None):
+        floor = {"schema": 1, "sequence": sequence,
+                 "manifest_sha256": manifest_sha256 or
+                 hashlib.sha256(("floor-" + release + "-" + str(sequence)).encode()).hexdigest(),
+                 "release": release,
+                 "authorized_fingerprint": fingerprint, "authorized_public_key": public}
+        path = portable.release_manifest.trust_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(floor, sort_keys=True))
+        path.chmod(0o600)
+        return floor
+
+    def test_reanchor_advances_trapped_floor_to_official_release(self):
+        self.require_nonroot()
+        content = archive_bytes("1.8.1")
+        release, fingerprint, public, downloader = \
+            self._signed_reanchor_release("1.8.1", 102, content)
+        self._install_matching_payload(content, "1.8.1")
+        self._write_floor(101, "1.8.0", fingerprint, public)
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        with patch.object(portable, "release_for_tag", return_value=release), \
+             patch.object(portable, "require_user_install", return_value=installation):
+            self.assertEqual(portable.reanchor_trust(installation, downloader=downloader), "v1.8.1")
+        floor = json.loads(portable.release_manifest.trust_state_path().read_text())
+        self.assertEqual(floor["sequence"], 102)
+        self.assertEqual(floor["release"], "1.8.1")
+
+    def test_reanchor_refuses_replay_of_older_sequence(self):
+        self.require_nonroot()
+        content = archive_bytes("1.8.1")
+        release, fingerprint, public, downloader = \
+            self._signed_reanchor_release("1.8.1", 101, content)
+        self._install_matching_payload(content, "1.8.1")
+        self._write_floor(102, "1.8.1", fingerprint, public)
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        with patch.object(portable, "release_for_tag", return_value=release), \
+             patch.object(portable, "require_user_install", return_value=installation):
+            with self.assertRaises(portable.TrustStateRecoveryRequired):
+                portable.reanchor_trust(installation, downloader=downloader)
+        self.assertEqual(json.loads(portable.release_manifest.trust_state_path().read_text())["sequence"], 102)
+
+    def test_reanchor_refuses_different_manifest_at_same_sequence(self):
+        self.require_nonroot()
+        content = archive_bytes("1.8.1")
+        # Floor records a different digest at sequence 102; the official
+        # release at the same sequence is a different manifest.
+        release, fingerprint, public, downloader = \
+            self._signed_reanchor_release("1.8.1", 102, content)
+        floor_digest = hashlib.sha256(b"a different manifest at sequence 102").hexdigest()
+        self._install_matching_payload(content, "1.8.1")
+        self._write_floor(102, "1.8.1", fingerprint, public, manifest_sha256=floor_digest)
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        with patch.object(portable, "release_for_tag", return_value=release), \
+             patch.object(portable, "require_user_install", return_value=installation):
+            with self.assertRaises(portable.TrustStateRecoveryRequired):
+                portable.reanchor_trust(installation, downloader=downloader)
+
+    def test_reanchor_rejects_wrong_tag_argument(self):
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        with self.assertRaises(portable.PortableUpdateError):
+            portable.reanchor_trust(installation, tag="v9.9.9")
+
+    def test_reanchor_refuses_mismatched_installed_payload(self):
+        self.require_nonroot()
+        content = archive_bytes("1.8.1")
+        release, fingerprint, public, downloader = \
+            self._signed_reanchor_release("1.8.1", 102, content)
+        self._install_matching_payload(content, "1.8.1")
+        # Corrupt one installed source file so it no longer matches the archive.
+        (self.state / "integration.py").write_text("# tampered after install\n")
+        self._write_floor(101, "1.8.0", fingerprint, public)
+        installation = ("1.8.1", self.bin / "abood-appinstall", self.state)
+        with patch.object(portable, "release_for_tag", return_value=release), \
+             patch.object(portable, "require_user_install", return_value=installation):
+            with self.assertRaises(portable.TrustStateRecoveryRequired):
+                portable.reanchor_trust(installation, downloader=downloader)
+
     def test_bad_digest_or_tag_cannot_call_install(self):
         release = portable.parse_release(stable())
         archive = archive_bytes("1.8.1")

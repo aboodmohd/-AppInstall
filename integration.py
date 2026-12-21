@@ -384,7 +384,24 @@ with registration_transaction() as (transaction, container_guard):
             incoming = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
                                  (root / 'appinstall').read_bytes())[1].decode()
             try:
-                release_manifest.initialize_authenticated_trust(evidence, incoming)
+                recorded = release_manifest.initialize_authenticated_trust(evidence, incoming)
+                if not recorded:
+                    # False means the floor/era already existed. The evidence is
+                    # only redundant when the existing floor matches it; a
+                    # differing floor must never silently destroy the proof.
+                    floor = release_manifest.read_trust_state()
+                    try:
+                        retained = json.loads(evidence.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        retained = {}
+                    matches = (isinstance(retained, dict)
+                               and floor.get('sequence') == retained.get('sequence')
+                               and floor.get('manifest_sha256') == retained.get('manifest_sha256')
+                               and floor.get('release') == retained.get('release'))
+                    if not matches:
+                        raise release_manifest.TrustStateError(
+                            'A differing trust floor already exists; '
+                            'authenticated install evidence was preserved.')
                 os.unlink(evidence)
             except release_manifest.TrustStateError as error:
                 raise SystemExit(
