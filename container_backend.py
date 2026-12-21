@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 from urllib.parse import urlparse
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -72,15 +73,48 @@ def registry_record(key):
     return record if isinstance(record, dict) else None
 
 
+# Bounded lifetime for streamed (PROGRESS) container commands. The non-stream
+# path already relies on subprocess.run's timeout; the streaming path below
+# enforces the same wall-clock bound so a silent child cannot hang the GUI.
+PROGRESS_TIMEOUT = 600
+
+
+def _terminate(process):
+    """Best-effort kill + reap + pipe close; never raises."""
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        pass
+    try:
+        process.stdout.close()
+    except OSError:
+        pass
+
+
 def command(args, **kwargs):
     reporter = PROGRESS.get()
     if reporter and 'input' not in kwargs:
+        timeout = kwargs.pop('timeout', PROGRESS_TIMEOUT)
         process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
         chunks = []
-        for line in iter(process.stdout.readline,b''):
-            chunks.append(line); reporter(line.decode(errors='replace').rstrip())
-        process.stdout.close()
-        status = process.wait(); content = b''.join(chunks)
+        deadline = time.monotonic() + timeout
+        try:
+            for line in iter(process.stdout.readline, b''):
+                if time.monotonic() > deadline:
+                    raise RuntimeError('Container command exceeded its time limit.')
+                chunks.append(line); reporter(line.decode(errors='replace').rstrip())
+            process.stdout.close()
+            status = process.wait(timeout=max(1, deadline - time.monotonic()))
+            content = b''.join(chunks)
+        except BaseException:
+            # Reporter or I/O failure (or timeout): never orphan the child,
+            # its stdout pipe, or a zombie. E-F2 cleanup guarantee.
+            _terminate(process)
+            raise
     else:
         kwargs.setdefault('timeout', 120)
         result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)

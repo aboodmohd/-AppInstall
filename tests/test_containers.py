@@ -83,6 +83,53 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(record['status'], 'installed')
         self.assertFalse(any('dnf' in args or 'install' in args for args in calls))
 
+    # --- E-F2 regression: streamed container commands must reap their child on
+    # reporter/I/O failure and must not hang forever. ---
+
+    def _run_progress(self, args, reporter, timeout=None):
+        created = []
+        real_popen = c.subprocess.Popen
+        def spy(*a, **k):
+            proc = real_popen(*a, **k)
+            created.append(proc)
+            return proc
+        token = c.PROGRESS.set(reporter)
+        try:
+            with patch.object(c.subprocess, 'Popen', side_effect=spy):
+                kwargs = {} if timeout is None else {'timeout': timeout}
+                return c.command(args, **kwargs), created
+        finally:
+            c.PROGRESS.reset(token)
+
+    def test_progress_reporter_exception_terminates_process(self):
+        created = []
+        real_popen = c.subprocess.Popen
+        def spy(*a, **k):
+            proc = real_popen(*a, **k)
+            created.append(proc)
+            return proc
+        def reporter(line):
+            raise RuntimeError('reporter boom')
+        token = c.PROGRESS.set(reporter)
+        try:
+            with patch.object(c.subprocess, 'Popen', side_effect=spy):
+                with self.assertRaises(RuntimeError):
+                    c.command(['/bin/sh', '-c', 'echo start; sleep 30'])
+        finally:
+            c.PROGRESS.reset(token)
+        self.assertEqual(len(created), 1)
+        self.assertIsNotNone(created[0].poll(), 'child must be reaped, not orphaned')
+
+    def test_progress_path_enforces_timeout(self):
+        seen = []
+        def reporter(line):
+            seen.append(line)
+        with self.assertRaises(RuntimeError) as caught:
+            self._run_progress(
+                ['/bin/sh', '-c', 'while :; do echo tick; sleep 0.05; done'],
+                reporter, timeout=1)
+        self.assertIn('time limit', str(caught.exception))
+
     def test_fresh_install_proceeds_when_package_query_fails(self):
         engine = self.engine()
         info = self._rpm_info()
