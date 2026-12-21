@@ -309,6 +309,13 @@ with registration_transaction() as (transaction, container_guard):
                     defaults.pop(mime, None)
                 else:
                     defaults[mime] = previous
+        # E-F17: if associations.json is missing/partial, a mime that AppInstall
+        # still owns must not keep AppInstall's desktop as its default after
+        # uninstall — clear it so no stale managed default is left behind.
+        for mime in mimes:
+            if mime not in old and \
+                    defaults.get(mime) == 'io.github.aboodmohd.AppInstall.desktop;':
+                defaults.pop(mime, None)
         # Do not remove managed application records, data, or launch logs.
         # Lock inodes are stable rendezvous points. Unlinking one even while
         # unlocked can split a waiter and a new operation across two inodes.

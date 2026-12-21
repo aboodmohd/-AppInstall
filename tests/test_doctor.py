@@ -117,6 +117,41 @@ class DoctorTests(DoctorFixture):
         self.assertTrue(any(c['id'] == 'installed' and c['status'] == 'pass'
                             for c in report['checks']))
 
+    # --- U-F3 regression: the trust-floor trap state is detected ---
+
+    def _install_portable_launcher(self, version):
+        home = self.root / 'home'
+        (home / '.local/bin').mkdir(parents=True, exist_ok=True)
+        launcher = home / '.local/bin/abood-appinstall'
+        launcher.write_bytes(('#!/bin/sh\nVERSION="' + version + '"\n').encode())
+        launcher.chmod(0o755)
+        return home
+
+    def _write_floor(self, sequence, release):
+        state_dir = self.state / 'appinstall'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / 'trust-state.json').write_text(json.dumps(
+            {'schema': 1, 'sequence': sequence, 'manifest_sha256': 'a' * 64,
+             'release': release}))
+
+    def test_trust_floor_mismatch_is_flagged_with_reanchor_remediation(self):
+        home = self._install_portable_launcher('2.0.1')
+        self._write_floor(101, '2.0.0')  # floor lags the installed release
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            report = doctor.run_doctor()
+        trust = next(c for c in report['checks'] if c['id'] == 'trust-floor')
+        self.assertEqual(trust['status'], 'fail')
+        self.assertIn('re-anchor', json.dumps(trust['repair']).lower())
+        self.assertFalse(report['healthy'])
+
+    def test_consistent_trust_floor_passes(self):
+        home = self._install_portable_launcher('2.0.1')
+        self._write_floor(102, '2.0.1')  # floor matches the installed release
+        with patch.dict(os.environ, {'HOME': str(home)}):
+            report = doctor.run_doctor()
+        trust = next(c for c in report['checks'] if c['id'] == 'trust-floor')
+        self.assertEqual(trust['status'], 'pass')
+
 
 class DoctorCliTests(DoctorFixture):
     def run_cli(self, *args):

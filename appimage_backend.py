@@ -16,6 +16,24 @@ import uuid
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 
+def _launcher_interpreter():
+    """Interpreter written into a generated desktop entry (E-F17).
+
+    Pinning an absolute venv/temporary interpreter path into the Exec line
+    breaks the launcher once that environment disappears. When the current
+    interpreter is inside a virtualenv, prefer a durable system ``python3``;
+    otherwise keep the current executable (the tested, stable case). Uses plain
+    path checks (not shutil.which) so it stays independent of PATH lookups.
+    """
+    in_venv = sys.prefix != getattr(sys, 'base_prefix', sys.prefix)
+    if in_venv:
+        for candidate in ('/usr/bin/python3', '/usr/local/bin/python3', '/bin/python3'):
+            path = Path(candidate)
+            if path.is_file():
+                return str(path)
+    return sys.executable
+
+
 class PreviewUnavailable(RuntimeError):
     """The image cannot be inspected without executing it; refused passively."""
 
@@ -344,7 +362,7 @@ def _install(source, destination, fallback=False):
         lines = ['[Desktop Entry]', 'Type=Application', 'Name='+name,
                  'Comment='+comment,
                  'Icon='+icon, 'Terminal=false', 'Categories='+categories(meta.get('Categories', '')),
-                 'Exec='+quote(sys.executable)+' '+quote(helper)+' --run '+quote(manifest)+' %U',
+                 'Exec='+quote(_launcher_interpreter())+' '+quote(helper)+' --run '+quote(manifest)+' %U',
                  'X-AppInstall-Exec='+str(target), 'X-AppInstall-Manifest='+str(manifest)]
         startup_wm_class = meta.get('StartupWMClass', '')
         if startup_wm_class:

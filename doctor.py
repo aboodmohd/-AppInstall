@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -94,6 +95,61 @@ def _journal_checks(checks):
                  repair=_guided('Recovery runs automatically in the owning subsystem on its '
                                 'next operation; quarantined evidence must be reviewed manually. '
                                 'AppInstall will not delete it.'))
+
+
+def _installed_appinstall_version():
+    """Best-effort installed AppInstall version ('' when none is detectable)."""
+    home = Path.home()
+    launcher = home / '.local/bin/abood-appinstall'
+    if launcher.is_file() and not launcher.is_symlink():
+        try:
+            import portable_update
+            return portable_update.installed_version(launcher)
+        except Exception:
+            pass
+    native = Path('/usr/lib/abood-appinstall/appinstall')
+    if native.is_file() and not native.is_symlink():
+        match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                          native.read_bytes()[:131072])
+        if match:
+            return match.group(1).decode()
+    return ''
+
+
+def _trust_state_checks(checks):
+    """U-F3: detect the trust-floor / installed-version mismatch (the trap state)
+    that previously only surfaced as a failed update check, and point at the
+    re-anchor remediation instead of the dead-end recover-trust path. Read-only.
+    """
+    import release_manifest
+    try:
+        floor = release_manifest.read_trust_state()
+    except release_manifest.TrustStateError:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 'No trust floor is established for this user (fresh or legacy install).')
+        return
+    except Exception as error:
+        _finding(checks, 'trust-floor', 'system', 'unknown',
+                 f'Trust floor could not be read ({error.__class__.__name__}).')
+        return
+    floor_release = floor.get('release') or ''
+    installed = _installed_appinstall_version()
+    if not installed:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 'Trust floor present; no AppInstall installation was detected to compare against.')
+        return
+    if floor_release and floor_release != installed:
+        _finding(checks, 'trust-floor', 'system', 'fail',
+                 f'The trust floor is anchored to {floor_release} but AppInstall {installed} '
+                 'is installed; signed updates are blocked until trust is re-anchored.',
+                 repair=_guided('Re-anchor trust to the installed version\'s official signed '
+                                'release — this re-verifies the release and advances the floor '
+                                'without reinstalling. Portable: run the portable updater with '
+                                '--re-anchor-trust. Native: run install.sh --reanchor-trust. If a '
+                                'signed update is pending recovery, run --recover-trust first.'))
+    else:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 f'Trust floor is consistent with the installed AppInstall version ({installed}).')
 
 
 def _environment_checks(checks, inventory):
@@ -227,6 +283,7 @@ def run_doctor(app_id=None, include_storage=False):
 
     section('registry', lambda: _registry_checks(checks))
     section('journals', lambda: _journal_checks(checks))
+    section('trust-floor', lambda: _trust_state_checks(checks))
     section('duplicate-installation', lambda: _duplicate_installation_check(checks))
     inventory = []
     try:

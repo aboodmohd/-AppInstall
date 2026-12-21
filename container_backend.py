@@ -180,25 +180,43 @@ def archive(data, option, member=None):
     args = ['bsdtar', option, '-'] + (['--', member] if member else [])
     if option == '-tf':
         # Stream the listing with a hard entry cap instead of buffering an
-        # attacker-sized listing in RAM.
+        # attacker-sized listing in RAM. E-F14: the child, both pipes and the
+        # zombie are cleaned up on every exit path (success, cap breach, or a
+        # bsdtar/I/O failure), not just the cap-breach branch.
         process = subprocess.Popen(args, env=ENV, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
-            process.stdin.write(data)
-            process.stdin.close()
-        except BrokenPipeError:
-            pass
-        lines = []
-        for line in process.stdout:
-            lines.append(line)
-            if len(lines) > 100000:
-                process.kill()
-                process.wait()
-                raise ValueError('Archive listing exceeds 100000 entries')
-        status = process.wait()
-        if status:
-            raise RuntimeError(b''.join(lines).decode(errors='replace')[-12000:])
-        return b''.join(lines)
+            try:
+                process.stdin.write(data)
+            except BrokenPipeError:
+                pass
+            lines = []
+            for line in process.stdout:
+                lines.append(line)
+                if len(lines) > 100000:
+                    raise ValueError('Archive listing exceeds 100000 entries')
+            status = process.wait()
+            if status:
+                raise RuntimeError(b''.join(lines).decode(errors='replace')[-12000:])
+            return b''.join(lines)
+        finally:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
     return command(args, input=data)
 
 
@@ -306,7 +324,12 @@ def inspect_package(file):
     if arch not in allowed:
         raise ValueError('Unsupported package architecture: '+arch)
     blocked = ('/lib/modules/', '/boot/', '/systemd/system/', '/init.d/', '/udev/rules.d/')
-    if any(any(part in '/'+file.lstrip('./') for part in blocked) for file in files):
+    # E-F17: match by path-component prefix, not substring. A substring match
+    # false-positived on legitimate paths that merely contain the blocked text
+    # (e.g. /usr/share/boot/... contains "/boot/"). Every blocked entry ends
+    # with "/", so startswith() means "the file is under that directory".
+    if any(('/'+file.lstrip('./')).startswith(part)
+           for file in files for part in blocked):
         raise ValueError('System packages, kernel modules, drivers and services are unsupported.')
     application_name = name
     icon_name = ""

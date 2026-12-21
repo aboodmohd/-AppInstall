@@ -100,12 +100,15 @@ def _zip_members(path):
         raise ValueError('Archive has too many entries')
     members = []
     with zipfile.ZipFile(path) as archive:
-        for info in archive.infolist()[:MAX_MEMBERS]:
+        # E-F17: read one entry past the cap so "more than MAX_MEMBERS" can be
+        # distinguished from "exactly MAX_MEMBERS" (the tar/bsdtar paths already
+        # allow exactly MAX_MEMBERS; the old >= check wrongly rejected them).
+        for info in archive.infolist()[:MAX_MEMBERS + 1]:
             mode = (info.external_attr >> 16) & 0xFFFF
             members.append({'name': info.filename, 'size': info.file_size,
                             'mode': mode, 'is_dir': info.is_dir(),
                             'is_link': (mode & 0o170000) == 0o120000})
-    if len(members) >= MAX_MEMBERS:
+    if len(members) > MAX_MEMBERS:
         raise ValueError('Archive has too many entries')
     return members
 
@@ -155,21 +158,41 @@ def _bsdtar_members(path):
              'is_link': False} for n in names]
 
 
+# E-F16: memoise passive archive listings per (path, size, mtime) so the
+# detect/inspect/plan passes of one process do not re-list the same archive
+# several times. A changed file invalidates the entry; the cache is bounded.
+_ARCHIVE_LISTING_CACHE = {}
+_ARCHIVE_LISTING_CACHE_LIMIT = 8
+
+
 def archive_members(path):
     """List archive members passively. Raises ValueError when unlistable."""
     path = Path(path)
-    if zipfile.is_zipfile(path):
-        return _zip_members(path)
     try:
-        return _tar_members(path)
-    except ValueError as error:
-        if 'too many' in str(error):
-            raise  # never re-list an over-cap archive through bsdtar
-        return _bsdtar_members(path)
-    except (tarfile.TarError, OSError, EOFError):
-        # zstd-compressed tars and exotic variants: fall back to bsdtar still
-        # listing (never extracting) the archive.
-        return _bsdtar_members(path)
+        info = path.stat()
+        cache_key = (str(path.resolve(strict=False)), info.st_size, info.st_mtime_ns)
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _ARCHIVE_LISTING_CACHE:
+        return _ARCHIVE_LISTING_CACHE[cache_key]
+    if zipfile.is_zipfile(path):
+        members = _zip_members(path)
+    else:
+        try:
+            members = _tar_members(path)
+        except ValueError as error:
+            if 'too many' in str(error):
+                raise  # never re-list an over-cap archive through bsdtar
+            members = _bsdtar_members(path)
+        except (tarfile.TarError, OSError, EOFError):
+            # zstd-compressed tars and exotic variants: fall back to bsdtar
+            # still listing (never extracting) the archive.
+            members = _bsdtar_members(path)
+    if cache_key is not None:
+        if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_LIMIT:
+            _ARCHIVE_LISTING_CACHE.pop(next(iter(_ARCHIVE_LISTING_CACHE)))
+        _ARCHIVE_LISTING_CACHE[cache_key] = members
+    return members
 
 
 def _member_bytes(path, name, limit=MEMBER_READ_LIMIT):
@@ -673,13 +696,24 @@ def _install_flatpak(info, kind):
 
 
 def _flatpak_bundle_ref(source):
-    """Read the local bundle itself; flatpak info only queries installed refs."""
+    """Read the local bundle itself; flatpak info only queries installed refs.
+
+    E-F17: reading a bundle's ref needs PyGObject + Flatpak introspection. When
+    that optional dependency is absent, say exactly what to install (it ships as
+    the ``python-gobject`` optdepend) instead of a generic verification error, so
+    the bundle path degrades with actionable guidance rather than a cryptic crash.
+    """
     try:
         import gi
         gi.require_version('Flatpak', '1.0')
         from gi.repository import Flatpak, Gio
     except (ImportError, ValueError) as error:
-        raise VerificationError('Bundle review requires PyGObject and Flatpak introspection data.') from error
+        raise VerificationError(
+            'Flatpak bundle review requires PyGObject and the Flatpak 1.0 '
+            'introspection data, which are not available here. Install your '
+            'distribution\'s python-gobject / gir1.2-flatpak-1.0 packages (the '
+            'AppInstall "python-gobject" optional dependency) and retry, or '
+            'install the application from a .flatpakref instead.') from error
     bundle = Flatpak.BundleRef.new(Gio.File.new_for_path(str(source)))
     return bundle.format_ref() if bundle.get_kind() == Flatpak.RefKind.APP else ''
 

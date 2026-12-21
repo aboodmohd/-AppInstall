@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -105,6 +106,22 @@ class DetectionTests(unittest.TestCase):
             'usr/bin/cool': '#!/bin/sh\necho cool\n',
         }, mode='w:gz')
         self.assertEqual(engine.detect(archive)['kind'], 'arch-package')
+
+    def test_archive_listing_is_memoised_and_invalidated(self):
+        # E-F16: repeated listings of an unchanged archive are served from the
+        # cache; a changed file (new size/mtime) invalidates it.
+        engine._ARCHIVE_LISTING_CACHE.clear()
+        archive = self.root / 'cached.tar.gz'
+        _tar(archive, {'a/file.txt': 'one\n'}, mode='w:gz')
+        first = engine.archive_members(archive)
+        second = engine.archive_members(archive)
+        self.assertIs(first, second)  # same cached object, no re-list
+        time.sleep(0.01)
+        _tar(archive, {'a/file.txt': 'two-longer\n', 'b/extra.txt': 'x\n'}, mode='w:gz')
+        third = engine.archive_members(archive)
+        self.assertIsNot(first, third)
+        self.assertEqual(len(third), 2)
+        engine._ARCHIVE_LISTING_CACHE.clear()
 
     def test_nested_pkginfo_decoy_is_not_an_arch_package(self):
         # E-F13: only a ROOT-level .PKGINFO counts; a nested decoy inside a

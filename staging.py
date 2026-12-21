@@ -12,9 +12,19 @@ Rules:
 import json
 import os
 from pathlib import Path
+import re
 
 MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _RAM_TYPES = ('tmpfs', 'ramfs')
+
+# E-F17: /proc/mounts octal-escapes space, tab, newline and backslash as
+# \040, \011, \012 and \134. Decode every escape in one pass (a literal
+# backslash only ever appears encoded, so there is no double-decode hazard).
+_MOUNT_ESCAPE = re.compile(r'\\([0-7]{3})')
+
+
+def _decode_mount_field(field):
+    return _MOUNT_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), field)
 
 
 def _mounts():
@@ -26,7 +36,7 @@ def _mounts():
     for line in lines:
         fields = line.split()
         if len(fields) >= 3:
-            mounts.append((fields[1].replace('\\040', ' '), fields[2]))
+            mounts.append((_decode_mount_field(fields[1]), fields[2]))
     return mounts
 
 

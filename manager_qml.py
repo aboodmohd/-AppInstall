@@ -2213,11 +2213,19 @@ class Bridge(QtCore.QObject):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
 
     def shutdownCatalog(self):
-        """Drain read-only catalog searches before QApplication tears down QThreads."""
+        """Drain read-only catalog searches before QApplication tears down QThreads.
+
+        GUI-F15: the worker checks ``isInterruptionRequested`` between phases,
+        so the interrupt stops it starting new work. The wait is a bounded
+        cooperative join — long enough for an in-flight catalog request to
+        finish (its own timeout applies) but never so long that exit hangs; a
+        running QThread must not be destroyed, so the join stays generous
+        enough to reap it rather than aborting on teardown.
+        """
         if self._catalog_worker is not None and self._catalog_worker.isRunning():
             self._catalog_pending = None
             self._catalog_worker.requestInterruption()
-            self._catalog_worker.wait(18000)
+            self._catalog_worker.wait(10000)
 
     # ── theme ────────────────────────────────────────────────────────────
 

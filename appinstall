@@ -171,7 +171,7 @@ slugify() {
 
 # ── Type detection ───────────────────────────────────────────────────────────
 detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|deb|rpm|unknown
-  local f=$1 ext magic engine kind
+  local f=$1 ext magic engine kind detect_out detect_rc
   # Content first (M2 unified engine): recognized magic/listings win over
   # the filename. Unrecognized content falls back to the extension below;
   # the chosen backend still validates the file's internal structure before
@@ -179,8 +179,17 @@ detect_type() { # file — echo: flatpak|flatpakref|flatpakrepo|appimage|deb|rpm
   engine="$(dirname -- "$(realpath -- "$0")")/install_engine.py"
   [ -f "$engine" ] || engine=/usr/lib/abood-appinstall/install_engine.py
   if [ -f "$engine" ]; then
-    kind=$(timeout 15 python3 "$engine" --detect "$f" 2>/dev/null | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
+    # E-F15: give slow/large archives room, and never fall back silently — a
+    # detection timeout is announced so the extension fallback is not mistaken
+    # for a confident content-based result.
+    detect_out=$(timeout 60 python3 "$engine" --detect "$f" 2>/dev/null)
+    detect_rc=$?
+    kind=$(printf '%s' "$detect_out" | sed -n 's/.*"kind": "\([^"]*\)".*/\1/p' | head -n 1)
     if [ -n "$kind" ]; then echo "$kind"; return; fi
+    if [ "$detect_rc" -eq 124 ]; then
+      printf 'AppInstall: type detection timed out for %s; using the file extension as a fallback.\n' \
+        "$(basename -- "$f")" >&2
+    fi
   fi
   ext=$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')
   # AppImage magic bytes at offset 8: "AI" (type 1 -> \x01, type 2 -> \x02)
