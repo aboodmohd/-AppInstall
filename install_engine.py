@@ -538,6 +538,38 @@ def _native_manager(kind):
         return None
 
 
+def _native_installed_version(kind, name):
+    """Version a native package manager currently holds for ``name`` ('' if none).
+
+    E-F3: the native install path used to hardcode ``installed: ''``, which
+    disabled the already-installed check, the upgrade-vs-install decision and
+    every downgrade guard downstream.
+    """
+    try:
+        if kind == 'deb':
+            probe = subprocess.run(['dpkg-query', '-W', '-f=${Version}', name],
+                                   capture_output=True, text=True)
+        else:
+            probe = subprocess.run(['rpm', '-q', '--queryformat', '%{VERSION}-%{RELEASE}', name],
+                                   capture_output=True, text=True)
+    except OSError:
+        return ''
+    if probe.returncode:
+        return ''
+    return probe.stdout.strip()
+
+
+def _refuse_native_downgrade(kind, version, installed):
+    """Raise when ``version`` is older than the installed ``installed``."""
+    if not installed:
+        return
+    if kind == 'deb':
+        probe = subprocess.run(['dpkg', '--compare-versions', version, 'lt', installed],
+                               capture_output=True)
+        if probe.returncode == 0:
+            raise RuntimeError('Downgrades are not supported.')
+
+
 def plan(path, *, preview=False):
     """Build the installation plan for a file without side effects (except
     the DEB/RPM preview staging already performed by the CONTAINER preview
@@ -1075,10 +1107,12 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
     if kind in ('deb', 'rpm'):
         if planned['backend'].startswith('native-'):
             import native_backend
+            installed = _native_installed_version(kind, info['name'])
+            _refuse_native_downgrade(kind, info['version'], installed)
             with _staged_package_copy(info['file'], info.get('sha256'),
                                       info.get('size', 0)) as staged:
                 native_backend.install({'file': str(staged), 'manager': _native_manager(kind),
-                                        'installed': '', 'version': info['version'],
+                                        'installed': installed, 'version': info['version'],
                                         'name': info['name']})
             outcome = {'kind': kind, 'backend': planned['backend']}
             _verify(info, outcome)

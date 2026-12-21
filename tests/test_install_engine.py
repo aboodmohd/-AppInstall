@@ -236,6 +236,86 @@ class CliConfirmationTests(unittest.TestCase):
             captured['confirmer']({'inspection': {'name': 'demo', 'kind': 'appimage'}})
 
 
+class NativeDispatchTests(unittest.TestCase):
+    """E-F3: the native deb/rpm dispatch must pass the real installed version,
+    refuse downgrades, and never install with a blank installed version."""
+
+    def test_native_installed_version_queries_manager(self):
+        def result(code, text):
+            return type('R', (), {'returncode': code, 'stdout': text})()
+        with patch.object(engine.subprocess, 'run') as run:
+            run.return_value = result(0, '2.0.0\n')
+            self.assertEqual(engine._native_installed_version('deb', 'demo'), '2.0.0')
+            run.return_value = result(0, '1.0-1\n')
+            self.assertEqual(engine._native_installed_version('rpm', 'demo'), '1.0-1')
+            run.return_value = result(1, '')
+            self.assertEqual(engine._native_installed_version('deb', 'demo'), '')
+
+    def test_downgrade_refused_for_deb(self):
+        def result(code):
+            return type('R', (), {'returncode': code})()
+        with patch.object(engine.subprocess, 'run') as run:
+            run.return_value = result(0)  # dpkg: version < installed
+            with self.assertRaises(RuntimeError):
+                engine._refuse_native_downgrade('deb', '1.0', '2.0')
+            run.return_value = result(1)  # dpkg: version >= installed
+            engine._refuse_native_downgrade('deb', '3.0', '2.0')
+            engine._refuse_native_downgrade('deb', '1.0', '')
+
+    def _native_planned(self):
+        info = {'kind': 'deb', 'name': 'demo', 'version': '1.0', 'file': '/tmp/x.deb',
+                'sha256': 'a' * 64, 'size': 10}
+        return {'inspection': info, 'backend': 'native-deb',
+                'mutating_supported': True, 'blocked_until': None}
+
+    def test_native_install_blocks_downgrade_before_installing(self):
+        import contextlib
+        import native_backend
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged-package'
+
+        calls = []
+        downgrade = type('R', (), {'returncode': 0})()  # dpkg: 1.0 < 2.0
+        with patch.object(engine, 'plan', return_value=self._native_planned()), \
+             patch.object(engine, '_native_installed_version', return_value='2.0'), \
+             patch.object(engine.subprocess, 'run', return_value=downgrade), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(engine, '_native_manager', return_value='apt-get'), \
+             patch.object(engine, '_verify'), \
+             patch.object(native_backend, 'install', side_effect=lambda i: calls.append(i)):
+            with self.assertRaises(RuntimeError):
+                engine.install_file('/tmp/x.deb')
+        self.assertEqual(calls, [])
+
+    def test_native_install_passes_installed_version(self):
+        import contextlib
+        import native_backend
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged-package'
+
+        captured = []
+
+        def install(info):
+            captured.append(info)
+
+        not_downgrade = type('R', (), {'returncode': 1})()  # dpkg: 1.0 not < 0.9
+        with patch.object(engine, 'plan', return_value=self._native_planned()), \
+             patch.object(engine, '_native_installed_version', return_value='0.9'), \
+             patch.object(engine.subprocess, 'run', return_value=not_downgrade), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(engine, '_native_manager', return_value='apt-get'), \
+             patch.object(engine, '_verify'), \
+             patch.object(native_backend, 'install', side_effect=install):
+            engine.install_file('/tmp/x.deb')
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]['installed'], '0.9')
+        self.assertEqual(captured[0]['version'], '1.0')
+
+
 class GenuineDebTests(unittest.TestCase):
     def setUp(self):
         if not shutil.which('dpkg-deb') or not shutil.which('bsdtar'):
