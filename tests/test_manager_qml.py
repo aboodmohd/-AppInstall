@@ -1487,13 +1487,16 @@ class BridgeUpdateTests(QmlManagerBase):
 
     def test_available_update_notifies_per_user_settings(self):
         manager_qml.settings.update('notifications', True)
-        self.process.readAll.return_value = QtCore.QByteArray(
-            b'APPINSTALL_UPDATE=v1.4.1\n')
-        self.bridge._update_operation = 'check'
-        with patch.object(manager_qml.subprocess, 'run') as run:
-            self.bridge._update_finished(0, QtCore.QProcess.ExitStatus.NormalExit)
-        run.assert_called_once()
-        self.assertIn('notify-send', run.call_args[0][0])
+        # GUI-F11: notify-send now runs asynchronously via QProcess instead of
+        # a blocking subprocess.run, so assert the QProcess is started with it.
+        started = []
+        with patch.object(manager_qml.QtCore, 'QProcess') as qprocess:
+            instance = qprocess.return_value
+            instance.start = lambda program, args=(): started.append(
+                (program, list(args)))
+            self.bridge._notify_update('v1.4.1')
+        self.assertTrue(any(program == 'notify-send' for program, _ in started))
+        self.assertTrue(any('v1.4.1' in ' '.join(args) for _, args in started))
 
     def test_notifications_disabled_means_no_notify_send(self):
         manager_qml.settings.update('notifications', False)
@@ -1695,7 +1698,8 @@ class CloseGuardTests(QmlManagerBase):
         self.bridge._update_process.waitForFinished = Mock()
         self.assertTrue(self.bridge.allowClose())
         self.bridge._update_process.kill.assert_called_once_with()
-        self.bridge._update_process.waitForFinished.assert_called_once_with(1000)
+        # GUI-F20: the close grace is short (the tree is already killed).
+        self.bridge._update_process.waitForFinished.assert_called_once_with(200)
 
     def test_batch_with_running_pipeline_rejects_close_once(self):
         dialog = Mock()

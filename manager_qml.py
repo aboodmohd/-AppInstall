@@ -496,28 +496,43 @@ class CatalogModel(QtCore.QAbstractListModel):
         if not index.isValid() or index.row() >= len(self._rows):
             return None
         row = self._rows[index.row()]
-        return {
-            self.AppIdRole: row['appId'],
-            self.NameRole: row['name'],
-            self.SummaryRole: row['summary'],
-            # Never feed unbounded remote metadata links directly to Qt Quick.
-            # The worker replaces them with verified user-local bitmap files.
-            self.IconRole: row.get('cachedIconUrl', ''),
-            self.CategoryRole: row['category'],
-            self.ManagedRole: (
-                row['appId'] in self._managed
-                if row.get('source', 'Flatpak') == 'Flatpak'
-                else (row.get('source'), row['appId']) in self._managed_packages
-            ),
-            self.SourceRole: row.get('source', 'Flatpak'),
-            self.InstallUrlRole: row.get('installUrl', ''),
-            self.DeveloperRole: row.get('developer', ''),
-            self.VersionRole: row.get('version', ''),
-            self.LicenseRole: row.get('license', ''),
-            self.HomepageRole: row.get('homepage', ''),
-            self.ComponentRole: row.get('componentId', ''),
-            self.ProviderKeyRole: row.get('providerKey', ''),
-        }.get(role)
+        # GUI-F18: return the requested role directly instead of building the
+        # full role dictionary on every query. The QML delegate asks for each
+        # role per row per paint, so the old build-then-get allocated a 15-key
+        # dict per role query; this returns the scalar with no intermediate.
+        if role == self.AppIdRole:
+            return row['appId']
+        if role == self.NameRole:
+            return row['name']
+        if role == self.SummaryRole:
+            return row['summary']
+        # Never feed unbounded remote metadata links directly to Qt Quick.
+        # The worker replaces them with verified user-local bitmap files.
+        if role == self.IconRole:
+            return row.get('cachedIconUrl', '')
+        if role == self.CategoryRole:
+            return row['category']
+        if role == self.ManagedRole:
+            if row.get('source', 'Flatpak') == 'Flatpak':
+                return row['appId'] in self._managed
+            return (row.get('source'), row['appId']) in self._managed_packages
+        if role == self.SourceRole:
+            return row.get('source', 'Flatpak')
+        if role == self.InstallUrlRole:
+            return row.get('installUrl', '')
+        if role == self.DeveloperRole:
+            return row.get('developer', '')
+        if role == self.VersionRole:
+            return row.get('version', '')
+        if role == self.LicenseRole:
+            return row.get('license', '')
+        if role == self.HomepageRole:
+            return row.get('homepage', '')
+        if role == self.ComponentRole:
+            return row.get('componentId', '')
+        if role == self.ProviderKeyRole:
+            return row.get('providerKey', '')
+        return None
 
     def replace(self, rows):
         self.beginResetModel()
@@ -2778,7 +2793,10 @@ class Bridge(QtCore.QObject):
         if self._update_operation == 'check':
             self._update_manual = False
             terminate_update_tree(self._update_process)
-            self._update_process.waitForFinished(1000)
+            # GUI-F20: the tree is already killed; only a short grace is needed
+            # to let QProcess reap it. The old 1 s waitForFinished blocked the
+            # close on the GUI thread for no benefit.
+            self._update_process.waitForFinished(200)
         # GUI-F8: never let a running inventory loader be destroyed mid-flight.
         # It is read-only, so ask it to stop and join it; if it has not finished
         # within the grace period, block this close and retry on the next one.
