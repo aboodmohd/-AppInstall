@@ -2288,7 +2288,15 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def showHealth(self, key):
         app = self._model.app_record(key)
-        report = manager.container_health_report(app)
+        try:
+            report = manager.container_health_report(app)
+        except Exception as error:
+            from container_backend import ContainerBusyError
+            if isinstance(error, ContainerBusyError):
+                self._set_status(str(error))
+            else:
+                self._set_status('Container health check failed: ' + str(error))
+            return
         if report is None:
             self._set_status(
                 'Container health is not tracked for ' + app['format'] + ' applications.')
@@ -2603,7 +2611,22 @@ class Bridge(QtCore.QObject):
             self._update_manual = False
             terminate_update_tree(self._update_process)
             self._update_process.waitForFinished(1000)
+        # GUI-F8: never let a running inventory loader be destroyed mid-flight.
+        # It is read-only, so ask it to stop and join it; if it has not finished
+        # within the grace period, block this close and retry on the next one.
+        if self._loader is not None and self._loader.isRunning():
+            self._loader.requestInterruption()
+            if not self._loader.wait(3000):
+                self._set_status('Finishing the inventory load; close again in a moment.')
+                return False
         return True
+
+    @QtCore.Slot()
+    def shutdownInventoryLoader(self):
+        """Join the inventory loader before QApplication tears down QThreads."""
+        if self._loader is not None and self._loader.isRunning():
+            self._loader.requestInterruption()
+            self._loader.wait(5000)
 
 
 def main():
@@ -2644,6 +2667,7 @@ def main():
     bridge.applyTheme()
     bridge.refresh()
     app.aboutToQuit.connect(bridge.shutdownCatalog)
+    app.aboutToQuit.connect(bridge.shutdownInventoryLoader)
 
     def _log_qml_message(mode, context, message):
         # QML errors would otherwise be silent on a failed engine.load.

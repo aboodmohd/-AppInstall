@@ -884,11 +884,16 @@ def repair_launcher(app):
 
 
 def container_health_report(app):
-    """Health report for a container-backed app (deb/rpm), or None otherwise."""
+    """Health report for a container-backed app (deb/rpm), or None otherwise.
+
+    Opens the registry read-only (repair_interrupted=False): a health check must
+    never rewrite interrupted statuses. Raises ContainerBusyError when another
+    container operation holds the lock.
+    """
     if app['format'] not in ('deb', 'rpm'):
         return None
     from container_backend import Engine
-    engine = Engine()
+    engine = Engine(repair_interrupted=False)
     try:
         return engine.container_health(app['key'])
     finally:

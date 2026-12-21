@@ -130,6 +130,33 @@ class ContainerTests(unittest.TestCase):
                 reporter, timeout=1)
         self.assertIn('time limit', str(caught.exception))
 
+    # --- GUI-F4 regression: a held operation lock surfaces as a clear busy
+    # error, and a read-only open never rewrites interrupted statuses. ---
+
+    def test_concurrent_engine_raises_busy(self):
+        first = self.engine()  # holds operation.lock
+        with patch.object(c.os, 'geteuid', return_value=1000):
+            with self.assertRaises(c.ContainerBusyError):
+                c.Engine()
+        first.close()
+
+    def test_read_only_open_preserves_interrupted_status(self):
+        writer = self.engine()
+        writer.registry['deb:x'] = {'status': 'installing', 'kind': 'deb', 'name': 'x'}
+        writer.save()
+        writer.close()
+        with patch.object(c.os, 'geteuid', return_value=1000):
+            reader = c.Engine(repair_interrupted=False)
+            try:
+                self.assertEqual(reader.registry['deb:x']['status'], 'installing')
+            finally:
+                reader.close()
+            repair = c.Engine()
+            try:
+                self.assertEqual(repair.registry['deb:x']['status'], 'needs-repair')
+            finally:
+                repair.close()
+
     def test_fresh_install_proceeds_when_package_query_fails(self):
         engine = self.engine()
         info = self._rpm_info()

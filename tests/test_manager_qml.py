@@ -1604,6 +1604,33 @@ class CloseGuardTests(QmlManagerBase):
         self.bridge._batch_dialog = dialog
         self.assertTrue(self.bridge.allowClose())
 
+    # --- GUI-F8: a running inventory loader is joined, never destroyed ---
+
+    def test_running_loader_is_joined_before_close(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        loader.wait.return_value = True
+        self.bridge._loader = loader
+        self.assertTrue(self.bridge.allowClose())
+        loader.requestInterruption.assert_called_once_with()
+        loader.wait.assert_called_once_with(3000)
+
+    def test_loader_that_cannot_finish_blocks_close(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        loader.wait.return_value = False
+        self.bridge._loader = loader
+        self.assertFalse(self.bridge.allowClose())
+        self.assertIn('inventory load', self.bridge._status_text)
+
+    def test_shutdown_inventory_loader_joins_running_thread(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        self.bridge._loader = loader
+        self.bridge.shutdownInventoryLoader()
+        loader.requestInterruption.assert_called_once_with()
+        loader.wait.assert_called_once_with(5000)
+
 
 class SmokeLaunchTests(unittest.TestCase):
     def test_smoke_flag_loads_the_window_and_exits_zero(self):

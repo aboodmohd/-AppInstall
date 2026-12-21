@@ -362,8 +362,16 @@ class ExportConflict(RuntimeError):
         self.transaction = transaction
 
 
+class ContainerBusyError(RuntimeError):
+    """Raised when another AppInstall container operation holds the lock.
+
+    GUI-F4: callers (health checks, status reads) must surface this as a clear
+    "busy" state instead of an opaque BlockingIOError traceback.
+    """
+
+
 class Engine:
-    def __init__(self):
+    def __init__(self, repair_interrupted=True):
         if os.geteuid() == 0:
             raise RuntimeError('Run AppInstall as your normal user; containers must be rootless.')
         from launch_monitor import export_directory, read_export_file
@@ -374,7 +382,12 @@ class Engine:
                               0o600, dir_fd=directory)
         self.lock = os.fdopen(lock_fd, 'w')
         try:
-            fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ContainerBusyError(
+                    'Another AppInstall container operation is active. Close it and '
+                    'retry; no registry state was changed.') from error
             try:
                 self.registry = json.loads(read_export_file(self.file))
             except FileNotFoundError:
@@ -386,12 +399,19 @@ class Engine:
         except BaseException:
             self.close()
             raise
-        for record in self.registry.values():
-            if not isinstance(record, dict):
-                continue
-            if record.get('status') in ('installing','removing','updating'):
-                record['status']='needs-repair'
-        self.save()
+        # GUI-F4: rewriting interrupted statuses is a mutating repair step. It
+        # runs only for callers that intend to mutate; read-only opens (health,
+        # status reads) pass repair_interrupted=False and never touch the disk.
+        if repair_interrupted:
+            changed = False
+            for record in self.registry.values():
+                if not isinstance(record, dict):
+                    continue
+                if record.get('status') in ('installing','removing','updating'):
+                    record['status']='needs-repair'
+                    changed = True
+            if changed:
+                self.save()
 
     def close(self):
         self.lock.close()
