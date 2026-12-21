@@ -1929,12 +1929,11 @@ class ManagerWindow(QMainWindow):
         self.status.setStyleSheet('color: palette(text); font-size: 12px;')
         root.addWidget(self.status)
 
-        # Empty state (hidden by default).
-        self.empty = QLabel('No AppInstall-managed applications found. Install a file to begin.')
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setStyleSheet('color: palette(text); font-size: 14px;')
-        self.empty.hide()
-        root.addWidget(self.empty)
+        # GUI-F19: the empty state is the single widget already added to
+        # content_stack above (index 1). A second, shadowing duplicate used to
+        # be created and added to root here, so self.empty pointed at a dead
+        # widget and hide() targeted the wrong one. The stacked index alone
+        # decides list-vs-empty visibility.
 
     def _apply_style(self):
         self.setStyleSheet(ui_style.primary_button_stylesheet(self) + ui_style.ghost_button_stylesheet(self))
@@ -1954,7 +1953,9 @@ class ManagerWindow(QMainWindow):
         self.status.setText('Loading applications…')
         self.list.clear()
         self.cards.clear()
-        self.empty.hide()
+        # GUI-F19: show the list page while reloading; the stacked index (not a
+        # hide() on the shared empty widget) controls list-vs-empty visibility.
+        self.content_stack.setCurrentIndex(0)
         self.loader = InventoryLoader(self)
         self.loader.done.connect(self._loaded)
         self.loader.failed.connect(self._load_failed)
