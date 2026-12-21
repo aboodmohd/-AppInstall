@@ -52,6 +52,14 @@ appimage_updates = _lazy('appimage_updates', globals())
 QML_DIR = Path(__file__).resolve().with_name('manager_ui')
 
 
+def _free_on_close(dialog):
+    """GUI-F10: a modeless dialog parented to the anchor is otherwise kept
+    alive for the whole window lifetime, leaking one widget tree per open.
+    Free it as soon as the user closes it."""
+    dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    return dialog
+
+
 def update_process_command(helper, args):
     """Run helper in its own process group on POSIX so timeout can kill children."""
     helper = Path(helper)
@@ -862,6 +870,30 @@ class UninstallWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+class ContainerHealthWorker(QtCore.QThread):
+    """GUI-F4: run the container health probe off the GUI thread.
+
+    The probe shells out to podman/distrobox and can take seconds; inline it
+    blocked the event loop. Read-only — it never mutates registry state. The
+    app/key are kept on the worker so the GUI-thread slot can reach them
+    through a proper bound-method (queued) connection.
+    """
+
+    ready = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, app, key, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.key = key
+
+    def run(self):
+        try:
+            self.ready.emit(manager.container_health_report(self.app))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
 class AppImagePrepareWorker(QtCore.QThread):
     """Download and inspect a changed AppImage without modifying its launcher."""
 
@@ -977,6 +1009,7 @@ class Bridge(QtCore.QObject):
         self._app_update_busy = False
         self._flatpak_preflight_worker = None
         self._uninstall_worker = None
+        self._health_worker = None
         self._repository_preview_worker = None
         self._repository_apply_worker = None
         self._repository_pending_key = None
@@ -2228,7 +2261,8 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def showDetails(self, key):
         from manager import AppDetailsDialog
-        AppDetailsDialog(self._model.app_record(key), self.anchor).open()
+        _free_on_close(AppDetailsDialog(self._model.app_record(key),
+                                        self.anchor)).open()
 
     @QtCore.Slot(str)
     def togglePin(self, key):
@@ -2248,28 +2282,37 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def updateApp(self, key):
         """My Applications' legacy action routes through the new review gate."""
-        app = self._model.app_record(key)
-        if not manager.can_update(app):
-            self._set_status(
-                'Automatic updates are not supported for this application.')
+        # GUI-F13: a stale key (removed by a concurrent refresh) must give
+        # feedback, not raise an unhandled KeyError from the card menu.
+        try:
+            self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
             return
         selected = self._updates.candidate(key)
         if selected is None or selected.state != update_engine.AVAILABLE:
             self._set_status(
                 'Open the Updates tab and select Check now to review updates for this app.')
             return
-        self.requestFlatpakUpdate(key)
+        # GUI-F9: route by the record's backend (Flatpak / repository DEB-RPM /
+        # AppImage) instead of assuming a Flatpak update for every card.
+        self.requestManagedUpdate(key)
 
     @QtCore.Slot(str)
     def uninstallApp(self, key):
         """Open the existing UninstallDialog; only its selection is passed on."""
-        app = self._model.app_record(key)
+        try:
+            app = self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
+            return
         if not manager.can_uninstall(app):
             self._set_status(
                 'Uninstall is not supported for ' + app['format'] + ' applications.')
             return
         from manager import UninstallDialog
-        dialog = UninstallDialog(app, manager.uninstall_cleanup_items(app), self.anchor)
+        dialog = _free_on_close(
+            UninstallDialog(app, manager.uninstall_cleanup_items(app), self.anchor))
         dialog.accepted.connect(
             lambda: self._uninstall_confirmed(app, dialog.selected_paths()))
         dialog.open()
@@ -2367,25 +2410,50 @@ class Bridge(QtCore.QObject):
 
     @QtCore.Slot(str)
     def showHealth(self, key):
-        app = self._model.app_record(key)
+        # GUI-F13: a stale key gives feedback instead of raising KeyError.
         try:
-            report = manager.container_health_report(app)
-        except Exception as error:
-            from container_backend import ContainerBusyError
-            if isinstance(error, ContainerBusyError):
-                self._set_status(str(error))
-            else:
-                self._set_status('Container health check failed: ' + str(error))
+            app = self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
             return
+        # GUI-F4: the probe runs on a worker so the event loop stays live.
+        # Signals connect to bound methods (queued across threads), matching
+        # the other workers in this bridge.
+        worker = self._health_worker
+        if worker is not None and worker.isRunning():
+            self._set_status('A container health check is already running.')
+            return
+        worker = ContainerHealthWorker(app, key, self)
+        self._health_worker = worker
+        self._set_status('Checking container health…')
+        worker.ready.connect(self._health_ready)
+        worker.failed.connect(self._health_failed)
+        worker.start()
+
+    def _health_ready(self, report):
+        worker = self._health_worker
+        self._health_worker = None
+        if worker is None:
+            return
+        app, key = worker.app, worker.key
         if report is None:
             self._set_status(
                 'Container health is not tracked for ' + app['format'] + ' applications.')
             return
         from manager import HealthDialog
-        dialog = HealthDialog(app, report, self.anchor)
+        dialog = _free_on_close(HealthDialog(app, report, self.anchor))
         dialog.repair_requested.connect(lambda: self.repairContainer(key))
         dialog.reexport_requested.connect(lambda: self.reexportLauncher(key))
         dialog.open()
+
+    def _health_failed(self, error):
+        self._health_worker = None
+        # ContainerBusyError already carries an actionable "operation is
+        # active" message; surface it verbatim instead of double-prefixing.
+        if 'container operation is active' in str(error):
+            self._set_status(str(error))
+        else:
+            self._set_status('Container health check failed: ' + str(error))
 
     @QtCore.Slot(str)
     def repairContainer(self, key):
@@ -2667,6 +2735,9 @@ class Bridge(QtCore.QObject):
             self._set_status(
                 'Finish the running uninstall before closing. Do not interrupt a '
                 'package transaction.')
+            return False
+        if self._health_worker is not None and self._health_worker.isRunning():
+            self._set_status('Finish the running container health check before closing.')
             return False
         if (self._appimage_prepare_worker is not None
                 and self._appimage_prepare_worker.isRunning()):

@@ -550,10 +550,17 @@ class BridgeEntryPointsTests(QmlManagerBase):
         refresh.assert_called_once()
         self.assertEqual(self.bridge._status_text, 'reinstalled')
 
-    def test_update_app_gates_on_can_update(self):
-        with patch.object(manager, 'can_update', return_value=False):
+    def test_update_app_routes_by_backend_not_hardcoded_flatpak(self):
+        # GUI-F9: updateApp dispatches through requestManagedUpdate (which
+        # picks the backend-appropriate flow) instead of always assuming a
+        # Flatpak update for every card.
+        candidate = Mock()
+        candidate.state = manager_qml.update_engine.AVAILABLE
+        candidate.format = 'deb'
+        with patch.object(self.bridge._updates, 'candidate', return_value=candidate), \
+             patch.object(self.bridge, 'requestManagedUpdate') as managed:
             self.bridge.updateApp('appimage:example')
-        self.assertIn('not supported', self.bridge._status_text)
+        managed.assert_called_once_with('appimage:example')
 
     def test_update_app_requires_new_review_gate_not_legacy_direct_update(self):
         with patch.object(manager, 'can_update', return_value=True), \
@@ -638,12 +645,23 @@ class BridgeEntryPointsTests(QmlManagerBase):
         show_log.assert_not_called()
         self.assertIn('No launch log', self.bridge._status_text)
 
+    def _wait_health_worker(self):
+        # GUI-F4: the health probe is asynchronous; pump the loop until the
+        # worker's queued ready/failed slot has run and cleared it.
+        deadline = time.monotonic() + 5
+        while self.bridge._health_worker is not None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+
     def test_health_opens_existing_dialog(self):
         report = {'container': 'debian-apps', 'checks': []}
         with patch.object(manager, 'container_health_report', return_value=report) as health, \
              patch.object(manager, 'HealthDialog') as dialog:
             instance = dialog.return_value
             self.bridge.showHealth('appimage:example')
+            self.assertIsNotNone(self.bridge._health_worker)
+            self.assertTrue(self.bridge._health_worker.wait(5000))
+            self._wait_health_worker()
         health.assert_called_once_with(self.apps[0])
         dialog.assert_called_once_with(self.apps[0], report, self.anchor)
         instance.open.assert_called_once()
@@ -652,8 +670,49 @@ class BridgeEntryPointsTests(QmlManagerBase):
         with patch.object(manager, 'container_health_report', return_value=None), \
              patch.object(manager, 'HealthDialog') as dialog:
             self.bridge.showHealth('appimage:example')
+            self.assertTrue(self.bridge._health_worker.wait(5000))
+            self._wait_health_worker()
         dialog.assert_not_called()
         self.assertIn('not tracked', self.bridge._status_text)
+
+    def test_health_check_does_not_block_the_event_loop(self):
+        # GUI-F4 / recheck 1: a slow probe must not block the showHealth slot.
+        # The slot returns while the worker runs; the GUI event loop stays live.
+        import threading
+        release = threading.Event()
+
+        def slow_report(app):
+            release.wait(5)
+            return {'container': 'debian-apps', 'checks': []}
+
+        with patch.object(manager, 'container_health_report', side_effect=slow_report):
+            start = time.monotonic()
+            self.bridge.showHealth('appimage:example')
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.0)
+            self.assertIn('Checking container health', self.bridge._status_text)
+            worker = self.bridge._health_worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.isRunning())
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self._wait_health_worker()
+
+    def test_stale_key_gives_feedback_not_exception(self):
+        # GUI-F13: a key removed by a concurrent refresh must give status
+        # feedback instead of raising an unhandled KeyError from a card menu.
+        for slot in ('showHealth', 'updateApp', 'uninstallApp'):
+            with self.subTest(slot=slot):
+                getattr(self.bridge, slot)('flatpak:org.gone.App')
+                self.assertIn('no longer managed', self.bridge._status_text)
+
+    def test_free_on_close_sets_delete_on_close(self):
+        # GUI-F10: modeless dialogs are freed when closed, not leaked for the
+        # whole window lifetime.
+        dialog = QtWidgets.QDialog(self.bridge.anchor)
+        manager_qml._free_on_close(dialog)
+        self.assertTrue(dialog.testAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose))
+        dialog.deleteLater()
 
     def test_container_repair_routes_through_manager(self):
         with patch.object(manager, 'repair_container_app', return_value='ok') as repair, \
