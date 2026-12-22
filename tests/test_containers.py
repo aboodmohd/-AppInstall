@@ -332,6 +332,21 @@ class ContainerTests(unittest.TestCase):
         with patch.object(c,'archive',return_value=b'./usr/share/applications/example.desktop\n'):
             info=self.inspect(rpm(),'example.rpm')
         self.assertEqual(info['version'],'1-2'); self.assertEqual(info['maintainer'],'Maintainer')
+
+    def test_stream_rpm_payload_offset_is_exact(self):
+        # E-F7 regression: the streamed payload must begin at the END of the
+        # main header — not its start, and with no lead/header bytes prepended.
+        # The mocked-archive metadata test above cannot catch an offset error,
+        # so assert the temp file byte-for-byte against a known payload.
+        payload=b'PAYLOAD-BYTES-0123456789'*200
+        pkg=rpm()+payload
+        path=self.root/'offset.rpm'; path.write_bytes(pkg)
+        _sha,size,_tags,payload_path=c._stream_rpm(path,c.MAX_PACKAGE_BYTES)
+        try:
+            self.assertEqual(Path(payload_path).read_bytes(),payload)
+            self.assertEqual(size,len(pkg))  # every byte hashed exactly once
+        finally:
+            os.unlink(payload_path)
     def test_invalid(self):
         for payload in (b'',b'!<arch>\ninvalid',deb()[:-50]):
             with self.assertRaises((ValueError,RuntimeError,StopIteration)): self.inspect(payload)

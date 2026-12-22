@@ -439,20 +439,24 @@ def _stream_rpm(path, limit):
             size += len(head)
             prefix = lead + head
             try:
-                _, end = rpm_header(prefix, 96)
-                tags, _ = rpm_header(prefix, (end + 7) // 8 * 8)
+                # The signature header sits at 96; the main header follows at
+                # the next 8-byte boundary. The payload begins at the END of
+                # the main header — rpm_header returns each header's end.
+                _, signature_end = rpm_header(prefix, 96)
+                main_start = (signature_end + 7) // 8 * 8
+                tags, payload_offset = rpm_header(prefix, main_start)
             except (ValueError, struct.error) as error:
                 raise ValueError('Invalid RPM header: ' + str(error)) from error
-            header_end = (end + 7) // 8 * 8
-            # The payload begins right after the main header (file offset
-            # 96+header_end). Part of it is already inside ``head`` (which was
-            # hashed); write that part to the temp file, then continue hashing
-            # and streaming from 96+len(head) so every byte is hashed and
-            # written exactly once (no re-reading the header region).
+            if payload_offset < 96:
+                raise ValueError('Invalid RPM payload offset')
+            # ``head`` holds file offsets [96, 96+len(head)); the payload starts
+            # at file offset payload_offset. Write the payload bytes already
+            # buffered in head to the temp file, then continue streaming from
+            # 96+len(head) so every byte is hashed and written exactly once.
             payload_stream = tempfile.NamedTemporaryFile(
                 prefix='.appinstall-rpm-payload-', delete=False)
             payload_path = payload_stream.name
-            tail_in_head = head[header_end:]
+            tail_in_head = head[payload_offset - 96:]
             if tail_in_head:
                 payload_stream.write(tail_in_head)
             stream.seek(96 + len(head))

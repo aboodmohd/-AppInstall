@@ -1281,7 +1281,11 @@ def update_managed(key, new_path):
     else:
         raise RuntimeError(f'Managed file updates are not supported for {fmt} applications; '
                            'use the backend update path (Flatpak/native/container).')
-    outcome = install_file(new_path, extract=extract,
+    # E-F12: this is the sanctioned replace-existing path. The new generation
+    # carries the same application identity as the installed one, so the
+    # duplicate/upgrade detector must be bypassed here — otherwise every managed
+    # update would be refused as a "duplicate".
+    outcome = install_file(new_path, extract=extract, force=True,
                            confirmer=lambda planned: True)
     # Cleanup steps are independent: each failure is reported, never
     # strands the old registry record (phantom), and the old registry

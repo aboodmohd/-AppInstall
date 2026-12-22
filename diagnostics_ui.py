@@ -197,9 +197,17 @@ class Diagnostics(QDialog):
         # GUI-F14 lifecycle: stop polling, detach any in-flight collection so a
         # late result can never touch a destroyed dialog, and JOIN the collection
         # thread so a running QThread is never destroyed mid-flight (that aborts).
+        # Mutating run_task jobs (repair/uninstall/...) must finish first — the
+        # close is refused while one is in flight, as before. NOTE: this is the
+        # single closeEvent for the class; an earlier duplicate further down the
+        # file silently overrode it, so keep it here and nowhere else.
         if self.timer is not None:
             self.timer.stop()
             self.timer=None
+        if self.jobs:
+            # A package operation is mid-transaction; do not close.
+            event.ignore()
+            return
         task=self._task
         self._task=None
         if task is not None:
@@ -313,10 +321,10 @@ class Diagnostics(QDialog):
             self.run_task(lambda:core.uninstall(record['key']))
     def install_file(self):
         ui_style.open_package(self)
-    def closeEvent(self,event):
-        if self.busy:event.ignore()
-        else:event.accept()
     def reject(self):
+        # Escape/reject only proceeds when nothing is in flight, so it can never
+        # destroy a running collection or package job. The safe-close (join) path
+        # lives in the single closeEvent above.
         if not self.busy:super().reject()
 
 
