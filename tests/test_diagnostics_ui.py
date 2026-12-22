@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch,MagicMock
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
@@ -21,6 +22,14 @@ class DiagnosticsUITests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
         self.env=patch.dict(os.environ,{'XDG_DATA_HOME':str(self.root/'data'),'XDG_STATE_HOME':str(self.root/'state')});self.env.start()
     def tearDown(self):self.env.stop();self.temp.cleanup()
+    def settle(self,window,timeout=5):
+        # GUI-F14: diagnostics collection is asynchronous; pump the event loop
+        # until the in-flight task has delivered its result.
+        deadline=time.monotonic()+timeout
+        while window._task is not None and time.monotonic()<deadline:
+            self.__class__.app.processEvents()
+            time.sleep(0.01)
+        self.__class__.app.processEvents()
     def test_error_buttons_and_copy_details(self):
         import launch_monitor as m
         spec=dict(key='test:ui',name='UI Example',format='test',desktop=str(self.root/'app.desktop'),command='true')
@@ -38,7 +47,8 @@ class DiagnosticsUITests(unittest.TestCase):
         import launch_monitor as m
         spec=dict(key='test:ui',name='UI Example',format='test',desktop=str(self.root/'app.desktop'),command='true')
         m.update_registry(spec['key'],spec)
-        window=ui.Diagnostics();self.assertEqual(window.table.rowCount(),1)
+        window=ui.Diagnostics();self.settle(window)
+        self.assertEqual(window.table.rowCount(),1)
         self.assertFalse(window.buttons['Repair Dependency'].isEnabled());self.assertFalse(window.buttons['Port Owner'].isEnabled());self.assertFalse(window.buttons['Uninstall'].isEnabled())
         window.close()
     def test_latest_attempt_and_historical_error_are_labeled_separately(self):
@@ -50,7 +60,7 @@ class DiagnosticsUITests(unittest.TestCase):
                     last=latest,last_error=old,history=[latest,old])
         with patch.object(ui.core,'applications',return_value=[record]), \
              patch.object(ui.core,'library_packages',return_value=[]):
-            window=ui.Diagnostics()
+            window=ui.Diagnostics();self.settle(window)
             self.assertEqual(window.table.horizontalHeaderItem(3).text(),'Latest attempt')
             self.assertEqual(window.table.horizontalHeaderItem(4).text(),'Last recorded failure')
             summary=window.text.toPlainText()
@@ -58,3 +68,73 @@ class DiagnosticsUITests(unittest.TestCase):
             self.assertIn('Latest attempt error: No error detected;',summary)
             self.assertIn('Most recent recorded failure: executable — The executable does not exist.',summary)
             window.close()
+
+    # --- GUI-F14 regression: async collection, responsiveness, lifecycle ---
+
+    def test_refresh_does_not_block_the_gui_thread(self):
+        # A slow collection must not block refresh(); it returns immediately and
+        # the busy gate prevents overlapping refreshes.
+        import threading
+        import launch_monitor as m
+        spec=dict(key='test:slow',name='Slow',format='test',desktop=str(self.root/'a.desktop'),command='true')
+        m.update_registry(spec['key'],spec)
+        window=ui.Diagnostics()
+        self.settle(window)
+        release=threading.Event()
+        def slow_applications():
+            release.wait(2)
+            return []
+        with patch.object(ui.core,'applications',side_effect=slow_applications):
+            start=time.monotonic()
+            window.refresh()
+            elapsed=time.monotonic()-start
+            self.assertLess(elapsed,0.5)
+            self.assertTrue(window.busy)
+            # Overlapping refresh is suppressed while one is in flight.
+            window.refresh()
+            release.set()
+            self.settle(window)
+        self.assertFalse(window.busy)
+        window.close()
+
+    def test_close_joins_a_running_collection_thread(self):
+        # GUI-F14 lifecycle: closing while a collection is in flight joins the
+        # thread instead of destroying a running QThread (which aborts).
+        import threading
+        import launch_monitor as m
+        spec=dict(key='test:life',name='Life',format='test',desktop=str(self.root/'b.desktop'),command='true')
+        m.update_registry(spec['key'],spec)
+        window=ui.Diagnostics()
+        self.settle(window)
+        release=threading.Event()
+        def slow():
+            release.wait(0.3)
+            return []
+        with patch.object(ui.core,'applications',side_effect=slow):
+            window.refresh()  # start a collection that lingers briefly
+            task=window._task
+            self.assertIsNotNone(task)
+            release.set()  # let it complete during the close join
+            window.close()
+        self.assertIsNotNone(task)
+        self.assertFalse(task.isRunning(), 'collection thread must be joined on close')
+
+    def test_selection_survives_an_incremental_refresh(self):
+        import launch_monitor as m
+        first=dict(key='k1',name='One',format='test',desktop='/tmp/1.desktop',command='true')
+        second=dict(key='k2',name='Two',format='test',desktop='/tmp/2.desktop',command='true')
+        with patch.object(ui.core,'applications',return_value=[first,second]), \
+             patch.object(ui.core,'library_packages',return_value=[]):
+            window=ui.Diagnostics();self.settle(window)
+            self.assertEqual(window.table.rowCount(),2)
+            window.table.selectRow(1)
+            self.settle(window)
+            window.refresh();self.settle(window)
+            selected=window.table.selectionModel().selectedRows()
+            self.assertTrue(selected)
+            self.assertEqual(window.selected()['key'],'k2')
+            window.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -32,7 +32,8 @@ import ui_style
 
 class Task(QThread):
     done=Signal(object);failed=Signal(str)
-    def __init__(self,callback):super().__init__();self.callback=callback
+    def __init__(self,callback,parent=None):
+        super().__init__(parent);self.callback=callback
     def run(self):
         try:self.done.emit(self.callback())
         except Exception as error:self.failed.emit(monitor.redact(str(error)))
@@ -118,6 +119,9 @@ class Diagnostics(QDialog):
     def __init__(self):
         super().__init__();self.setWindowTitle('AppInstall — Application Diagnostics');self.setWindowIcon(QIcon.fromTheme('io.github.aboodmohd.AppInstall'));self.resize(1000,650)
         self.records=[];self.jobs=[];self.busy=False
+        # GUI-F14: diagnostics collection runs off the GUI thread; these track
+        # the in-flight task and the selection to restore across refreshes.
+        self._task=None;self._pending_key=None;self.timer=None
         layout=QVBoxLayout(self)
         heading=QLabel('Application Diagnostics');font=heading.font();font.setPointSize(20);heading.setFont(font);layout.addWidget(heading)
         self.table=QTableWidget(0,5);self.table.setHorizontalHeaderLabels(['Application','Format','Container','Latest attempt','Last recorded failure'])
@@ -138,17 +142,76 @@ class Diagnostics(QDialog):
         row=selected[0].row() if selected else self.table.currentRow()
         return self.records[row] if 0<=row<len(self.records) else None
     def refresh(self):
+        # GUI-F14: collect diagnostics off the GUI thread. ``busy`` also prevents
+        # overlapping refreshes (the 3 s timer and manual Refresh share this gate).
         if self.busy:return
-        selected=self.selected();key=selected['key'] if selected else None
-        self.records=core.applications();self.table.blockSignals(True);self.table.setRowCount(len(self.records))
+        selected=self.selected();self._pending_key=selected['key'] if selected else None
+        self.busy=True
+        # Parented to the dialog so ownership is explicit; closeEvent joins it so
+        # a running collection thread is never destroyed mid-flight (GUI-F14/F17).
+        self._task=Task(core.applications,self)
+        self._task.done.connect(self._refresh_done)
+        self._task.failed.connect(self._refresh_failed)
+        self._task.start()
+
+    def _refresh_done(self,records):
+        self.busy=False
+        self._task=None
+        self.records=records or []
+        self._populate_table(self._pending_key)
+        self._pending_key=None
+        self.details()
+
+    def _refresh_failed(self,error):
+        self.busy=False
+        self._task=None
+        self._pending_key=None
+
+    def _populate_table(self,key):
+        # GUI-F14: incremental update — reuse existing rows whose application key
+        # is unchanged and only rewrite changed cells, preserving selection and
+        # scroll position. Rows are added/removed only when the record set changes.
+        # Preserve scroll position across the structural update.
+        scroll=self.table.verticalScrollBar().value()
+        self.table.blockSignals(True)
+        if len(self.records)!=self.table.rowCount():
+            self.table.setRowCount(len(self.records))
         row=0
         for index,record in enumerate(self.records):
             last=record.get('last') or {};error=(record.get('last_error') or {}).get('error') or {}
             values=[record['name'],record['format'].upper(),record.get('container','—'),last.get('started','Never'),error.get('detail','None detected')]
-            for column,value in enumerate(values):self.table.setItem(index,column,QTableWidgetItem(str(value)))
+            for column,value in enumerate(values):
+                item=self.table.item(index,column)
+                text=str(value)
+                if item is None:
+                    item=QTableWidgetItem(text);self.table.setItem(index,column,item)
+                elif item.text()!=text:
+                    item.setText(text)
             if record['key']==key:row=index
         if self.records:self.table.selectRow(row)
-        self.table.resizeColumnsToContents();self.table.blockSignals(False);self.details()
+        self.table.resizeColumnsToContents()
+        self.table.verticalScrollBar().setValue(scroll)
+        self.table.blockSignals(False)
+
+    def closeEvent(self,event):
+        # GUI-F14 lifecycle: stop polling, detach any in-flight collection so a
+        # late result can never touch a destroyed dialog, and JOIN the collection
+        # thread so a running QThread is never destroyed mid-flight (that aborts).
+        if self.timer is not None:
+            self.timer.stop()
+            self.timer=None
+        task=self._task
+        self._task=None
+        if task is not None:
+            try:task.done.disconnect();task.failed.disconnect()
+            except (RuntimeError,TypeError):pass
+            task.requestInterruption()
+            if not task.wait(3000):
+                # Still running past the grace period: block the close and retry
+                # rather than destroy a live thread.
+                event.ignore()
+                return
+        super().closeEvent(event)
     def details(self):
         record=self.selected()
         for button in self.buttons.values():button.setEnabled(bool(record) and not self.busy)
