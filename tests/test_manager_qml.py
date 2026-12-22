@@ -2608,5 +2608,64 @@ class ShortcutMenuContractTests(unittest.TestCase):
         self.assertIn('hasDesktopShortcut', self.bridge)
 
 
+class WorkerLifetimeTests(QmlManagerBase):
+    """GUI-F17: workers and loaders are parented to the Bridge, so completed
+    ones must be released explicitly or they accumulate as child QObjects for
+    the whole session. These tests drive repeated operations and assert the
+    live worker count stays bounded."""
+
+    def _settle(self, rounds=12):
+        import time
+        for _ in range(rounds):
+            self.app.processEvents()
+            time.sleep(0.005)
+
+    def _wait_loader_done(self):
+        import time
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            loader = self.bridge._loader
+            if loader is None or not loader.isRunning():
+                self._settle()  # drain queued finished + deferred-delete events
+                return
+            time.sleep(0.01)
+        self.fail('inventory loader never finished')
+
+    def test_repeated_refresh_does_not_accumulate_loader_threads(self):
+        QtCore = manager_qml.QtCore
+        self.bridge.refresh()
+        self._wait_loader_done()
+        baseline = len(self.bridge.findChildren(QtCore.QThread))
+        for _ in range(6):
+            self.bridge.refresh()
+            self._wait_loader_done()
+        live = len(self.bridge.findChildren(QtCore.QThread))
+        self.assertLessEqual(
+            live, baseline + 1,
+            f'completed loaders accumulated: baseline={baseline}, live={live}')
+
+    def test_reap_when_finished_releases_a_completed_worker(self):
+        # A real worker class wired through the shared reaper is freed from its
+        # parent once finished, instead of lingering as a child QObject.
+        import time
+        QtCore = manager_qml.QtCore
+        parent = QtCore.QObject()
+        try:
+            worker = manager_qml.UpdateScanWorker([], parent=parent)
+            manager_qml._reap_when_finished(worker)
+            self.assertIn(worker, parent.findChildren(QtCore.QThread))
+            worker.start()
+            deadline = time.monotonic() + 5
+            while worker.isRunning() and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self._settle()
+            self.assertNotIn(worker, parent.findChildren(QtCore.QThread),
+                             'completed worker was not released')
+        finally:
+            parent.deleteLater()
+            self._settle()
+
 if __name__ == '__main__':
     unittest.main()

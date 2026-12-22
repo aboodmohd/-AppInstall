@@ -963,6 +963,18 @@ class AppImageApplyWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+def _reap_when_finished(worker):
+    """GUI-F17: every worker below is parented to the Bridge, so dropping the
+    Python reference on completion would leave the QThread object alive as a
+    child forever — one orphan per operation over a long session. ``finished``
+    is emitted only after ``run()`` returns, so scheduling deletion here frees a
+    completed worker that is provably not running, while all queued result
+    signals (emitted before ``finished``) are delivered first. Active workers
+    are never touched; the single-slot guards prevent replacing a running one.
+    """
+    worker.finished.connect(worker.deleteLater)
+
+
 def _app_version():
     """AppInstall version from the sibling `appinstall` CLI declaration —
     the single source of truth also enforced against PKGBUILD by tests."""
@@ -1282,6 +1294,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._app_updates_ready)
         worker.failed.connect(self._app_updates_failed)
         worker.finished.connect(self._app_updates_worker_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot()
@@ -1340,6 +1353,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._flatpak_preflight_ready)
         worker.failed.connect(self._flatpak_preflight_failed)
         worker.finished.connect(self._flatpak_preflight_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot(str)
@@ -1419,6 +1433,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._appimage_prepare_failed)
         worker.progress.connect(self._appimage_prepare_progress)
         worker.finished.connect(self._appimage_prepare_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     def _appimage_prepare_progress(self, value):
@@ -1487,6 +1502,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._appimage_apply_ready)
         worker.failed.connect(self._appimage_apply_failed)
         worker.finished.connect(self._appimage_apply_finished)
+        _reap_when_finished(worker)
         worker.start()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1559,6 +1575,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._repository_preview_ready)
         worker.failed.connect(self._repository_preview_failed)
         worker.finished.connect(self._repository_preview_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     def _repository_preview_ready(self, plan):
@@ -1620,6 +1637,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._repository_apply_failed)
         worker.progress.connect(self._repository_apply_progress)
         worker.finished.connect(self._repository_apply_finished)
+        _reap_when_finished(worker)
         worker.start()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1788,7 +1806,23 @@ class Bridge(QtCore.QObject):
         self._loader = loader
         loader.done.connect(self._loaded)
         loader.failed.connect(self._load_failed)
+        # GUI-F17: the loader is parented to this bridge, so a completed one
+        # would otherwise linger as a child QObject forever — one orphan per
+        # refresh over a long session. ``finished`` is emitted after ``run()``
+        # returns, so deleting here frees a loader that is provably not running.
+        # A synchronous deleteLater() right after isRunning() flips false does
+        # not reap a QThread; releasing from the finished signal (event-loop
+        # context) does. _loader_finished clears the slot reference (sender-
+        # guarded so a newer loader is never dropped) so refresh() never queries
+        # a deleted object.
+        loader.finished.connect(self._loader_finished)
+        loader.finished.connect(loader.deleteLater)
         loader.start()
+
+    def _loader_finished(self):
+        loader = self.sender()
+        if loader is not None and loader is self._loader:
+            self._loader = None
 
     def _drain_refresh(self):
         if self._refresh_pending:
@@ -1980,6 +2014,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._catalog_failed)
         worker.setup_required.connect(self._catalog_needs_setup)
         worker.finished.connect(self._catalog_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot(str)
@@ -2365,6 +2400,7 @@ class Bridge(QtCore.QObject):
         self._set_status('Uninstalling ' + app['name'] + '…')
         worker.done.connect(self._uninstall_finished)
         worker.failed.connect(self._uninstall_failed)
+        _reap_when_finished(worker)
         worker.start()
 
     def _uninstall_finished(self, message):
@@ -2464,6 +2500,7 @@ class Bridge(QtCore.QObject):
         self._set_status('Checking container health…')
         worker.ready.connect(self._health_ready)
         worker.failed.connect(self._health_failed)
+        _reap_when_finished(worker)
         worker.start()
 
     def _health_ready(self, report):
