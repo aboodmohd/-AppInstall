@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
-spec=importlib.util.spec_from_file_location('containers',Path(__file__).resolve().parents[1]/'container_backend.py')
+ROOT = Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location('containers', ROOT / 'container_backend.py')
 c=importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
 
 def tar(files):
@@ -209,6 +212,62 @@ class ContainerTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 c.inspect_package(big)
         self.assertIn('too large', str(caught.exception))
+
+    def _payload_temp_leftovers(self):
+        tmp = Path(os.environ.get('TMPDIR', tempfile.gettempdir()))
+        return list(tmp.glob('.appinstall-*-payload-*'))
+
+    def test_inspect_package_cleans_payload_temp_on_success(self):
+        # E-F7: the streamed payload temp file is removed after inspection.
+        before = set(self._payload_temp_leftovers())
+        self.inspect(deb(files={'./usr/share/applications/example.desktop':
+                                b'[Desktop Entry]\nName=Example\nExec=example\n'}))
+        after = set(self._payload_temp_leftovers())
+        self.assertEqual(after - before, set(), 'payload temp file leaked')
+
+    def test_inspect_package_cleans_payload_temp_on_failure(self):
+        # E-F7: a post-stream validation failure (blocked system path) still
+        # removes the streamed payload temp file.
+        before = set(self._payload_temp_leftovers())
+        with self.assertRaises(ValueError):
+            self.inspect(deb(files={'./lib/modules/example.ko': b'module',
+                                    './usr/share/applications/example.desktop':
+                                    b'[Desktop Entry]\nName=Example\n'}))
+        after = set(self._payload_temp_leftovers())
+        self.assertEqual(after - before, set(), 'payload temp file leaked on failure')
+
+    def test_inspect_package_streams_large_payload_within_memory_bound(self):
+        # E-F7 / recheck: a large incompressible payload is inspected without
+        # loading it into RAM. Inspect in a child process and compare peak RSS
+        # against an import-only baseline; the delta must stay far below the
+        # payload size if streaming is genuine.
+        payload = os.urandom(20 * 1024 * 1024)  # incompressible ~20 MiB
+        package = self.root / 'big.deb'
+        package.write_bytes(deb(files={'./usr/share/applications/example.desktop':
+                                       b'[Desktop Entry]\nName=Example\nExec=example\n',
+                                       './usr/share/doc/big/blob.bin': payload}))
+        script = (
+            'import resource, sys\n'
+            f'sys.path.insert(0, {str(ROOT)!r})\n'
+            'import container_backend as c\n'
+            'if len(sys.argv) > 1 and sys.argv[1] == "inspect":\n'
+            f'    c.inspect_package({str(package)!r})\n'
+            'print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n'
+        )
+        env = dict(os.environ, XDG_DATA_HOME=str(self.root/'data'),
+                   XDG_STATE_HOME=str(self.root/'state'))
+        baseline = int(subprocess.run([sys.executable, '-c', script], env=env,
+                                      capture_output=True, text=True,
+                                      timeout=120).stdout.strip().splitlines()[-1])
+        measured = int(subprocess.run([sys.executable, '-c', script, 'inspect'],
+                                      env=env, capture_output=True, text=True,
+                                      timeout=180).stdout.strip().splitlines()[-1])
+        # ru_maxrss is KiB on Linux. A whole-package load would add ~20 MiB on
+        # top of the import baseline; streaming keeps the delta small. Allow a
+        # generous 8 MiB of headroom for the bounded chunk/control buffers.
+        delta_kib = measured - baseline
+        self.assertLess(delta_kib, 8 * 1024,
+                        f'peak RSS grew by {delta_kib} KiB inspecting a 20 MiB payload')
 
     def test_fresh_install_proceeds_when_package_query_fails(self):
         engine = self.engine()
