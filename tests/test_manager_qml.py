@@ -2667,5 +2667,131 @@ class WorkerLifetimeTests(QmlManagerBase):
             parent.deleteLater()
             self._settle()
 
+
+class FlatpakProcessTests(QmlManagerBase):
+    """GUI-F21: flatpak / self-update subprocesses run in their own process
+    group and are reaped on cancel and on app termination, so a killed AppInstall
+    never orphans a package transaction and the desktop group is never signalled."""
+
+    def test_isolated_command_uses_setsid_when_available(self):
+        with patch.object(manager_qml.shutil, 'which', return_value='/usr/bin/setsid'):
+            exe, args = manager_qml.isolated_command('flatpak', ['update', 'ref'])
+        self.assertEqual(exe, '/usr/bin/setsid')
+        self.assertEqual(args, ['flatpak', 'update', 'ref'])
+
+    def test_isolated_command_falls_back_without_setsid(self):
+        with patch.object(manager_qml.shutil, 'which', return_value=None):
+            exe, args = manager_qml.isolated_command('flatpak', ['update', 'ref'])
+        self.assertEqual(exe, 'flatpak')
+        self.assertEqual(args, ['update', 'ref'])
+
+    def test_terminate_process_tree_signals_own_group_with_sigterm(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg, \
+             patch.object(manager_qml.QtCore.QTimer, 'singleShot') as single:
+            result = manager_qml.terminate_process_tree(fake)
+        self.assertTrue(result)
+        killpg.assert_called_once_with(9001, manager_qml.signal.SIGTERM)
+        fake.kill.assert_not_called()
+        single.assert_called_once()  # SIGKILL escalation scheduled, GUI not blocked
+
+    def test_terminate_process_tree_escalates_to_sigkill_after_grace(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        # Still running when the grace period elapses -> escalate to SIGKILL.
+        fake.state.return_value = \
+            manager_qml.QtCore.QProcess.ProcessState.Running
+        captured = {}
+
+        def capture_single(ms, callback):
+            captured['callback'] = callback
+
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg, \
+             patch.object(manager_qml.QtCore.QTimer, 'singleShot',
+                          side_effect=capture_single):
+            manager_qml.terminate_process_tree(fake, grace_ms=50)
+            killpg.assert_called_once_with(9001, manager_qml.signal.SIGTERM)
+            # Fire the scheduled escalation while killpg is still patched.
+            captured['callback']()
+        killpg.assert_any_call(9001, manager_qml.signal.SIGKILL)
+
+    def test_terminate_process_tree_never_signals_desktop_group(self):
+        # pgid equals the AppInstall process group -> only the process is killed.
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        with patch.object(manager_qml.os, 'getpgid', return_value=100), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            result = manager_qml.terminate_process_tree(fake)
+        self.assertFalse(result)
+        killpg.assert_not_called()
+        fake.kill.assert_called_once()
+
+    def test_reap_process_sigterm_then_sigkill(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        # SIGTERM does not stop it within the grace -> blocking escalation.
+        fake.waitForFinished.side_effect = [False, True]
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            manager_qml._reap_process(fake, grace_ms=10)
+        calls = [c[0] for c in killpg.call_args_list]
+        self.assertEqual(calls[0], (9001, manager_qml.signal.SIGTERM))
+        self.assertEqual(calls[1], (9001, manager_qml.signal.SIGKILL))
+
+    def test_terminate_child_processes_reaps_running_subprocesses(self):
+        # GUI-F21 kill-before-close: a running flatpak and update subprocess are
+        # group-terminated at shutdown, so neither is orphaned.
+        flatpak = self.bridge._flatpak_process
+        update = self.bridge._update_process
+        running = manager_qml.QtCore.QProcess.ProcessState.Running
+        flatpak.state = Mock(return_value=running)
+        update.state = Mock(return_value=running)
+        flatpak.processId = Mock(return_value=111)
+        update.processId = Mock(return_value=222)
+        flatpak.waitForFinished = Mock(return_value=True)
+        update.waitForFinished = Mock(return_value=True)
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            self.bridge.terminate_child_processes()
+        self.assertEqual(killpg.call_count, 2)  # one group signal per subprocess
+        self.assertTrue(all(c[0][0] == 9001 for c in killpg.call_args_list))
+        self.assertTrue(self.bridge._flatpak_cancelled)
+
+    def test_terminate_child_processes_is_safe_when_nothing_runs(self):
+        # No subprocess running -> no signals sent, no crash.
+        with patch.object(manager_qml.os, 'killpg') as killpg:
+            self.bridge.terminate_child_processes()
+        killpg.assert_not_called()
+
+    def test_cancel_running_flatpak_update_terminates_the_tree(self):
+        # Cancellation terminates the flatpak process group rather than SIGKILLing
+        # only the direct child, so descendants are not orphaned.
+        self.bridge._flatpak_process.state = Mock(
+            return_value=manager_qml.QtCore.QProcess.ProcessState.Running)
+        with patch.object(QtWidgets.QMessageBox, 'question',
+                          return_value=QtWidgets.QMessageBox.StandardButton.Yes), \
+             patch.object(manager_qml, 'terminate_process_tree') as terminate:
+            self.bridge._flatpak_active_key = 'flatpak:org.test'
+            self.bridge.cancelRunningFlatpakUpdate()
+        terminate.assert_called_once_with(self.bridge._flatpak_process)
+
+    def test_cancel_declined_leaves_the_process_running(self):
+        self.bridge._flatpak_process.state = Mock(
+            return_value=manager_qml.QtCore.QProcess.ProcessState.Running)
+        with patch.object(QtWidgets.QMessageBox, 'question',
+                          return_value=QtWidgets.QMessageBox.StandardButton.No), \
+             patch.object(manager_qml, 'terminate_process_tree') as terminate:
+            self.bridge.cancelRunningFlatpakUpdate()
+        terminate.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

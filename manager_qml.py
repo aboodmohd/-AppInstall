@@ -87,6 +87,84 @@ def terminate_update_tree(process):
     process.kill()
 
 
+def isolated_command(executable, args):
+    """GUI-F21: hand QProcess a command that runs in its own session/process
+    group when ``setsid`` is available. The child then leads a process group
+    distinct from the AppInstall desktop group, so cancellation or shutdown can
+    terminate the whole subtree (flatpak and any helpers it spawns) without ever
+    signalling the desktop process group. Returns ``(executable, args)``."""
+    args = list(args)
+    if os.name == 'posix':
+        setsid = shutil.which('setsid')
+        if setsid:
+            return setsid, [executable, *args]
+    return executable, args
+
+
+def terminate_process_tree(process, *, grace_ms=1500, term=signal.SIGTERM):
+    """GUI-F21: terminate a subprocess and its descendants gracefully.
+
+    Signals the process's OWN process group with ``term`` (SIGTERM by default)
+    so a package-manager transaction gets a chance to clean up, then escalates
+    to SIGKILL if it is still running after ``grace_ms``. The escalation is
+    scheduled on the event loop, so the GUI is never blocked. The desktop
+    process group is never signalled; when the group cannot be determined the
+    process itself is killed directly. Returns True when a group was signalled.
+    """
+    pid = getattr(process, 'processId', lambda: 0)()
+    if os.name == 'posix' and pid:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = 0
+        if pgid and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, term)
+            except OSError:
+                return False
+
+            def escalate():
+                try:
+                    running = (process.state() !=
+                               QtCore.QProcess.ProcessState.NotRunning)
+                except (AttributeError, RuntimeError):
+                    running = False
+                if running:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+            QtCore.QTimer.singleShot(grace_ms, escalate)
+            return True
+    process.kill()
+    return False
+
+
+def _reap_process(process, *, grace_ms=700):
+    """GUI-F21 (shutdown path): blocking SIGTERM→SIGKILL of a process's own
+    group. Used when the app is exiting, so there is no event loop to run an
+    async escalation; a bounded wait gives the transaction a moment to wind down
+    before the hard kill. Never signals the desktop process group."""
+    pid = getattr(process, 'processId', lambda: 0)()
+    if os.name == 'posix' and pid:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = 0
+        if pgid and pgid != os.getpgrp():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    return
+                if process.waitForFinished(grace_ms):
+                    return
+            return
+    process.kill()
+    process.waitForFinished(grace_ms)
+
+
 def classify_self_update_error(output):
     return update_engine.classify_update_failure(output)
 
@@ -1715,10 +1793,14 @@ class Bridge(QtCore.QObject):
         self._app_update_progress = 'Starting selected Flatpak update…'
         self.appUpdateProgressChanged.emit(self._app_update_progress)
         self._set_app_update_status('Updating ' + key + '…')
-        self._flatpak_process.start('flatpak', [
+        # GUI-F21: run flatpak in its own process group so a cancel or shutdown
+        # can terminate the whole update subtree without orphaning children and
+        # without ever signalling the AppInstall desktop process group.
+        executable, argv = isolated_command('flatpak', [
             'update', '--user', '--noninteractive', '--assumeyes',
             '--no-deps', '--no-related',
             '--commit=' + fresh.available_revision, fresh.reference])
+        self._flatpak_process.start(executable, argv)
         self._flatpak_process.closeWriteChannel()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1752,7 +1834,10 @@ class Bridge(QtCore.QObject):
             QtWidgets.QMessageBox.StandardButton.No)
         if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             self._flatpak_cancelled = True
-            self._flatpak_process.kill()
+            # GUI-F21: SIGTERM the flatpak process group (it leads its own group
+            # since the start is setsid-wrapped) so the transaction can wind down
+            # and any children are reaped; SIGKILL escalates after a grace period.
+            terminate_process_tree(self._flatpak_process)
             self._set_app_update_status('Interrupting Flatpak update; checking state after exit…')
 
     def _flatpak_finished(self, code, status):
@@ -2864,6 +2949,20 @@ class Bridge(QtCore.QObject):
             self._loader.requestInterruption()
             self._loader.wait(5000)
 
+    @QtCore.Slot()
+    def terminate_child_processes(self):
+        """GUI-F21: reap any running package subprocess before the app exits so
+        a killed AppInstall never orphans a ``flatpak update`` or a self-update
+        helper. Each runs in its own process group (setsid), so the whole
+        subtree is terminated with a blocking SIGTERM→SIGKILL grace. Safe to
+        call when nothing is running."""
+        not_running = QtCore.QProcess.ProcessState.NotRunning
+        if self._flatpak_process.state() != not_running:
+            self._flatpak_cancelled = True
+        for process in (self._flatpak_process, self._update_process):
+            if process.state() != not_running:
+                _reap_process(process)
+
 
 def main():
     args = sys.argv[1:]
@@ -2904,6 +3003,61 @@ def main():
     bridge.refresh()
     app.aboutToQuit.connect(bridge.shutdownCatalog)
     app.aboutToQuit.connect(bridge.shutdownInventoryLoader)
+
+    # GUI-F21: catch termination signals so a killed AppInstall reaps its
+    # package subprocesses instead of orphaning a running flatpak update or
+    # self-update helper. Fallback path: a plain Python handler, which runs
+    # whenever the interpreter loop gets a chance.
+    def _handle_shutdown_signal(signum, frame):
+        try:
+            bridge.terminate_child_processes()
+        except Exception:
+            pass
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_shutdown_signal)
+        except (OSError, ValueError):  # e.g. non-main thread; best effort only
+            pass
+
+    # Primary path during app.exec(): CPython only runs Python signal handlers
+    # when the main thread's interpreter loop executes, but app.exec() blocks in
+    # a C call, so a plain handler never fires while the event loop runs.
+    # signal.set_wakeup_fd makes the C-level handler write the signal number to a
+    # pipe (async-signal-safe), and a QSocketNotifier wakes the event loop to run
+    # the real cleanup. The pipe fds and notifier are locals of main(), which
+    # stays alive for the whole app lifetime, so the references are never GC'd.
+    try:
+        _wake_r, _wake_w = os.pipe()
+        os.set_blocking(_wake_r, False)
+        os.set_blocking(_wake_w, False)
+        signal.set_wakeup_fd(_wake_w)
+        _wake_notifier = QtCore.QSocketNotifier(
+            _wake_r, QtCore.QSocketNotifier.Type.Read)
+
+        def _drain_shutdown_signal():
+            try:
+                os.read(_wake_r, 4096)  # drain all pending signal numbers
+            except OSError:
+                pass
+            _wake_notifier.setEnabled(False)
+            try:
+                bridge.terminate_child_processes()
+            except Exception:
+                pass
+            try:
+                app.quit()
+            except Exception:
+                pass
+
+        _wake_notifier.activated.connect(_drain_shutdown_signal)
+    except (OSError, ValueError, AttributeError):
+        # Best effort only: the plain handler above still applies.
+        pass
 
     def _log_qml_message(mode, context, message):
         # QML errors would otherwise be silent on a failed engine.load.
