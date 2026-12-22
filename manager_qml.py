@@ -619,7 +619,14 @@ class CatalogWorker(QtCore.QThread):
         self.initializing = initialize
 
     def run(self):
+        # GUI-F15: cooperative cancellation is checked before every phase so a
+        # shutdown or superseding search stops the worker between phases instead
+        # of running the whole pipeline. A single in-flight network call cannot
+        # be aborted mid-request, but it is bounded by its own timeout and no
+        # NEW phase begins once interruption is requested.
         try:
+            if self.isInterruptionRequested():
+                return
             if self.source in ("DEB", "RPM"):
                 kind = repository_catalog.kind_for(self.source)
                 if self.initializing:
@@ -634,6 +641,8 @@ class CatalogWorker(QtCore.QThread):
             else:
                 results = (flathub_catalog.search(self.query)
                            if self.query else flathub_catalog.popular())
+            if self.isInterruptionRequested():
+                return
             # Normalize source-qualified identity and safe known fields.
             # Cards show immediately; optional metadata and icon downloads
             # follow off the GUI thread without changing install provenance.
@@ -656,8 +665,12 @@ class CatalogWorker(QtCore.QThread):
                 # Debian's package-specific generator HTML is an optional
                 # fallback. Never reuse its artwork for Fedora packages.
                 if self.source == "DEB":
+                    if self.isInterruptionRequested():
+                        return
                     icons = repository_catalog.icons_for_results(
                         [row for row in hydrated if not row.get("iconUrl")])
+                    if self.isInterruptionRequested():
+                        return
                     if icons:
                         self.iconsReady.emit(self.query, self.source, icons)
                         for row in hydrated:

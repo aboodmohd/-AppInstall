@@ -1049,6 +1049,68 @@ class CatalogModelTests(QmlManagerBase):
         lookup.assert_not_called()
         popular.assert_not_called()
 
+    # --- GUI-F15 regression: cooperative cancellation across catalog phases ---
+
+    def test_interrupted_worker_skips_every_phase(self):
+        # A worker whose interruption flag is already set performs no network or
+        # enrichment work at all (cooperative cancellation, not a timeout). Qt 6
+        # does not persist requestInterruption() on an unstarted thread, so the
+        # flag query is stubbed here; the running-thread path is covered by the
+        # shutdown test below.
+        worker = manager_qml.CatalogWorker('gimp', 'Flatpak')
+        with patch.object(worker, 'isInterruptionRequested', return_value=True), \
+             patch.object(manager_qml.flathub_catalog, 'search') as lookup, \
+             patch.object(manager_qml.catalog_metadata, 'normalize_rows') as normalize, \
+             patch.object(manager_qml.catalog_artwork, 'cache_results') as artwork:
+            worker.run()
+        lookup.assert_not_called()
+        normalize.assert_not_called()
+        artwork.assert_not_called()
+
+    def test_interrupted_worker_stops_between_phases(self):
+        # Interruption requested mid-pipeline halts the worker before the next
+        # phase: results are not normalized and no artwork cache pass runs.
+        worker = manager_qml.CatalogWorker('gimp', 'Flatpak')
+        flags = {'n': 0}
+
+        def interruption():
+            flags['n'] += 1
+            return flags['n'] > 1  # first check passes, second check halts
+
+        with patch.object(worker, 'isInterruptionRequested', side_effect=interruption), \
+             patch.object(manager_qml.flathub_catalog, 'search',
+                          return_value=self.sample()) as lookup, \
+             patch.object(manager_qml.catalog_metadata, 'normalize_rows') as normalize, \
+             patch.object(manager_qml.catalog_artwork, 'cache_results') as artwork:
+            worker.run()
+        lookup.assert_called_once()      # first phase ran
+        normalize.assert_not_called()    # halted before normalize
+        artwork.assert_not_called()
+
+    def test_shutdown_requests_interruption_and_joins_promptly(self):
+        # shutdownCatalog requests cooperative interruption and joins the worker;
+        # with the in-flight call released, the join is prompt (bounded latency).
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+
+        def search(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return self.sample()
+
+        with patch.object(manager_qml.flathub_catalog, 'search', side_effect=search):
+            self.bridge.searchCatalog('gimp')
+            self.assertTrue(entered.wait(5))
+            worker = self.bridge._catalog_worker
+            self.assertIsNotNone(worker)
+            release.set()
+            start = time.monotonic()
+            self.bridge.shutdownCatalog()
+            elapsed = time.monotonic() - start
+        self.assertFalse(worker.isRunning())
+        self.assertLess(elapsed, 5)
+
     def test_install_from_flathub_uses_existing_confirmation_dialog(self):
         with patch.object(manager, 'UrlInstallDialog') as dialog, \
              patch.object(self.bridge, 'refresh') as refresh:
