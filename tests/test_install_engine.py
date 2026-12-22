@@ -370,6 +370,41 @@ class NativeDispatchTests(unittest.TestCase):
             engine._refuse_native_downgrade('rpm', '1.0"); rm -rf /; echo "', '2.0')
         run.assert_not_called()
 
+    def test_install_file_surfaces_duplicate_appimage_with_options(self):
+        # E-F12: a duplicate AppImage is surfaced with the explicit options
+        # (reinstall / cancel / intentional separate), and force is passed through.
+        import contextlib
+        import appimage_backend
+        info = {'kind': 'appimage', 'file': '/tmp/x.AppImage', 'sha256': 'a' * 64,
+                'size': 10, 'name': 'X'}
+        planned = {'inspection': info, 'backend': 'appimage',
+                   'mutating_supported': True, 'blocked_until': None}
+        seen = {}
+
+        def fake_install(*args, **kwargs):
+            seen.update(kwargs)
+            raise appimage_backend.DuplicateAppImage('X is already installed.',
+                                                     same_content=True)
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged'
+
+        with patch.object(engine, 'plan', return_value=planned), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(appimage_backend, 'install', side_effect=fake_install):
+            with self.assertRaises(RuntimeError) as caught:
+                engine.install_file('/tmp/x.AppImage', confirm_plan=False)
+        self.assertIn('separate installation', str(caught.exception))
+        self.assertFalse(seen.get('force'))
+        seen.clear()
+        with patch.object(engine, 'plan', return_value=planned), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(appimage_backend, 'install', side_effect=fake_install):
+            with self.assertRaises(RuntimeError):
+                engine.install_file('/tmp/x.AppImage', confirm_plan=False, force=True)
+        self.assertTrue(seen.get('force'))
+
     def _native_planned(self):
         info = {'kind': 'deb', 'name': 'demo', 'version': '1.0', 'file': '/tmp/x.deb',
                 'sha256': 'a' * 64, 'size': 10}

@@ -113,6 +113,9 @@ class AppImageTests(unittest.TestCase):
 
 
     def test_install_coexistence_and_failure(self):
+        # E-F12 redesign: identical content is detected as a duplicate, an
+        # intentional separate installation requires force=True, and the
+        # publication-atomicity / broken-image coverage is preserved.
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root/'download.AppImage'
@@ -146,8 +149,14 @@ class AppImageTests(unittest.TestCase):
                                  b'existing user-owned themed icon')
                 self.assertTrue(source.exists())
                 self.assertTrue(entry.name.startswith('appinstall-'))
+                # E-F12: identical content is detected, not silently duplicated.
+                with self.assertRaises(backend.DuplicateAppImage) as dup:
+                    backend.install(source, destination)
+                self.assertTrue(dup.exception.same_content)
+                self.assertEqual(len(list(entry.parent.glob('*.desktop'))), 1)
                 first = Path(info['generation'])
-                result = backend.install(source,destination,True)
+                # Intentional separate installation requires force=True.
+                result = backend.install(source, destination, True, force=True)
                 self.assertTrue(first.exists())
                 self.assertNotEqual(result, entry)
                 self.assertEqual(len(list(entry.parent.glob('*.desktop'))), 2)
@@ -169,7 +178,7 @@ class AppImageTests(unittest.TestCase):
                     return real_replace(path, target)
                 with patch.object(Path, 'replace', fail_launcher):
                     with self.assertRaises(OSError):
-                        backend.install(source, destination)
+                        backend.install(source, destination, force=True)
                 self.assertEqual(entry.read_bytes(), before_entry)
                 self.assertEqual(manifest.read_bytes(), before_manifest)
                 self.assertEqual(Path(current['target']).read_bytes(), before_payload)
@@ -179,11 +188,51 @@ class AppImageTests(unittest.TestCase):
                      patch.object(backend.subprocess, 'run', return_value=
                                   subprocess.CompletedProcess([], 1, b'broken image')):
                     with self.assertRaisesRegex(RuntimeError, 'Extracted launches require'):
-                        backend.install(source, destination, True)
+                        backend.install(source, destination, True, force=True)
                 self.assertEqual(entry.read_bytes(), before_entry)
                 self.assertEqual(manifest.read_bytes(), before_manifest)
                 self.assertEqual(Path(current['target']).read_bytes(), before_payload)
                 self.assertEqual(set(destination.iterdir()), generations)
+
+    def test_appimage_upgrade_identity_is_detected(self):
+        # E-F12: a different build of the SAME application (same desktop-entry
+        # identity, different content) is flagged as an upgrade, not merged and
+        # not silently treated as a fresh unrelated app.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            destination = root/'Applications'
+            env = {'XDG_DATA_HOME':str(root/'data'), 'XDG_STATE_HOME':str(root/'state')}
+            first = root/'app-v1.AppImage'
+            first.write_bytes(fixture_appimage())
+            second = root/'app-v2.AppImage'
+            second.write_bytes(fixture_appimage() + b'\x00trailing-v2')
+            def extract(argv, **kwargs):
+                appdir = Path(argv[argv.index('-d')+1])
+                appdir.mkdir()
+                (appdir/'AppRun').write_text('#!/bin/sh\n')
+                (appdir/'AppRun').chmod(0o755)
+                (appdir/'app.desktop').write_text('[Desktop Entry]\nType=Application\nName=Same App\nExec=AppRun %U\nStartupWMClass=SameApp\nIcon=icon\n')
+                return subprocess.CompletedProcess(argv,0,b'')
+            passive = {'unsquashfs':'/usr/bin/unsquashfs'}
+            with patch.dict(os.environ, env), patch.object(backend.shutil,'which',lambda name:passive.get(name) if name in passive else backend.shutil.which(name)), patch.object(backend,'extracted_size',return_value=None), patch.object(backend.subprocess,'run',side_effect=extract):
+                backend.install(first, destination)
+                with self.assertRaises(backend.DuplicateAppImage) as dup:
+                    backend.install(second, destination)
+                self.assertTrue(dup.exception.is_upgrade)
+                self.assertFalse(dup.exception.same_content)
+                # Only the first installation exists; nothing was merged or deleted.
+                self.assertEqual(len(list((root/'data/applications').glob('*.desktop'))), 1)
+
+    def test_appimage_old_manifests_do_not_create_false_duplicates(self):
+        # E-F12 backward compatibility: a pre-existing manifest without
+        # source_sha256/app_identity never triggers identity dedup.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root/'data/appinstall'
+            state.mkdir(parents=True)
+            (state/'legacy.json').write_text(json.dumps(
+                {'name': 'Legacy App', 'version': '1.0', 'target': '/nowhere'}))
+            self.assertIsNone(backend._find_appimage_duplicate(state, 'a'*64, 'b'*64))
     def test_passive_preview_failures_allow_normal_install(self):
         for error in (backend.PreviewUnavailable('no passive reader'),
                       RuntimeError('passive extraction failed')):

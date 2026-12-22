@@ -1173,7 +1173,7 @@ def _verify(info, outcome):
 
 
 def install_file(path, *, confirmer=None, chooser=None, extract=False,
-                 install_dir=None, confirm_plan=True):
+                 install_dir=None, confirm_plan=True, force=False):
     """Plan, confirm, install through the selected backend, then verify.
 
     Returns the verified outcome. Raises InstallationCancelled when the
@@ -1194,7 +1194,17 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
         import appimage_backend
         destination = Path(install_dir) if install_dir else _default_appimage_dir()
         with _staged_package_copy(info['file'], info['sha256'], info['size']) as staged:
-            entry = appimage_backend.install(str(staged), str(destination), fallback=extract)
+            try:
+                entry = appimage_backend.install(str(staged), str(destination),
+                                                 fallback=extract, force=force)
+            except appimage_backend.DuplicateAppImage as error:
+                # E-F12: surface the structured duplicate signal with the
+                # explicit options instead of a bare failure.
+                option = ('separate installation (force) is available'
+                          if not force else 'pass --force again to confirm')
+                raise RuntimeError(
+                    f'{error} Options: reinstall the existing copy, cancel, or '
+                    f'an intentional {option}.') from error
         outcome = {'kind': kind, 'desktop': str(entry)}
         _verify(info, outcome)
         return outcome
@@ -1352,7 +1362,10 @@ def main(argv=None):
     extract = '--extract' in argv
     preview = '--preview' in argv or extract
     yes = '--yes' in argv
-    flags = {'--extract', '--preview', '--yes'}
+    # E-F12: --force is the explicit "intentional separate installation" for an
+    # AppImage whose identity/content is already managed.
+    force = '--force' in argv
+    flags = {'--extract', '--preview', '--yes', '--force'}
     args = [a for a in argv if a not in flags]
     if args and args[0] == '--update':
         if len(args) != 3:
@@ -1376,7 +1389,7 @@ def main(argv=None):
         elif action == '--plan':
             print(json.dumps(plan(target, preview=preview), indent=2, default=str))
         else:
-            outcome = install_file(target, extract=extract,
+            outcome = install_file(target, extract=extract, force=force,
                                    confirmer=(lambda p: True) if yes else _confirm_install_cli,
                                    confirm_plan=True)
             print(json.dumps(outcome, indent=2, default=str))

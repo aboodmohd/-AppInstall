@@ -2,6 +2,7 @@
 """Transactional AppImage integration and menu launch support."""
 import configparser
 import errno
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,80 @@ import subprocess
 import sys
 import tempfile
 import uuid
+
+
+class DuplicateAppImage(RuntimeError):
+    """E-F12: an AppImage with the same identity (or identical content) is
+    already managed. Carries the existing entry so the caller can offer
+    reinstall / cancel / intentional-separate instead of silently creating a
+    duplicate record and shortcut.
+    """
+
+    def __init__(self, message, *, existing_name='', existing_version='',
+                 manifest='', same_content=False, is_upgrade=False):
+        super().__init__(message)
+        self.existing_name = existing_name
+        self.existing_version = existing_version
+        self.manifest = manifest
+        self.same_content = same_content
+        self.is_upgrade = is_upgrade
+
+
+def _source_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def appimage_identity(meta):
+    """Stable application identity from desktop-entry metadata (E-F12).
+
+    Derived from the app's OWN desktop-entry signals (Name, Exec base,
+    StartupWMClass, Icon) — NOT the filename and NOT the content hash alone —
+    so a new version of the same app (different content) keeps its identity
+    while unrelated apps never collide. Returns '' when the metadata is too
+    weak to identify the app reliably (e.g. no preview, or no Name/WMClass);
+    in that case identity dedup is skipped and only exact content-hash dedup
+    applies, so same-named-but-distinct apps are never silently merged.
+    """
+    name = (meta.get('Name') or '').strip().casefold()
+    wm_class = (meta.get('StartupWMClass') or '').strip().casefold()
+    exec_value = (meta.get('Exec') or '').strip()
+    exec_tokens = exec_value.split()
+    exec_base = Path(exec_tokens[0]).name.casefold() if exec_tokens else ''
+    icon = (meta.get('Icon') or '').strip().casefold()
+    if not (name or wm_class):
+        return ''
+    payload = '\0'.join((name, exec_base, wm_class, icon))
+    return hashlib.sha256(payload.encode('utf-8', 'replace')).hexdigest()
+
+
+def _find_appimage_duplicate(state, sha256, identity):
+    """Return ``(manifest_path, info)`` for an already-managed AppImage matching
+    the content hash (exact reinstall) or the application identity (same app,
+    possibly newer). Older manifests without these fields never match,
+    preserving backward compatibility. Never deletes anything.
+    """
+    try:
+        manifests = sorted(Path(state).glob('*.json'))
+    except OSError:
+        return None
+    for manifest in manifests:
+        try:
+            info = json.loads(manifest.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        field = info.get('source_sha256')
+        ident = info.get('app_identity')
+        if sha256 and field and field == sha256:
+            return manifest, info
+        if identity and ident and ident == identity:
+            return manifest, info
+    return None
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 
 
@@ -263,13 +338,13 @@ def extracted_size(executable, offset):
     return total or None
 
 
-def install(source, destination, fallback=False):
+def install(source, destination, fallback=False, force=False):
     from launch_monitor import appimage_operation_lock
     with appimage_operation_lock():
-        return _install(source, destination, fallback)
+        return _install(source, destination, fallback, force=force)
 
 
-def _install(source, destination, fallback=False):
+def _install(source, destination, fallback=False, force=False):
     source, destination = Path(source), Path(destination)
     data = Path(os.environ.get('XDG_DATA_HOME', Path.home()/'.local/share'))
     apps = data/'applications'
@@ -277,6 +352,20 @@ def _install(source, destination, fallback=False):
     destination.mkdir(parents=True, exist_ok=True)
     apps.mkdir(parents=True, exist_ok=True)
     state.mkdir(parents=True, exist_ok=True)
+    # E-F12: detect an identical-content reinstall before doing any heavy work.
+    # ``force`` is the explicit "intentional separate installation" escape.
+    source_sha256 = _source_sha256(source)
+    if not force:
+        existing = _find_appimage_duplicate(state, source_sha256, None)
+        if existing is not None:
+            manifest, info = existing
+            raise DuplicateAppImage(
+                f'"' + str(info.get('application_name', info.get('name', 'This application'))) +
+                '" is already installed (identical file). Reinstall it, cancel, or choose '
+                'a separate installation deliberately.',
+                existing_name=str(info.get('application_name', info.get('name', ''))),
+                existing_version=str(info.get('version', '')),
+                manifest=str(manifest), same_content=True)
     # The image is stored and its contents are extracted during installation.
     # Checking only the compressed size cannot detect a highly compressible
     # (or malicious) image that expands far beyond the free space.
@@ -314,6 +403,24 @@ def _install(source, destination, fallback=False):
                      if (values := safe_desktop(p)) is not None and
                      values.get('Type') == 'Application'), None)
         meta = safe_desktop(original) if original else {}
+        # E-F12: same application identity (possibly a newer version) as an
+        # existing managed AppImage. Refuse unless the caller forces a separate
+        # installation; never delete or silently merge the existing entry.
+        app_identity = appimage_identity(meta)
+        if not force and app_identity:
+            existing = _find_appimage_duplicate(state, None, app_identity)
+            if existing is not None:
+                manifest, info = existing
+                if info.get('source_sha256') == source_sha256:
+                    return  # exact reinstall already handled above (defensive)
+                raise DuplicateAppImage(
+                    '"' + str(info.get('application_name', info.get('name', 'This application'))) +
+                    '" is already installed and this looks like another version of it. '
+                    'Use the update flow, reinstall the existing copy, or choose a '
+                    'separate installation deliberately.',
+                    existing_name=str(info.get('application_name', info.get('name', ''))),
+                    existing_version=str(info.get('version', '')),
+                    manifest=str(manifest), is_upgrade=True)
         name = app_name(desktop_text(meta.get('Name', source.stem)))
         icon = 'package-x-generic'
         iconname = meta.get('Icon', '')
@@ -356,7 +463,7 @@ def _install(source, destination, fallback=False):
             if not (Path(extracted)/'AppRun').exists():
                 raise RuntimeError('Extracted AppImage has no AppRun launcher.')
         shutil.rmtree(scratch)
-        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation), runtime_strategy='extracted' if fallback else 'fuse')
+        info = dict(target=str(target), desktop_exec=meta.get('Exec','AppRun'), working_directory=meta.get('Path',''), desktop_args=shlex.split(meta.get('Exec','AppRun'))[1:], args=arguments(meta.get('Exec','AppRun')), fallback=extracted, generation=str(generation), runtime_strategy='extracted' if fallback else 'fuse', source_sha256=source_sha256, app_identity=app_identity)
         helper = Path(__file__).resolve()
         comment = desktop_text(meta.get('Comment', 'AppImage application' if root else 'AppImage application. Detailed preview unavailable; the image was not executed.'))
         lines = ['[Desktop Entry]', 'Type=Application', 'Name='+name,
