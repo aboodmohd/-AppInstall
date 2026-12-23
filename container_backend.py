@@ -302,30 +302,15 @@ _STREAM_CHUNK = 1024 * 1024
 _MAX_CONTROL_BYTES = 16 * 1024 * 1024  # a control.tar member is never huge
 
 
-def _hash_file(path, limit):
-    """Incremental SHA-256 of a file with a hard size ceiling (bounded RAM)."""
-    digest = hashlib.sha256()
-    size = 0
-    with path.open('rb') as stream:
-        while True:
-            chunk = stream.read(_STREAM_CHUNK)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > limit:
-                raise ValueError('Package is too large to inspect safely '
-                                 '(exceeds ' + str(limit) + ' bytes).')
-            digest.update(chunk)
-    return digest.hexdigest(), size
-
-
 def _stream_deb(path, limit):
     """Walk a .deb ar archive incrementally.
 
     Buffers only the (small) control.tar.* member; streams data.tar.* to a
     temporary file; hashes every byte exactly once. Returns
-    ``(sha256, size, debian_binary, control_bytes, payload_path)``. The caller
-    owns ``payload_path`` and must unlink it.
+    ``(sha256, size, debian_binary, control_bytes, payload_path)``. On success
+    the caller owns ``payload_path`` and must unlink it; on any failure this
+    function unlinks its own temp file before re-raising, so a malformed package
+    never leaves one behind.
     """
     digest = hashlib.sha256()
     size = 0
@@ -333,6 +318,8 @@ def _stream_deb(path, limit):
     debian_binary = b''
     payload_path = None
     payload_stream = None
+    saw_payload = False
+    success = False
 
     def feed(chunk):
         nonlocal size
@@ -377,6 +364,9 @@ def _stream_deb(path, limit):
                     feed(body)
                     control.extend(body)
                 elif name.startswith('data.tar'):
+                    if saw_payload:
+                        raise ValueError('Duplicate DEB payload member')
+                    saw_payload = True
                     payload_stream = tempfile.NamedTemporaryFile(
                         prefix='.appinstall-deb-payload-', delete=False)
                     payload_path = payload_stream.name
@@ -402,30 +392,42 @@ def _stream_deb(path, limit):
                         remaining -= len(chunk)
                 if member_size % 2:
                     feed(stream.read(1))
+        # Post-stream validation lives inside the protected region so a bad
+        # version / missing control / missing payload unlinks any payload that
+        # was already streamed instead of leaking it.
+        if debian_binary != b'2.0\n':
+            raise ValueError('Unsupported DEB version')
+        if not control:
+            raise ValueError('DEB has no control archive')
+        if payload_path is None:
+            raise ValueError('DEB has no payload archive')
+        success = True
     finally:
         if payload_stream is not None:
             try:
                 payload_stream.close()
             except OSError:
                 pass
-    if debian_binary != b'2.0\n':
-        raise ValueError('Unsupported DEB version')
-    if not control:
-        raise ValueError('DEB has no control archive')
-    if payload_path is None:
-        raise ValueError('DEB has no payload archive')
+        if not success and payload_path is not None:
+            # A malformed package must never leave the streamed payload behind.
+            try:
+                os.unlink(payload_path)
+            except OSError:
+                pass
     return digest.hexdigest(), size, debian_binary, bytes(control), payload_path
 
 
 def _stream_rpm(path, limit):
     """Read the RPM lead + header region (bounded) and stream the payload to a
-    temporary file. Returns ``(sha256, size, tags, payload_path)``; the caller
-    owns ``payload_path`` and must unlink it.
+    temporary file. Returns ``(sha256, size, tags, payload_path)``; on success
+    the caller owns ``payload_path`` and must unlink it, and on any failure this
+    function unlinks its own temp file before re-raising.
     """
     digest = hashlib.sha256()
     size = 0
     payload_path = None
     payload_stream = None
+    success = False
     try:
         with path.open('rb') as stream:
             lead = stream.read(96)
@@ -471,10 +473,17 @@ def _stream_rpm(path, limit):
                 digest.update(chunk)
                 payload_stream.write(chunk)
             payload_stream.flush()
+        success = True
     finally:
         if payload_stream is not None:
             try:
                 payload_stream.close()
+            except OSError:
+                pass
+        if not success and payload_path is not None:
+            # A malformed package must never leave the streamed payload behind.
+            try:
+                os.unlink(payload_path)
             except OSError:
                 pass
     if payload_path is None:
@@ -495,44 +504,53 @@ def inspect_package(file):
     if pre_size > MAX_PACKAGE_BYTES:
         raise ValueError('Package is too large to inspect safely (' + str(pre_size) +
                          ' bytes; limit ' + str(MAX_PACKAGE_BYTES) + ').')
-    if kind == 'deb':
-        sha256, data_size, _debian, control, payload_path = _stream_deb(
-            path, MAX_PACKAGE_BYTES)
-        names = archive(control, '-tf').decode().splitlines()
-        member = next((n for n in names if n.lstrip('./') == 'control'), None)
-        if not member:
-            raise ValueError('Missing DEB control metadata')
-        fields = {}
-        last = None
-        for line in archive(control, '-xOf', member).decode().splitlines():
-            if line.startswith(' ') and last:
-                fields[last] += '\n'+line[1:]
-            elif ':' in line:
-                last,value = line.split(':',1); fields[last] = value.strip()
-        name, version, arch = (fields.get(k,'') for k in ('Package','Version','Architecture'))
-        description = fields.get('Description','')
-        dependencies = fields.get('Pre-Depends','')+' '+fields.get('Depends','')
-        maintainer = fields.get('Maintainer','')
-        files = archive(payload_path, '-tf').decode().splitlines()
-        payload_source = payload_path
-    else:
-        sha256, data_size, tags, payload_path = _stream_rpm(path, MAX_PACKAGE_BYTES)
-        get = lambda tag: tags.get(tag,[''])[0]
-        name, version, arch = get(1000), get(1001)+'-'+get(1002), get(1022)
-        description = get(1004)+'\n'+get(1005)
-        dependencies = ', '.join(tags.get(1049,[]))
-        maintainer = get(1015)
-        files = archive(payload_path, '-tf').decode().splitlines()
-        payload_source = payload_path
+    # The payload temp file is owned here from the moment a stream function
+    # returns it. The whole post-stream section (member listing, metadata
+    # extraction, _inspect_finish) is wrapped so the file is unlinked on EVERY
+    # exit path — a bsdtar failure, the member-count cap, a metadata error or a
+    # staging error must not leak it. The stream functions unlink their own file
+    # if they raise before returning, so payload_path stays None there and there
+    # is no double-unlink.
+    payload_path = None
     try:
+        if kind == 'deb':
+            sha256, data_size, _debian, control, payload_path = _stream_deb(
+                path, MAX_PACKAGE_BYTES)
+            names = archive(control, '-tf').decode().splitlines()
+            member = next((n for n in names if n.lstrip('./') == 'control'), None)
+            if not member:
+                raise ValueError('Missing DEB control metadata')
+            fields = {}
+            last = None
+            for line in archive(control, '-xOf', member).decode().splitlines():
+                if line.startswith(' ') and last:
+                    fields[last] += '\n'+line[1:]
+                elif ':' in line:
+                    last,value = line.split(':',1); fields[last] = value.strip()
+            name, version, arch = (fields.get(k,'') for k in ('Package','Version','Architecture'))
+            description = fields.get('Description','')
+            dependencies = fields.get('Pre-Depends','')+' '+fields.get('Depends','')
+            maintainer = fields.get('Maintainer','')
+            files = archive(payload_path, '-tf').decode().splitlines()
+            payload_source = payload_path
+        else:
+            sha256, data_size, tags, payload_path = _stream_rpm(path, MAX_PACKAGE_BYTES)
+            get = lambda tag: tags.get(tag,[''])[0]
+            name, version, arch = get(1000), get(1001)+'-'+get(1002), get(1022)
+            description = get(1004)+'\n'+get(1005)
+            dependencies = ', '.join(tags.get(1049,[]))
+            maintainer = get(1015)
+            files = archive(payload_path, '-tf').decode().splitlines()
+            payload_source = payload_path
         return _inspect_finish(path, kind, name, version, arch, description,
                                dependencies, maintainer, files, payload_source,
                                sha256, data_size)
     finally:
-        try:
-            os.unlink(payload_path)
-        except OSError:
-            pass
+        if payload_path is not None:
+            try:
+                os.unlink(payload_path)
+            except OSError:
+                pass
 
 
 def _inspect_finish(path, kind, name, version, arch, description, dependencies,

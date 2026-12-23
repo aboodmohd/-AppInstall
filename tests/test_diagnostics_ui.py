@@ -119,6 +119,25 @@ class DiagnosticsUITests(unittest.TestCase):
         self.assertIsNotNone(task)
         self.assertFalse(task.isRunning(), 'collection thread must be joined on close')
 
+    def test_close_retries_join_when_it_times_out(self):
+        # GUI-F14 (independent-review fix): if the collection join times out, the
+        # task reference must be KEPT so a later close retries the join — clearing
+        # it would let a subsequent close hide the dialog (and let the process
+        # exit) while the collection QThread is still running.
+        window=ui.Diagnostics()
+        self.settle(window)
+        task=MagicMock()
+        task.wait.side_effect=[False, True]  # first join times out, second succeeds
+        window._task=task
+        window.busy=True
+        window.close()  # first close: join times out -> refused, reference kept
+        self.assertIs(window._task, task,
+                      'a timed-out join must keep the task reference for retry')
+        task.requestInterruption.assert_called()
+        window.close()  # second close: join succeeds -> reference dropped, closes
+        self.assertIsNone(window._task,
+                          'a successful join clears the task reference')
+
     def test_selection_survives_an_incremental_refresh(self):
         import launch_monitor as m
         first=dict(key='k1',name='One',format='test',desktop='/tmp/1.desktop',command='true')

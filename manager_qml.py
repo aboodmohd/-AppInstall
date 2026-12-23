@@ -2363,12 +2363,20 @@ class Bridge(QtCore.QObject):
     def shutdownCatalog(self):
         """Drain read-only catalog searches before QApplication tears down QThreads.
 
-        GUI-F15: the worker checks ``isInterruptionRequested`` between phases,
-        so the interrupt stops it starting new work. The wait is a bounded
-        cooperative join — long enough for an in-flight catalog request to
-        finish (its own timeout applies) but never so long that exit hangs; a
-        running QThread must not be destroyed, so the join stays generous
-        enough to reap it rather than aborting on teardown.
+        GUI-F15: the worker checks ``isInterruptionRequested`` between phases, so
+        the interrupt stops it starting new work, and this requests it then performs
+        a bounded cooperative join. The join is sized to absorb an ordinary
+        in-flight catalog request (each bounded by its own timeout) without making
+        exit hang.
+
+        Residual limit (pre-existing, not introduced by GUI-F15): a single
+        in-flight subprocess call cannot be aborted mid-request. The DEB/RPM
+        repository phases (``apt-get update`` / ``dnf makecache`` / ``repoquery``
+        inside distrobox) carry timeouts up to ~120 s, so quitting during exactly
+        one of those phases can outlast this 10 s join and teardown would still
+        face the destroy-a-running-thread risk. Closing that fully would need those
+        subprocesses made interruptible or a far longer exit wait — both out of
+        scope for this cycle.
         """
         if self._catalog_worker is not None and self._catalog_worker.isRunning():
             self._catalog_pending = None
@@ -2485,6 +2493,7 @@ class Bridge(QtCore.QObject):
         self._set_status('Uninstalling ' + app['name'] + '…')
         worker.done.connect(self._uninstall_finished)
         worker.failed.connect(self._uninstall_failed)
+        worker.finished.connect(self._uninstall_worker_dropped)
         _reap_when_finished(worker)
         worker.start()
 
@@ -2496,6 +2505,14 @@ class Bridge(QtCore.QObject):
     def _uninstall_failed(self, error):
         self._uninstall_worker = None
         self._set_status('Uninstall failed: ' + str(error))
+
+    def _uninstall_worker_dropped(self):
+        # GUI-F17: clear the slot on `finished` too. run() only catches
+        # Exception, so a BaseException escape skips done/failed; without this
+        # the deleteLater from _reap_when_finished would free the worker while
+        # the slot still references it, and the close gate / re-run guard would
+        # then call isRunning() on a deleted C++ object.
+        self._uninstall_worker = None
 
     @QtCore.Slot(str)
     def forgetRecord(self, key):
@@ -2585,8 +2602,16 @@ class Bridge(QtCore.QObject):
         self._set_status('Checking container health…')
         worker.ready.connect(self._health_ready)
         worker.failed.connect(self._health_failed)
+        worker.finished.connect(self._health_worker_dropped)
         _reap_when_finished(worker)
         worker.start()
+
+    def _health_worker_dropped(self):
+        # GUI-F17: clear the slot on `finished` too (see _uninstall_worker_dropped);
+        # a BaseException escape from run() skips ready/failed, and the slot must
+        # not reference the worker once _reap_when_finished frees it. _health_ready
+        # has already run (ready is emitted before finished) and copied app/key.
+        self._health_worker = None
 
     def _health_ready(self, report):
         worker = self._health_worker

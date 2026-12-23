@@ -236,6 +236,42 @@ class ContainerTests(unittest.TestCase):
         after = set(self._payload_temp_leftovers())
         self.assertEqual(after - before, set(), 'payload temp file leaked on failure')
 
+    def test_inspect_package_leaks_no_payload_temp_on_malformed_inputs(self):
+        # E-F7 (independent-review fix): EVERY failure path must unlink the
+        # streamed payload temp file. These adversarial packages each fail AFTER
+        # the payload temp file was created; none may leave one behind (a
+        # repeatable disk-exhaustion vector on untrusted input).
+        def ar(name, data, declared=None):
+            size = len(data) if declared is None else declared
+            return (f'{name+"/":<16}{0:<12}{0:<6}{0:<6}{100644:<8}{size:<10}`\n'.encode()
+                    + data + (b'\n' if len(data) % 2 else b''))
+        fields = (b'Package: example\nVersion: 1.0\nArchitecture: amd64\n'
+                  b'Description: Example\nDepends: libc6\nMaintainer: Example\n')
+        control = tar({'./control': fields})
+        good = tar({'./usr/share/applications/example.desktop':
+                    b'[Desktop Entry]\nName=Example\nExec=example\n'})
+        head = b'!<arch>\n' + ar('debian-binary', b'2.0\n') + ar('control.tar.gz', control)
+        cases = {
+            # payload streams fine, then bsdtar cannot list it
+            'garbage.deb': head + ar('data.tar.gz', b'not a valid archive, just bytes'),
+            # duplicate payload member refused after the first temp file exists
+            'duplicate.deb': head + ar('data.tar.gz', good) + ar('data.tar.gz', good),
+            # a corrupt member header encountered after the payload streamed
+            'corrupt_after.deb': head + ar('data.tar.gz', good) + b'X' * 60,
+        }
+        # truncated payload member: header declares more bytes than are present
+        cases['truncated.deb'] = (head
+            + f'{"data.tar.gz/":<16}{0:<12}{0:<6}{0:<6}{100644:<8}{9999:<10}`\n'.encode()
+            + b'few')
+        for name, data in cases.items():
+            with self.subTest(case=name):
+                before = set(self._payload_temp_leftovers())
+                with self.assertRaises((ValueError, RuntimeError)):
+                    self.inspect(data, name)
+                after = set(self._payload_temp_leftovers())
+                self.assertEqual(after - before, set(),
+                                 f'{name} leaked a payload temp file')
+
     def test_inspect_package_streams_large_payload_within_memory_bound(self):
         # E-F7 / recheck: a large incompressible payload is inspected without
         # loading it into RAM. Inspect in a child process and compare peak RSS

@@ -412,7 +412,17 @@ def _install(source, destination, fallback=False, force=False):
             if existing is not None:
                 manifest, info = existing
                 if info.get('source_sha256') == source_sha256:
-                    return  # exact reinstall already handled above (defensive)
+                    # Defensive: the identical-content check above already refuses
+                    # this under the same operation lock. Raise rather than return
+                    # so a caller can never receive a None desktop path.
+                    raise DuplicateAppImage(
+                        '"' + str(info.get('application_name',
+                                           info.get('name', 'This application'))) +
+                        '" is already installed (identical file).',
+                        existing_name=str(info.get('application_name',
+                                                   info.get('name', ''))),
+                        existing_version=str(info.get('version', '')),
+                        manifest=str(manifest), same_content=True)
                 raise DuplicateAppImage(
                     '"' + str(info.get('application_name', info.get('name', 'This application'))) +
                     '" is already installed and this looks like another version of it. '

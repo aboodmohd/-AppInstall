@@ -209,16 +209,20 @@ class Diagnostics(QDialog):
             event.ignore()
             return
         task=self._task
-        self._task=None
         if task is not None:
             try:task.done.disconnect();task.failed.disconnect()
             except (RuntimeError,TypeError):pass
             task.requestInterruption()
             if not task.wait(3000):
-                # Still running past the grace period: block the close and retry
-                # rather than destroy a live thread.
+                # Still running past the grace period: block the close. The task
+                # reference is deliberately KEPT so the next close attempt retries
+                # the join; clearing it here would let a later close hide the
+                # dialog (and let the process exit) with the thread still running.
                 event.ignore()
                 return
+            # Join succeeded — the collection thread has finished, so it is now
+            # safe to drop the reference and close.
+            self._task=None
         super().closeEvent(event)
     def details(self):
         record=self.selected()
