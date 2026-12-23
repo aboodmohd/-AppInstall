@@ -871,15 +871,12 @@ class Engine:
         elif info['kind'] != 'deb':
             repos = self.enter(info,['dnf','repolist','--enabled'],
                                cancelled=cancelled).decode()
-            # E-F8: dnf4 prints a "repo id" header while dnf5 prints "Repo-id"
-            # (and casing varies). Normalise the first token — drop case and
-            # non-alphanumerics — so any header variant is skipped instead of
-            # being mistaken for a repository id and failing the allowlist.
+            # Match the split header in full: "repo" alone can be a real ID.
             header_markers = {'repoid', 'updating', 'repositories'}
             ids = []
             for line in repos.splitlines():
                 line = line.strip()
-                if not line:
+                if not line or line.lower().split() == ['repo', 'id', 'repo', 'name']:
                     continue
                 first = line.split()[0]
                 if re.sub(r'[^a-z0-9]', '', first.lower()) in header_markers:

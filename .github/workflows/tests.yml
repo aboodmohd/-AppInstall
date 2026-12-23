@@ -28,7 +28,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y zstd squashfs-tools libarchive-tools libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0
           python -m pip install --upgrade pip
-          python -m pip install PySide6
+          python -m pip install PySide6 coverage
       - name: Validate Bash syntax
         run: bash -n appinstall install-user.sh appinstall.install
       - name: Run unit tests
@@ -176,7 +176,10 @@ jobs:
           python3 integration.py
           helper="$XDG_DATA_HOME/appinstall/appimage_backend.py"
           python3 "$helper" fixture/FuseFixture.AppImage "$HOME/Applications-fuse"
-          python3 "$helper" fixture/FuseFixture.AppImage "$HOME/Applications-extracted" --extract
+          # Deliberately keep a second installation of the identical fixture.
+          PYTHONPATH="$(dirname "$helper")" python3 -P -c \
+            'import appimage_backend, sys; appimage_backend.install(*sys.argv[1:], fallback=True, force=True)' \
+            fixture/FuseFixture.AppImage "$HOME/Applications-extracted"
           run_entries() {
             for entry in "$XDG_DATA_HOME"/applications/appinstall-*.desktop; do
               command="$(sed -n 's/^Exec=//p' "$entry" | sed 's/ *%[fFuU]*$//')"

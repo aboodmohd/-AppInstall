@@ -111,7 +111,7 @@ jobs:
           set -eu
           printf 'NAME=Fedora\nID=fedora\nVERSION_ID=43\n' > "$APPINSTALL_TEST_OS_RELEASE"
           runuser -u appuser -- env HOME=/home/appuser \
-            APPINSTALL_TEST_OS_RELEASE="$APPINSTALL_TEST_OS_RELEASE" \
+            APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_OS_RELEASE="$APPINSTALL_TEST_OS_RELEASE" \
             bash -c "cd '$GITHUB_WORKSPACE' && ./install.sh --dry-run" \
             > /tmp/refusal.out 2>/tmp/refusal.err && rc=0 || rc=$?
           if [ "$rc" -ne 2 ]; then
@@ -126,7 +126,7 @@ jobs:
       - name: Refuse to install without consent when noninteractive
         run: |
           set -eu
-          runuser -u appuser -- env HOME=/home/appuser APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
+          runuser -u appuser -- env HOME=/home/appuser APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
             bash -c "cd '$GITHUB_WORKSPACE' && ./install.sh < /dev/null" \
             >/tmp/nonint.out 2>/tmp/nonint.err && rc=0 || rc=$?
           if [ "$rc" -ne 2 ]; then
@@ -161,7 +161,7 @@ jobs:
           Path("/tmp/releases-tamper.json").write_text(json.dumps(release))
           PY
           sudo -u appuser env HOME=/home/appuser GITHUB_TOKEN="$GITHUB_TOKEN" \
-            APPINSTALL_TEST_RELEASES_JSON=/tmp/releases-tamper.json \
+            APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON=/tmp/releases-tamper.json \
             bash /tmp/signed-release/install-trust-test.sh --yes \
             > /tmp/tamper.out 2>/tmp/tamper.err && rc=0 || rc=$?
           if [ "$rc" -ne 3 ]; then
@@ -177,7 +177,7 @@ jobs:
       - name: Dry run with explicit flags leaves no state or packages
         run: |
           before="$(sha256sum /home/appuser/.local/share/appinstall/installer/install-log.txt)"
-          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
+          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
             bash /tmp/signed-release/install-trust-test.sh --dry-run --set-defaults --with-optional
           test ! -e /home/appuser/.config/mimeapps.list
           test "$before" = "$(sha256sum /home/appuser/.local/share/appinstall/installer/install-log.txt)"
@@ -186,7 +186,7 @@ jobs:
       - name: Install the verified candidate through the one-command flow
         run: |
           set -eu
-          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
+          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
             bash /tmp/signed-release/install-trust-test.sh --yes --set-defaults --no-optional \
             > /tmp/install.out 2>/tmp/install.err || {
               cat /tmp/install.out /tmp/install.err >&2
@@ -222,7 +222,7 @@ jobs:
       - name: Rerun is idempotent (already latest → nothing to install)
         run: |
           set -eu
-          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
+          sudo -u appuser env HOME=/home/appuser APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-candidate.json \
             bash /tmp/signed-release/install-trust-test.sh --yes --set-defaults --no-optional \
             > /tmp/rerun.out 2>/tmp/rerun.err || {
               cat /tmp/rerun.out /tmp/rerun.err >&2

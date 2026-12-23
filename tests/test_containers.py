@@ -471,6 +471,25 @@ class ContainerTests(unittest.TestCase):
         create=command.call_args_list[1].args[0]
         self.assertIn('--home',create)
         self.assertTrue(create[create.index('--volume')+1].endswith(':ro'))
+    def test_fedora_repolist_headers_do_not_mask_unknown_ids(self):
+        engine = self.engine()
+        info = self._rpm_info()
+        repos = (b'repo id               repo name\n'
+                 b'fedora                Fedora 44 - aarch64\n'
+                 b'fedora-cisco-openh264 Fedora 44 openh264 (From Cisco) - aarch64\n'
+                 b'updates               Fedora 44 - aarch64 - Updates\n')
+        with patch.object(c, 'require_backend_tools'), \
+             patch.object(c, 'command', return_value=b'true'), \
+             patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+             patch.object(engine, 'enter', return_value=repos) as enter:
+            engine.ensure(info)
+            enter.return_value = repos.replace(b'repo id', b'Repo-id')
+            engine.ensure(info)
+            for name in (b'repo', b'third-party'):
+                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, 'unrecognized'):
+                    enter.return_value = repos + name + b' Other repository\n'
+                    engine.ensure(info)
+
     def test_hidden_helper_launchers_are_excluded(self):
         engine=self.engine(); info=self.inspect(deb())
         visible='/usr/share/applications/visible.desktop'
