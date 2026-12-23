@@ -1,3 +1,42 @@
+# AppInstall v2.0.2 — Update recovery and reliable manager shutdown
+
+**Update recovery.** If a recorded trust floor is behind the installed
+version, `install.sh --reanchor-trust` (native) or
+`portable_update.py --reanchor-trust TAG` (portable) can verify the official
+signed release against the installed files without reinstalling. Recovery
+rejects older sequences and conflicting manifests. Doctor also flags
+unfinished upgrades for review.
+
+**Installation.** CLI installs require confirmation. Native DEB and RPM
+checks use the installed version to reject downgrades. An identical AppImage
+no longer silently creates another shortcut. Package inspection streams
+archive contents with size limits, and stalled container commands time out.
+
+**Manager.** Diagnostics and uninstall work run outside the UI thread.
+Closing the manager interrupts in-flight repository commands and keeps any
+worker that misses the shutdown deadline alive until it finishes.
+
+### Verification
+
+Before the version bump, [PR #106](https://github.com/aboodmohd/-AppInstall/pull/106)
+passed 45 checks and both manual workflows at `b0794a7`. The local suite
+passed 1,463 tests with two skips. Combined statement and branch coverage
+was 77% overall and 86% for `integration.py`. Virtual KWin and X11 smoke
+tests do not establish full physical Plasma desktop acceptance.
+
+### Packages
+
+- Arch Linux / CachyOS: `abood-appinstall-2.0.2-1-any.pkg.tar.zst`
+- Debian / Ubuntu / Linux Mint: `abood-appinstall_2.0.2-1_all.deb`
+- Fedora 44: `abood-appinstall-2.0.2-1.noarch.rpm`
+- Portable: `appinstall-2.0.2-portable.tar.gz`
+
+Release label upon publication: AppInstall v2.0.2 (published stable release).
+Check [GitHub Releases](https://github.com/aboodmohd/-AppInstall/releases/latest)
+for the latest signed downloads.
+
+## Previous release notes
+
 # AppInstall v2.0.1 — Ember Split Install Experience & Hardening (published stable release)
 
 AppInstall v2.0.1 is the current published stable release. It rebuilds the
