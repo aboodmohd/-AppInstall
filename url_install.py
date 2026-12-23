@@ -588,6 +588,10 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
         sha = hashlib.sha256()
         downloaded = resume_offset
         start = time.monotonic()
+        # GUI-F12: throttle progress emissions to ~10 Hz. A fast link delivers
+        # a 64 KiB chunk far more often than the UI can repaint, and re-render
+        # the Ember stage per chunk caused jank; the final state is always sent.
+        progress_last_emit = 0.0
         with open(target, "wb") as out:
             if resume_offset:
                 # Seed from the same descriptor verified above; count the
@@ -633,18 +637,31 @@ def download_url(url, expected_checksum=None, max_size=MAX_DOWNLOAD_SIZE,
                         raise DownloadError("Not enough free disk space to continue the download.")
                 sha.update(chunk)
                 if progress is not None:
-                    elapsed = max(time.monotonic() - start, 1e-6)
-                    percent = None
-                    if total_size:
-                        percent = min(100.0, downloaded * 100.0 / total_size)
-                    progress({
-                        "bytes_downloaded": downloaded,
-                        "total_size": total_size,
-                        "percent": percent,
-                        "bytes_per_second": downloaded / elapsed,
-                    })
+                    now = time.monotonic()
+                    if now - progress_last_emit >= 0.1:
+                        progress_last_emit = now
+                        elapsed = max(now - start, 1e-6)
+                        percent = None
+                        if total_size:
+                            percent = min(100.0, downloaded * 100.0 / total_size)
+                        progress({
+                            "bytes_downloaded": downloaded,
+                            "total_size": total_size,
+                            "percent": percent,
+                            "bytes_per_second": downloaded / elapsed,
+                        })
         if total_size is not None and downloaded != total_size:
             raise DownloadError(f"Incomplete download: received {downloaded} of {total_size} bytes. Retry the download.")
+        if progress is not None:
+            # GUI-F12: guarantee a terminal progress update even if the last
+            # chunk fell inside the throttle window.
+            elapsed = max(time.monotonic() - start, 1e-6)
+            progress({
+                "bytes_downloaded": downloaded,
+                "total_size": total_size,
+                "percent": min(100.0, downloaded * 100.0 / total_size) if total_size else None,
+                "bytes_per_second": downloaded / elapsed,
+            })
         digest = sha.hexdigest()
 
         detected = detect_format(target, url_hint=url)

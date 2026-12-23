@@ -102,6 +102,16 @@ def repair_user_desktop_entry(home=None):
                                 prefix='.'+entry.name+'.', suffix='.tmp')
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         handle.write('\n'.join(lines)+'\n')
+    # E-F17: mkstemp creates the file 0600, but a desktop entry must stay
+    # readable by the desktop environment. Restore the entry's original mode
+    # (falling back to a sane default) before the atomic replace.
+    try:
+        os.chmod(name, entry.stat().st_mode & 0o777)
+    except OSError:
+        try:
+            os.chmod(name, 0o644)
+        except OSError:
+            pass
     os.replace(name, entry)
     return True
 

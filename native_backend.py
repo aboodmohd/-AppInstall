@@ -35,11 +35,14 @@ def inspect(file):
     if not shutil.which(manager):
         raise RuntimeError('Required package manager is missing: '+manager)
     if kind == 'deb':
-        fields = output(['dpkg-deb','-f',file,'Package','Version','Architecture','Description'])
         name = output(['dpkg-deb','-f',file,'Package'])
         version = output(['dpkg-deb','-f',file,'Version'])
         arch = output(['dpkg-deb','-f',file,'Architecture'])
         host = output(['dpkg','--print-architecture'])
+        # E-F17: expose only the short description, not the raw multi-field blob.
+        raw_description = output(['dpkg-deb','-f',file,'Description'])
+        description_lines = [line.strip() for line in raw_description.splitlines() if line.strip()]
+        description = description_lines[0] if description_lines else ''
         try:
             installed = output(['dpkg-query','-W','-f=${Version}',name])
         except subprocess.CalledProcessError:
@@ -47,8 +50,11 @@ def inspect(file):
         if installed and subprocess.run(['dpkg','--compare-versions',version,'lt',installed]).returncode == 0:
             raise RuntimeError('Downgrades are not supported.')
     else:
-        fields = output(['rpm','-qp','--queryformat','%{NAME}\n%{VERSION}-%{RELEASE}\n%{ARCH}\n%{SUMMARY}\n',file])
-        name, version, arch = fields.splitlines()[:3]
+        fields = output(['rpm','-qp','--queryformat','%{NAME}\n%{VERSION}-%{RELEASE}\n%{ARCH}\n%{SUMMARY}\n',file]).splitlines()
+        name, version, arch = fields[:3]
+        # E-F17: the RPM summary is the fourth queryformat line, not the whole
+        # name/version/arch/summary blob.
+        description = fields[3].strip() if len(fields) > 3 else ''
         host = output(['rpm','--eval','%{_arch}'])
         try:
             installed = output(['rpm','-q','--queryformat','%{VERSION}-%{RELEASE}',name])
@@ -59,7 +65,7 @@ def inspect(file):
         # Let the manager handle RPM version ordering; upgrades only below.
     if arch not in (host,'all','noarch'):
         raise RuntimeError('Package architecture does not match this computer.')
-    return dict(file=file,kind=kind,manager=manager,name=name,version=version,description=fields,installed=installed)
+    return dict(file=file,kind=kind,manager=manager,name=name,version=version,description=description,installed=installed)
 
 
 def install(info):
@@ -67,13 +73,27 @@ def install(info):
         print(info['name']+' is already installed.')
         return
     manager = shutil.which(info['manager'])
+    # E-F14: resolve the package manager once and refuse if it vanished between
+    # inspection and install, instead of passing None into the command line.
+    if not manager:
+        raise RuntimeError('Required package manager is missing: '+info['manager'])
     if info['manager'] == 'apt-get':
         args = [manager,'install','--assume-yes','--no-remove',info['file']]
     elif info['manager'] == 'dnf':
         args = [manager,'--assumeyes','upgrade' if info['installed'] else 'install',info['file']]
     else:
         args = [manager,'--non-interactive','install','--no-allow-downgrade',info['file']]
-    subprocess.run(['pkexec',*args], stdin=subprocess.DEVNULL, check=True)
+    # E-F9: capture the helper's output so a failure surfaces an actionable,
+    # bounded detail instead of a bare "exit status 1".
+    try:
+        result = subprocess.run(['pkexec',*args], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True)
+    except OSError as error:
+        raise RuntimeError('Could not run the authentication helper: '+str(error))
+    if result.returncode:
+        detail = (result.stderr or result.stdout or '').strip()[-2000:]
+        raise RuntimeError('Package manager failed (exit '+str(result.returncode)+').'+
+                           (' Detail: '+detail if detail else ''))
     print('Installation complete. Find the application in your application menu.')
 
 if __name__ == '__main__':

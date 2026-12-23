@@ -98,7 +98,7 @@ jobs:
           PYTHON
           run_installer() {
             runuser -u appinstall-ci -- env \
-              APPINSTALL_TEST_OS_RELEASE=/tmp/appinstall-os-release \
+              APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_OS_RELEASE=/tmp/appinstall-os-release \
               APPINSTALL_TEST_RELEASES_JSON=/tmp/appinstall-release.json \
               bash /tmp/signed-release/install-trust-test.sh --yes --no-defaults "$@"
           }

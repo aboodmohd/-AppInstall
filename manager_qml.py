@@ -52,6 +52,14 @@ appimage_updates = _lazy('appimage_updates', globals())
 QML_DIR = Path(__file__).resolve().with_name('manager_ui')
 
 
+def _free_on_close(dialog):
+    """GUI-F10: a modeless dialog parented to the anchor is otherwise kept
+    alive for the whole window lifetime, leaking one widget tree per open.
+    Free it as soon as the user closes it."""
+    dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    return dialog
+
+
 def update_process_command(helper, args):
     """Run helper in its own process group on POSIX so timeout can kill children."""
     helper = Path(helper)
@@ -77,6 +85,84 @@ def terminate_update_tree(process):
         except (OSError, AttributeError):
             pass
     process.kill()
+
+
+def isolated_command(executable, args):
+    """GUI-F21: hand QProcess a command that runs in its own session/process
+    group when ``setsid`` is available. The child then leads a process group
+    distinct from the AppInstall desktop group, so cancellation or shutdown can
+    terminate the whole subtree (flatpak and any helpers it spawns) without ever
+    signalling the desktop process group. Returns ``(executable, args)``."""
+    args = list(args)
+    if os.name == 'posix':
+        setsid = shutil.which('setsid')
+        if setsid:
+            return setsid, [executable, *args]
+    return executable, args
+
+
+def terminate_process_tree(process, *, grace_ms=1500, term=signal.SIGTERM):
+    """GUI-F21: terminate a subprocess and its descendants gracefully.
+
+    Signals the process's OWN process group with ``term`` (SIGTERM by default)
+    so a package-manager transaction gets a chance to clean up, then escalates
+    to SIGKILL if it is still running after ``grace_ms``. The escalation is
+    scheduled on the event loop, so the GUI is never blocked. The desktop
+    process group is never signalled; when the group cannot be determined the
+    process itself is killed directly. Returns True when a group was signalled.
+    """
+    pid = getattr(process, 'processId', lambda: 0)()
+    if os.name == 'posix' and pid:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = 0
+        if pgid and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, term)
+            except OSError:
+                return False
+
+            def escalate():
+                try:
+                    running = (process.state() !=
+                               QtCore.QProcess.ProcessState.NotRunning)
+                except (AttributeError, RuntimeError):
+                    running = False
+                if running:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+            QtCore.QTimer.singleShot(grace_ms, escalate)
+            return True
+    process.kill()
+    return False
+
+
+def _reap_process(process, *, grace_ms=700):
+    """GUI-F21 (shutdown path): blocking SIGTERM→SIGKILL of a process's own
+    group. Used when the app is exiting, so there is no event loop to run an
+    async escalation; a bounded wait gives the transaction a moment to wind down
+    before the hard kill. Never signals the desktop process group."""
+    pid = getattr(process, 'processId', lambda: 0)()
+    if os.name == 'posix' and pid:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = 0
+        if pgid and pgid != os.getpgrp():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    return
+                if process.waitForFinished(grace_ms):
+                    return
+            return
+    process.kill()
+    process.waitForFinished(grace_ms)
 
 
 def classify_self_update_error(output):
@@ -185,6 +271,11 @@ class AppModel(QtCore.QAbstractListModel):
         self._sort_key = 'name-asc'
         self._group_library = False
         self._attention_keys = set()
+        # GUI-F6/F7: per-app derived facts that require disk I/O (icon
+        # resolution, size scan, launcher/shortcut existence). Computed lazily
+        # and memoised per app key; cleared only when the inventory changes, so
+        # keystroke-driven refilters never touch the filesystem again.
+        self._derived_cache = {}
 
     countChanged = QtCore.Signal()
 
@@ -225,6 +316,35 @@ class AppModel(QtCore.QAbstractListModel):
             self.HasDesktopShortcutRole: b'hasDesktopShortcut',
         }
 
+    def _launcher_fact(self, app):
+        """Launcher existence for one app, memoised on its own (GUI-F7).
+
+        Grouping only needs this fact, so it is cached separately from the
+        heavier icon/size/shortcut facts to keep a grouped refilter from
+        forcing unrelated disk work on every app.
+        """
+        key = app['key']
+        cache = self._derived_cache.setdefault(key, {})
+        if 'launcher_exists' not in cache:
+            cache['launcher_exists'] = manager._launcher_exists(app, key)
+        return cache['launcher_exists']
+
+    def _derived_for(self, app):
+        """Disk-backed facts for one app, memoised per app key (GUI-F6/F7)."""
+        key = app['key']
+        cache = self._derived_cache.setdefault(key, {})
+        if 'size_text' not in cache:
+            import desktop_shortcuts
+            import icon_resolver
+            raw = app.get('raw') or {}
+            launcher = raw.get('standalone_launcher') or ''
+            icon_path = icon_resolver.resolve_icon(app)
+            cache['size_text'] = manager.format_size(manager.app_disk_usage(app))
+            cache['icon_url'] = ('file://' + icon_path) if icon_path else ''
+            cache['has_standalone_launcher'] = bool(launcher) and Path(launcher).is_file()
+            cache['can_add_shortcut'] = desktop_shortcuts.can_add_shortcut(app)
+        return cache
+
     def rowCount(self, parent=QtCore.QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
 
@@ -246,7 +366,7 @@ class AppModel(QtCore.QAbstractListModel):
         if role == self.ContainerRole:
             return app.get('container') or ''
         if role == self.SizeTextRole:
-            return manager.format_size(manager.app_disk_usage(app))
+            return self._derived_for(app)['size_text']
         if role == self.StatusRole:
             return app['status']
         if role == self.StatusLabelRole:
@@ -262,18 +382,14 @@ class AppModel(QtCore.QAbstractListModel):
             # export symlinks to their real target and searches icon themes,
             # so a real icon is published whenever one genuinely exists.
             # Unresolvable icons stay empty and the QML letter-avatar
-            # fallback is used instead.
-            import icon_resolver
-            icon_path = icon_resolver.resolve_icon(app)
-            if not icon_path:
-                return ''
-            return 'file://' + icon_path
+            # fallback is used instead. Memoised per app (GUI-F6).
+            return self._derived_for(app)['icon_url']
         if role == self.InitialRole:
             name = app['name'] or '?'
             return name[0].upper()
         if role == self.CanOpenRole:
             return app['format'] in ('appimage', 'flatpak', 'deb', 'rpm') \
-                and manager._launcher_exists(app, app['key'])
+                and self._launcher_fact(app)
         if role == self.CanUninstallRole:
             return manager.can_uninstall(app)
         if role == self.CanUpdateRole:
@@ -289,15 +405,15 @@ class AppModel(QtCore.QAbstractListModel):
             return ('attention' if app['key'] in self._attention_keys else 'installed') \
                 if self._group_library and self._status is None else ''
         if role == self.HasStandaloneLauncherRole:
-            raw = app.get('raw') or {}
-            launcher = raw.get('standalone_launcher') or ''
-            return bool(launcher) and Path(launcher).is_file()
+            return self._derived_for(app)['has_standalone_launcher']
         if role == self.CanAddShortcutRole:
             # Eligibility is a safely launchable target (standalone launcher
             # or a validated native Flatpak Exec), never icon availability.
-            import desktop_shortcuts
-            return desktop_shortcuts.can_add_shortcut(app)
+            return self._derived_for(app)['can_add_shortcut']
         if role == self.HasDesktopShortcutRole:
+            # Deliberately live, not memoised: a desktop shortcut can be added
+            # or removed out of band, and that never triggers an inventory
+            # refresh, so the cached value would go stale.
             import desktop_shortcuts
             return desktop_shortcuts.has_shortcut(app['key'])
         if role == self.CanForgetRole:
@@ -316,6 +432,8 @@ class AppModel(QtCore.QAbstractListModel):
 
     def refresh_inventory(self, inventory):
         self._inventory = list(inventory)
+        # New inventory invalidates every memoised disk-derived fact (GUI-F6).
+        self._derived_cache.clear()
         self.refilter()
 
     def set_favorites(self, favorites):
@@ -326,6 +444,9 @@ class AppModel(QtCore.QAbstractListModel):
 
     @QtCore.Slot(str)
     def setSearch(self, text):
+        # GUI-F7: the per-keystroke filesystem cost is gone because launcher /
+        # icon / size facts are memoised per app (_derived_for), so a refilter
+        # triggered by typing no longer re-scans the disk.
         self._search = text.strip().casefold()
         self.refilter()
 
@@ -349,9 +470,11 @@ class AppModel(QtCore.QAbstractListModel):
         self._group_library = True
         self.refilter()
 
-    @staticmethod
-    def _needs_attention(app):
-        return app['status'] != 'installed' or not manager._launcher_exists(app, app['key'])
+    def _needs_attention(self, app):
+        # Launcher existence is memoised on its own (GUI-F7), so grouping over
+        # a large library neither re-scans the filesystem on every refilter nor
+        # forces unrelated icon/size work.
+        return app['status'] != 'installed' or not self._launcher_fact(app)
 
     def refilter(self):
         self.beginResetModel()
@@ -451,28 +574,43 @@ class CatalogModel(QtCore.QAbstractListModel):
         if not index.isValid() or index.row() >= len(self._rows):
             return None
         row = self._rows[index.row()]
-        return {
-            self.AppIdRole: row['appId'],
-            self.NameRole: row['name'],
-            self.SummaryRole: row['summary'],
-            # Never feed unbounded remote metadata links directly to Qt Quick.
-            # The worker replaces them with verified user-local bitmap files.
-            self.IconRole: row.get('cachedIconUrl', ''),
-            self.CategoryRole: row['category'],
-            self.ManagedRole: (
-                row['appId'] in self._managed
-                if row.get('source', 'Flatpak') == 'Flatpak'
-                else (row.get('source'), row['appId']) in self._managed_packages
-            ),
-            self.SourceRole: row.get('source', 'Flatpak'),
-            self.InstallUrlRole: row.get('installUrl', ''),
-            self.DeveloperRole: row.get('developer', ''),
-            self.VersionRole: row.get('version', ''),
-            self.LicenseRole: row.get('license', ''),
-            self.HomepageRole: row.get('homepage', ''),
-            self.ComponentRole: row.get('componentId', ''),
-            self.ProviderKeyRole: row.get('providerKey', ''),
-        }.get(role)
+        # GUI-F18: return the requested role directly instead of building the
+        # full role dictionary on every query. The QML delegate asks for each
+        # role per row per paint, so the old build-then-get allocated a 15-key
+        # dict per role query; this returns the scalar with no intermediate.
+        if role == self.AppIdRole:
+            return row['appId']
+        if role == self.NameRole:
+            return row['name']
+        if role == self.SummaryRole:
+            return row['summary']
+        # Never feed unbounded remote metadata links directly to Qt Quick.
+        # The worker replaces them with verified user-local bitmap files.
+        if role == self.IconRole:
+            return row.get('cachedIconUrl', '')
+        if role == self.CategoryRole:
+            return row['category']
+        if role == self.ManagedRole:
+            if row.get('source', 'Flatpak') == 'Flatpak':
+                return row['appId'] in self._managed
+            return (row.get('source'), row['appId']) in self._managed_packages
+        if role == self.SourceRole:
+            return row.get('source', 'Flatpak')
+        if role == self.InstallUrlRole:
+            return row.get('installUrl', '')
+        if role == self.DeveloperRole:
+            return row.get('developer', '')
+        if role == self.VersionRole:
+            return row.get('version', '')
+        if role == self.LicenseRole:
+            return row.get('license', '')
+        if role == self.HomepageRole:
+            return row.get('homepage', '')
+        if role == self.ComponentRole:
+            return row.get('componentId', '')
+        if role == self.ProviderKeyRole:
+            return row.get('providerKey', '')
+        return None
 
     def replace(self, rows):
         self.beginResetModel()
@@ -559,21 +697,33 @@ class CatalogWorker(QtCore.QThread):
         self.initializing = initialize
 
     def run(self):
+        # GUI-F15: cooperative cancellation is checked before every phase so a
+        # shutdown or superseding search stops the worker between phases instead
+        # of running the whole pipeline. A single in-flight network call cannot
+        # be aborted mid-request, but it is bounded by its own timeout and no
+        # NEW phase begins once interruption is requested.
         try:
+            if self.isInterruptionRequested():
+                return
             if self.source in ("DEB", "RPM"):
                 kind = repository_catalog.kind_for(self.source)
                 if self.initializing:
-                    repository_catalog.prepare(kind)
+                    repository_catalog.prepare(
+                        kind, cancelled=self.isInterruptionRequested)
                 if not repository_catalog.ready(kind):
                     raise repository_catalog.CatalogNotReady("Repository not prepared.")
-                results = (repository_catalog.search(kind, self.query)
-                           if self.query else repository_catalog.browse(kind))
+                results = (repository_catalog.search(
+                               kind, self.query, cancelled=self.isInterruptionRequested)
+                           if self.query else repository_catalog.browse(
+                               kind, cancelled=self.isInterruptionRequested))
             elif self.source == "AppImage":
                 results = (flathub_catalog.appimage_search(self.query)
                            if self.query else flathub_catalog.appimage_browse())
             else:
                 results = (flathub_catalog.search(self.query)
                            if self.query else flathub_catalog.popular())
+            if self.isInterruptionRequested():
+                return
             # Normalize source-qualified identity and safe known fields.
             # Cards show immediately; optional metadata and icon downloads
             # follow off the GUI thread without changing install provenance.
@@ -596,8 +746,12 @@ class CatalogWorker(QtCore.QThread):
                 # Debian's package-specific generator HTML is an optional
                 # fallback. Never reuse its artwork for Fedora packages.
                 if self.source == "DEB":
+                    if self.isInterruptionRequested():
+                        return
                     icons = repository_catalog.icons_for_results(
                         [row for row in hydrated if not row.get("iconUrl")])
+                    if self.isInterruptionRequested():
+                        return
                     if icons:
                         self.iconsReady.emit(self.query, self.source, icons)
                         for row in hydrated:
@@ -613,6 +767,11 @@ class CatalogWorker(QtCore.QThread):
         except (flathub_catalog.CatalogError, ValueError) as error:
             self.failed.emit(self.query, str(error))
         except Exception as error:
+            if self.isInterruptionRequested():
+                # The DEB/RPM query was killed mid-flight by a shutdown or a
+                # superseding search (cancellation raises RuntimeError). That is
+                # an intentional stop, not a failure — stay quiet.
+                return
             self.failed.emit(self.query, 'Flathub search failed: ' + str(error))
 
 
@@ -802,6 +961,53 @@ class RepositoryApplyWorker(QtCore.QThread):
             self.failed.emit(str(error))
 
 
+class UninstallWorker(QtCore.QThread):
+    """GUI-F3: run a backend uninstall off the GUI thread.
+
+    Flatpak uninstalls can block for minutes (300 s backend timeout) and
+    DEB/RPM removals run apt/dnf inside a Distrobox; inline they froze the
+    whole window with no progress or cancel.
+    """
+
+    done = QtCore.Signal(str)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, app, cleanup, parent=None):
+        super().__init__(parent)
+        self._app = app
+        self._cleanup = set(cleanup)
+
+    def run(self):
+        try:
+            self.done.emit(manager.uninstall_app(self._app, cleanup=self._cleanup))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class ContainerHealthWorker(QtCore.QThread):
+    """GUI-F4: run the container health probe off the GUI thread.
+
+    The probe shells out to podman/distrobox and can take seconds; inline it
+    blocked the event loop. Read-only — it never mutates registry state. The
+    app/key are kept on the worker so the GUI-thread slot can reach them
+    through a proper bound-method (queued) connection.
+    """
+
+    ready = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(self, app, key, parent=None):
+        super().__init__(parent)
+        self.app = app
+        self.key = key
+
+    def run(self):
+        try:
+            self.ready.emit(manager.container_health_report(self.app))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
 class AppImagePrepareWorker(QtCore.QThread):
     """Download and inspect a changed AppImage without modifying its launcher."""
 
@@ -841,6 +1047,36 @@ class AppImageApplyWorker(QtCore.QThread):
             self.ready.emit(result)
         except Exception as error:
             self.failed.emit(str(error))
+
+
+def _reap_when_finished(worker):
+    """GUI-F17: every worker below is parented to the Bridge, so dropping the
+    Python reference on completion would leave the QThread object alive as a
+    child forever — one orphan per operation over a long session. ``finished``
+    is emitted only after ``run()`` returns, so scheduling deletion here frees a
+    completed worker that is provably not running, while all queued result
+    signals (emitted before ``finished``) are delivered first. Active workers
+    are never touched; the single-slot guards prevent replacing a running one.
+    """
+    worker.finished.connect(worker.deleteLater)
+
+
+# Shutdown grace for the catalog worker join. In-flight DEB/RPM repository
+# commands are killed by their process-group watchdog on interruption, so this
+# only needs to cover ordinary in-thread work.
+CATALOG_SHUTDOWN_WAIT_MS = 10000
+
+# Workers that missed the shutdown join are detached from their parent and
+# retained here until they finish, so QObject destruction cannot delete a
+# running QThread.
+_DETACHED_CATALOG_WORKERS = []
+
+
+def _forget_detached_worker(worker):
+    try:
+        _DETACHED_CATALOG_WORKERS.remove(worker)
+    except ValueError:
+        pass
 
 
 def _app_version():
@@ -916,6 +1152,8 @@ class Bridge(QtCore.QObject):
         self._app_update_snapshot = []
         self._app_update_busy = False
         self._flatpak_preflight_worker = None
+        self._uninstall_worker = None
+        self._health_worker = None
         self._repository_preview_worker = None
         self._repository_apply_worker = None
         self._repository_pending_key = None
@@ -1160,6 +1398,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._app_updates_ready)
         worker.failed.connect(self._app_updates_failed)
         worker.finished.connect(self._app_updates_worker_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot()
@@ -1218,6 +1457,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._flatpak_preflight_ready)
         worker.failed.connect(self._flatpak_preflight_failed)
         worker.finished.connect(self._flatpak_preflight_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot(str)
@@ -1297,6 +1537,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._appimage_prepare_failed)
         worker.progress.connect(self._appimage_prepare_progress)
         worker.finished.connect(self._appimage_prepare_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     def _appimage_prepare_progress(self, value):
@@ -1365,6 +1606,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._appimage_apply_ready)
         worker.failed.connect(self._appimage_apply_failed)
         worker.finished.connect(self._appimage_apply_finished)
+        _reap_when_finished(worker)
         worker.start()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1437,6 +1679,7 @@ class Bridge(QtCore.QObject):
         worker.ready.connect(self._repository_preview_ready)
         worker.failed.connect(self._repository_preview_failed)
         worker.finished.connect(self._repository_preview_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     def _repository_preview_ready(self, plan):
@@ -1498,6 +1741,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._repository_apply_failed)
         worker.progress.connect(self._repository_apply_progress)
         worker.finished.connect(self._repository_apply_finished)
+        _reap_when_finished(worker)
         worker.start()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1575,10 +1819,14 @@ class Bridge(QtCore.QObject):
         self._app_update_progress = 'Starting selected Flatpak update…'
         self.appUpdateProgressChanged.emit(self._app_update_progress)
         self._set_app_update_status('Updating ' + key + '…')
-        self._flatpak_process.start('flatpak', [
+        # GUI-F21: run flatpak in its own process group so a cancel or shutdown
+        # can terminate the whole update subtree without orphaning children and
+        # without ever signalling the AppInstall desktop process group.
+        executable, argv = isolated_command('flatpak', [
             'update', '--user', '--noninteractive', '--assumeyes',
             '--no-deps', '--no-related',
             '--commit=' + fresh.available_revision, fresh.reference])
+        self._flatpak_process.start(executable, argv)
         self._flatpak_process.closeWriteChannel()
         self.appUpdateRunningChanged.emit(True)
 
@@ -1612,7 +1860,10 @@ class Bridge(QtCore.QObject):
             QtWidgets.QMessageBox.StandardButton.No)
         if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             self._flatpak_cancelled = True
-            self._flatpak_process.kill()
+            # GUI-F21: SIGTERM the flatpak process group (it leads its own group
+            # since the start is setsid-wrapped) so the transaction can wind down
+            # and any children are reaped; SIGKILL escalates after a grace period.
+            terminate_process_tree(self._flatpak_process)
             self._set_app_update_status('Interrupting Flatpak update; checking state after exit…')
 
     def _flatpak_finished(self, code, status):
@@ -1666,7 +1917,23 @@ class Bridge(QtCore.QObject):
         self._loader = loader
         loader.done.connect(self._loaded)
         loader.failed.connect(self._load_failed)
+        # GUI-F17: the loader is parented to this bridge, so a completed one
+        # would otherwise linger as a child QObject forever — one orphan per
+        # refresh over a long session. ``finished`` is emitted after ``run()``
+        # returns, so deleting here frees a loader that is provably not running.
+        # A synchronous deleteLater() right after isRunning() flips false does
+        # not reap a QThread; releasing from the finished signal (event-loop
+        # context) does. _loader_finished clears the slot reference (sender-
+        # guarded so a newer loader is never dropped) so refresh() never queries
+        # a deleted object.
+        loader.finished.connect(self._loader_finished)
+        loader.finished.connect(loader.deleteLater)
         loader.start()
+
+    def _loader_finished(self):
+        loader = self.sender()
+        if loader is not None and loader is self._loader:
+            self._loader = None
 
     def _drain_refresh(self):
         if self._refresh_pending:
@@ -1858,6 +2125,7 @@ class Bridge(QtCore.QObject):
         worker.failed.connect(self._catalog_failed)
         worker.setup_required.connect(self._catalog_needs_setup)
         worker.finished.connect(self._catalog_finished)
+        _reap_when_finished(worker)
         worker.start()
 
     @QtCore.Slot(str)
@@ -2119,11 +2387,33 @@ class Bridge(QtCore.QObject):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
 
     def shutdownCatalog(self):
-        """Drain read-only catalog searches before QApplication tears down QThreads."""
-        if self._catalog_worker is not None and self._catalog_worker.isRunning():
+        """Drain read-only catalog searches before QApplication tears down QThreads.
+
+        The worker checks ``isInterruptionRequested`` between phases, so an
+        interrupt stops it from starting new work. DEB/RPM repository access
+        forwards that predicate into the container subprocess layer, whose
+        watchdog kills the child's whole process group when interrupted; an
+        in-flight apt/dnf/repoquery therefore aborts in tens of milliseconds
+        instead of holding the join until the command's own timeout. This
+        performs a bounded cooperative join sized to absorb ordinary in-flight
+        work without making exit hang. If a worker still does not finish (for
+        example an uninterruptible network read bounded by its own timeout), it
+        is detached from this widget and retained until it finishes, so QObject
+        destruction can never destroy a running QThread.
+        """
+        worker = self._catalog_worker
+        if worker is not None and worker.isRunning():
             self._catalog_pending = None
-            self._catalog_worker.requestInterruption()
-            self._catalog_worker.wait(18000)
+            worker.requestInterruption()
+            if not worker.wait(CATALOG_SHUTDOWN_WAIT_MS):
+                worker.setParent(None)
+                _DETACHED_CATALOG_WORKERS.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: _forget_detached_worker(w))
+                if worker.isFinished():
+                    # Finished between the timed-out wait and connecting the
+                    # signal: drop the reference now so it cannot leak.
+                    _forget_detached_worker(worker)
 
     # ── theme ────────────────────────────────────────────────────────────
 
@@ -2167,7 +2457,8 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def showDetails(self, key):
         from manager import AppDetailsDialog
-        AppDetailsDialog(self._model.app_record(key), self.anchor).open()
+        _free_on_close(AppDetailsDialog(self._model.app_record(key),
+                                        self.anchor)).open()
 
     @QtCore.Slot(str)
     def togglePin(self, key):
@@ -2187,35 +2478,73 @@ class Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def updateApp(self, key):
         """My Applications' legacy action routes through the new review gate."""
-        app = self._model.app_record(key)
-        if not manager.can_update(app):
-            self._set_status(
-                'Automatic updates are not supported for this application.')
+        # GUI-F13: a stale key (removed by a concurrent refresh) must give
+        # feedback, not raise an unhandled KeyError from the card menu.
+        try:
+            self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
             return
         selected = self._updates.candidate(key)
         if selected is None or selected.state != update_engine.AVAILABLE:
             self._set_status(
                 'Open the Updates tab and select Check now to review updates for this app.')
             return
-        self.requestFlatpakUpdate(key)
+        # GUI-F9: route by the record's backend (Flatpak / repository DEB-RPM /
+        # AppImage) instead of assuming a Flatpak update for every card.
+        self.requestManagedUpdate(key)
 
     @QtCore.Slot(str)
     def uninstallApp(self, key):
         """Open the existing UninstallDialog; only its selection is passed on."""
-        app = self._model.app_record(key)
+        try:
+            app = self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
+            return
         if not manager.can_uninstall(app):
             self._set_status(
                 'Uninstall is not supported for ' + app['format'] + ' applications.')
             return
         from manager import UninstallDialog
-        dialog = UninstallDialog(app, manager.uninstall_cleanup_items(app), self.anchor)
+        dialog = _free_on_close(
+            UninstallDialog(app, manager.uninstall_cleanup_items(app), self.anchor))
         dialog.accepted.connect(
             lambda: self._uninstall_confirmed(app, dialog.selected_paths()))
         dialog.open()
 
     def _uninstall_confirmed(self, app, cleanup):
-        self._guard(lambda: manager.uninstall_app(app, cleanup=set(cleanup)),
-                    None, 'Uninstall failed', refresh=True)
+        # GUI-F3: uninstall runs on a worker so the GUI stays responsive; a
+        # second uninstall is refused while one is in flight.
+        worker = self._uninstall_worker
+        if worker is not None and worker.isRunning():
+            self._set_status('An uninstall is already running. Wait for it to finish.')
+            return
+        worker = UninstallWorker(app, cleanup, self)
+        self._uninstall_worker = worker
+        self._set_status('Uninstalling ' + app['name'] + '…')
+        worker.done.connect(self._uninstall_finished)
+        worker.failed.connect(self._uninstall_failed)
+        worker.finished.connect(self._uninstall_worker_dropped)
+        _reap_when_finished(worker)
+        worker.start()
+
+    def _uninstall_finished(self, message):
+        self._uninstall_worker = None
+        self._set_status(str(message))
+        self.refresh()
+
+    def _uninstall_failed(self, error):
+        self._uninstall_worker = None
+        self._set_status('Uninstall failed: ' + str(error))
+
+    def _uninstall_worker_dropped(self):
+        # GUI-F17: clear the slot on `finished` too. run() only catches
+        # Exception, so a BaseException escape skips done/failed; without this
+        # the deleteLater from _reap_when_finished would free the worker while
+        # the slot still references it, and the close gate / re-run guard would
+        # then call isRunning() on a deleted C++ object.
+        self._uninstall_worker = None
 
     @QtCore.Slot(str)
     def forgetRecord(self, key):
@@ -2287,17 +2616,59 @@ class Bridge(QtCore.QObject):
 
     @QtCore.Slot(str)
     def showHealth(self, key):
-        app = self._model.app_record(key)
-        report = manager.container_health_report(app)
+        # GUI-F13: a stale key gives feedback instead of raising KeyError.
+        try:
+            app = self._model.app_record(key)
+        except KeyError:
+            self._set_status('Application is no longer managed. Refresh the list.')
+            return
+        # GUI-F4: the probe runs on a worker so the event loop stays live.
+        # Signals connect to bound methods (queued across threads), matching
+        # the other workers in this bridge.
+        worker = self._health_worker
+        if worker is not None and worker.isRunning():
+            self._set_status('A container health check is already running.')
+            return
+        worker = ContainerHealthWorker(app, key, self)
+        self._health_worker = worker
+        self._set_status('Checking container health…')
+        worker.ready.connect(self._health_ready)
+        worker.failed.connect(self._health_failed)
+        worker.finished.connect(self._health_worker_dropped)
+        _reap_when_finished(worker)
+        worker.start()
+
+    def _health_worker_dropped(self):
+        # GUI-F17: clear the slot on `finished` too (see _uninstall_worker_dropped);
+        # a BaseException escape from run() skips ready/failed, and the slot must
+        # not reference the worker once _reap_when_finished frees it. _health_ready
+        # has already run (ready is emitted before finished) and copied app/key.
+        self._health_worker = None
+
+    def _health_ready(self, report):
+        worker = self._health_worker
+        self._health_worker = None
+        if worker is None:
+            return
+        app, key = worker.app, worker.key
         if report is None:
             self._set_status(
                 'Container health is not tracked for ' + app['format'] + ' applications.')
             return
         from manager import HealthDialog
-        dialog = HealthDialog(app, report, self.anchor)
+        dialog = _free_on_close(HealthDialog(app, report, self.anchor))
         dialog.repair_requested.connect(lambda: self.repairContainer(key))
         dialog.reexport_requested.connect(lambda: self.reexportLauncher(key))
         dialog.open()
+
+    def _health_failed(self, error):
+        self._health_worker = None
+        # ContainerBusyError already carries an actionable "operation is
+        # active" message; surface it verbatim instead of double-prefixing.
+        if 'container operation is active' in str(error):
+            self._set_status(str(error))
+        else:
+            self._set_status('Container health check failed: ' + str(error))
 
     @QtCore.Slot(str)
     def repairContainer(self, key):
@@ -2543,12 +2914,16 @@ class Bridge(QtCore.QObject):
         """Best-effort desktop notification, honouring the user setting."""
         if not settings.read().get('notifications', False):
             return
+        # GUI-F11: notify-send runs asynchronously via QProcess so a wedged
+        # notification daemon cannot freeze the GUI (the old subprocess.run
+        # could block up to its 5 s timeout on the event loop). QProcess reaps
+        # the child on exit; deleteLater frees the wrapper.
         try:
-            subprocess.run(
-                ['notify-send', 'AppInstall',
-                 'Version ' + tag + ' is available'],
-                capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
+            process = QtCore.QProcess(self)
+            process.finished.connect(process.deleteLater)
+            process.start('notify-send',
+                          ['AppInstall', 'Version ' + tag + ' is available'])
+        except (OSError, RuntimeError):
             pass
 
     def _show_update_details(self, title, text):
@@ -2574,6 +2949,14 @@ class Bridge(QtCore.QObject):
             self._set_app_update_status(
                 'Finish the running application update before closing. '
                 'Do not interrupt a package transaction or an atomic AppImage replacement.')
+            return False
+        if self._uninstall_worker is not None and self._uninstall_worker.isRunning():
+            self._set_status(
+                'Finish the running uninstall before closing. Do not interrupt a '
+                'package transaction.')
+            return False
+        if self._health_worker is not None and self._health_worker.isRunning():
+            self._set_status('Finish the running container health check before closing.')
             return False
         if (self._appimage_prepare_worker is not None
                 and self._appimage_prepare_worker.isRunning()):
@@ -2602,8 +2985,40 @@ class Bridge(QtCore.QObject):
         if self._update_operation == 'check':
             self._update_manual = False
             terminate_update_tree(self._update_process)
-            self._update_process.waitForFinished(1000)
+            # GUI-F20: the tree is already killed; only a short grace is needed
+            # to let QProcess reap it. The old 1 s waitForFinished blocked the
+            # close on the GUI thread for no benefit.
+            self._update_process.waitForFinished(200)
+        # GUI-F8: never let a running inventory loader be destroyed mid-flight.
+        # It is read-only, so ask it to stop and join it; if it has not finished
+        # within the grace period, block this close and retry on the next one.
+        if self._loader is not None and self._loader.isRunning():
+            self._loader.requestInterruption()
+            if not self._loader.wait(3000):
+                self._set_status('Finishing the inventory load; close again in a moment.')
+                return False
         return True
+
+    @QtCore.Slot()
+    def shutdownInventoryLoader(self):
+        """Join the inventory loader before QApplication tears down QThreads."""
+        if self._loader is not None and self._loader.isRunning():
+            self._loader.requestInterruption()
+            self._loader.wait(5000)
+
+    @QtCore.Slot()
+    def terminate_child_processes(self):
+        """GUI-F21: reap any running package subprocess before the app exits so
+        a killed AppInstall never orphans a ``flatpak update`` or a self-update
+        helper. Each runs in its own process group (setsid), so the whole
+        subtree is terminated with a blocking SIGTERM→SIGKILL grace. Safe to
+        call when nothing is running."""
+        not_running = QtCore.QProcess.ProcessState.NotRunning
+        if self._flatpak_process.state() != not_running:
+            self._flatpak_cancelled = True
+        for process in (self._flatpak_process, self._update_process):
+            if process.state() != not_running:
+                _reap_process(process)
 
 
 def main():
@@ -2644,6 +3059,62 @@ def main():
     bridge.applyTheme()
     bridge.refresh()
     app.aboutToQuit.connect(bridge.shutdownCatalog)
+    app.aboutToQuit.connect(bridge.shutdownInventoryLoader)
+
+    # GUI-F21: catch termination signals so a killed AppInstall reaps its
+    # package subprocesses instead of orphaning a running flatpak update or
+    # self-update helper. Fallback path: a plain Python handler, which runs
+    # whenever the interpreter loop gets a chance.
+    def _handle_shutdown_signal(signum, frame):
+        try:
+            bridge.terminate_child_processes()
+        except Exception:
+            pass
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_shutdown_signal)
+        except (OSError, ValueError):  # e.g. non-main thread; best effort only
+            pass
+
+    # Primary path during app.exec(): CPython only runs Python signal handlers
+    # when the main thread's interpreter loop executes, but app.exec() blocks in
+    # a C call, so a plain handler never fires while the event loop runs.
+    # signal.set_wakeup_fd makes the C-level handler write the signal number to a
+    # pipe (async-signal-safe), and a QSocketNotifier wakes the event loop to run
+    # the real cleanup. The pipe fds and notifier are locals of main(), which
+    # stays alive for the whole app lifetime, so the references are never GC'd.
+    try:
+        _wake_r, _wake_w = os.pipe()
+        os.set_blocking(_wake_r, False)
+        os.set_blocking(_wake_w, False)
+        signal.set_wakeup_fd(_wake_w)
+        _wake_notifier = QtCore.QSocketNotifier(
+            _wake_r, QtCore.QSocketNotifier.Type.Read)
+
+        def _drain_shutdown_signal():
+            try:
+                os.read(_wake_r, 4096)  # drain all pending signal numbers
+            except OSError:
+                pass
+            _wake_notifier.setEnabled(False)
+            try:
+                bridge.terminate_child_processes()
+            except Exception:
+                pass
+            try:
+                app.quit()
+            except Exception:
+                pass
+
+        _wake_notifier.activated.connect(_drain_shutdown_signal)
+    except (OSError, ValueError, AttributeError):
+        # Best effort only: the plain handler above still applies.
+        pass
 
     def _log_qml_message(mode, context, message):
         # QML errors would otherwise be silent on a failed engine.load.

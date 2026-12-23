@@ -161,6 +161,30 @@ class AppModelTests(QmlManagerBase):
         self.model.setSearch('')
         self.assertEqual(self.model.rowCount(), 2)
 
+    def test_set_search_does_not_touch_disk_after_cache(self):
+        # GUI-F6/F7: once the per-app disk facts are memoised, typing and
+        # regrouping must not re-scan the filesystem.
+        self.load_inventory([
+            ('appimage:a', self.stage_installed_appimage('appimage:a', 'App A')),
+            ('appimage:b', self.stage_installed_appimage('appimage:b', 'App B')),
+        ])
+        for row in range(self.model.rowCount()):
+            index = self.model.index(row, 0)
+            self.model.data(index, self.model.SizeTextRole)
+            self.model.data(index, self.model.IconUrlRole)
+            self.model.data(index, self.model.CanOpenRole)
+        calls = []
+        with patch.object(manager, 'app_disk_usage',
+                          side_effect=lambda app: calls.append('size')), \
+             patch.object(manager, '_launcher_exists',
+                          side_effect=lambda app, key: calls.append('launcher')), \
+             patch('icon_resolver.resolve_icon',
+                   side_effect=lambda app: calls.append('icon')):
+            self.model.setSearch('a')
+            self.model.groupLibrary()
+            self.model.setSearch('')
+        self.assertEqual(calls, [])
+
     def test_format_and_status_filters(self):
         self.load_inventory([
             ('appimage:example', self.stage_installed_appimage('appimage:example', 'Example App')),
@@ -526,10 +550,17 @@ class BridgeEntryPointsTests(QmlManagerBase):
         refresh.assert_called_once()
         self.assertEqual(self.bridge._status_text, 'reinstalled')
 
-    def test_update_app_gates_on_can_update(self):
-        with patch.object(manager, 'can_update', return_value=False):
+    def test_update_app_routes_by_backend_not_hardcoded_flatpak(self):
+        # GUI-F9: updateApp dispatches through requestManagedUpdate (which
+        # picks the backend-appropriate flow) instead of always assuming a
+        # Flatpak update for every card.
+        candidate = Mock()
+        candidate.state = manager_qml.update_engine.AVAILABLE
+        candidate.format = 'deb'
+        with patch.object(self.bridge._updates, 'candidate', return_value=candidate), \
+             patch.object(self.bridge, 'requestManagedUpdate') as managed:
             self.bridge.updateApp('appimage:example')
-        self.assertIn('not supported', self.bridge._status_text)
+        managed.assert_called_once_with('appimage:example')
 
     def test_update_app_requires_new_review_gate_not_legacy_direct_update(self):
         with patch.object(manager, 'can_update', return_value=True), \
@@ -560,6 +591,7 @@ class BridgeEntryPointsTests(QmlManagerBase):
              patch.object(manager, 'uninstall_cleanup_items', return_value=cleanup) as items, \
              patch.object(manager, 'UninstallDialog') as dialog, \
              patch.object(manager, 'uninstall_app', return_value='removed') as uninstall, \
+             patch.object(manager_qml, 'UninstallWorker') as worker_cls, \
              patch.object(self.bridge, 'refresh'):
             instance = dialog.return_value
             instance.selected_paths.return_value = ['/tmp/stale-file']
@@ -570,7 +602,11 @@ class BridgeEntryPointsTests(QmlManagerBase):
         items.assert_called_once_with(self.apps[0])
         dialog.assert_called_once_with(self.apps[0], cleanup, self.anchor)
         instance.open.assert_called_once()
-        uninstall.assert_called_once_with(self.apps[0], cleanup=set(['/tmp/stale-file']))
+        # GUI-F3: the uninstall is handed to a worker with the selection, not
+        # run inline on the GUI thread.
+        worker_cls.assert_called_once_with(self.apps[0], ['/tmp/stale-file'], self.bridge)
+        worker_cls.return_value.start.assert_called_once_with()
+        uninstall.assert_not_called()
 
     def test_uninstall_refused_when_backend_refuses(self):
         with patch.object(manager, 'can_uninstall', return_value=False), \
@@ -578,6 +614,24 @@ class BridgeEntryPointsTests(QmlManagerBase):
             self.bridge.uninstallApp('appimage:example')
         dialog.assert_not_called()
         self.assertIn('not supported', self.bridge._status_text)
+
+    def test_uninstall_worker_runs_off_thread_and_reports(self):
+        # GUI-F3: the worker executes the uninstall and reports via signals.
+        worker = manager_qml.UninstallWorker(self.apps[0], [])
+        results = []
+        worker.done.connect(results.append)
+        with patch.object(manager, 'uninstall_app', return_value='Application removed.'):
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+            self.app.processEvents()
+        self.assertEqual(results, ['Application removed.'])
+
+    def test_uninstall_refused_while_one_running(self):
+        worker = Mock()
+        worker.isRunning.return_value = True
+        self.bridge._uninstall_worker = worker
+        self.bridge._uninstall_confirmed(self.apps[0], [])
+        self.assertIn('already running', self.bridge._status_text)
 
     def test_repair_routes_through_manager(self):
         with patch.object(manager, 'repair_launcher', return_value='repaired') as repair, \
@@ -591,12 +645,23 @@ class BridgeEntryPointsTests(QmlManagerBase):
         show_log.assert_not_called()
         self.assertIn('No launch log', self.bridge._status_text)
 
+    def _wait_health_worker(self):
+        # GUI-F4: the health probe is asynchronous; pump the loop until the
+        # worker's queued ready/failed slot has run and cleared it.
+        deadline = time.monotonic() + 5
+        while self.bridge._health_worker is not None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+
     def test_health_opens_existing_dialog(self):
         report = {'container': 'debian-apps', 'checks': []}
         with patch.object(manager, 'container_health_report', return_value=report) as health, \
              patch.object(manager, 'HealthDialog') as dialog:
             instance = dialog.return_value
             self.bridge.showHealth('appimage:example')
+            self.assertIsNotNone(self.bridge._health_worker)
+            self.assertTrue(self.bridge._health_worker.wait(5000))
+            self._wait_health_worker()
         health.assert_called_once_with(self.apps[0])
         dialog.assert_called_once_with(self.apps[0], report, self.anchor)
         instance.open.assert_called_once()
@@ -605,8 +670,49 @@ class BridgeEntryPointsTests(QmlManagerBase):
         with patch.object(manager, 'container_health_report', return_value=None), \
              patch.object(manager, 'HealthDialog') as dialog:
             self.bridge.showHealth('appimage:example')
+            self.assertTrue(self.bridge._health_worker.wait(5000))
+            self._wait_health_worker()
         dialog.assert_not_called()
         self.assertIn('not tracked', self.bridge._status_text)
+
+    def test_health_check_does_not_block_the_event_loop(self):
+        # GUI-F4 / recheck 1: a slow probe must not block the showHealth slot.
+        # The slot returns while the worker runs; the GUI event loop stays live.
+        import threading
+        release = threading.Event()
+
+        def slow_report(app):
+            release.wait(5)
+            return {'container': 'debian-apps', 'checks': []}
+
+        with patch.object(manager, 'container_health_report', side_effect=slow_report):
+            start = time.monotonic()
+            self.bridge.showHealth('appimage:example')
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.0)
+            self.assertIn('Checking container health', self.bridge._status_text)
+            worker = self.bridge._health_worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.isRunning())
+            release.set()
+            self.assertTrue(worker.wait(5000))
+            self._wait_health_worker()
+
+    def test_stale_key_gives_feedback_not_exception(self):
+        # GUI-F13: a key removed by a concurrent refresh must give status
+        # feedback instead of raising an unhandled KeyError from a card menu.
+        for slot in ('showHealth', 'updateApp', 'uninstallApp'):
+            with self.subTest(slot=slot):
+                getattr(self.bridge, slot)('flatpak:org.gone.App')
+                self.assertIn('no longer managed', self.bridge._status_text)
+
+    def test_free_on_close_sets_delete_on_close(self):
+        # GUI-F10: modeless dialogs are freed when closed, not leaked for the
+        # whole window lifetime.
+        dialog = QtWidgets.QDialog(self.bridge.anchor)
+        manager_qml._free_on_close(dialog)
+        self.assertTrue(dialog.testAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose))
+        dialog.deleteLater()
 
     def test_container_repair_routes_through_manager(self):
         with patch.object(manager, 'repair_container_app', return_value='ok') as repair, \
@@ -943,6 +1049,208 @@ class CatalogModelTests(QmlManagerBase):
         lookup.assert_not_called()
         popular.assert_not_called()
 
+    # --- GUI-F15 regression: cooperative cancellation across catalog phases ---
+
+    def test_interrupted_worker_skips_every_phase(self):
+        # A worker whose interruption flag is already set performs no network or
+        # enrichment work at all (cooperative cancellation, not a timeout). Qt 6
+        # does not persist requestInterruption() on an unstarted thread, so the
+        # flag query is stubbed here; the running-thread path is covered by the
+        # shutdown test below.
+        worker = manager_qml.CatalogWorker('gimp', 'Flatpak')
+        with patch.object(worker, 'isInterruptionRequested', return_value=True), \
+             patch.object(manager_qml.flathub_catalog, 'search') as lookup, \
+             patch.object(manager_qml.catalog_metadata, 'normalize_rows') as normalize, \
+             patch.object(manager_qml.catalog_artwork, 'cache_results') as artwork:
+            worker.run()
+        lookup.assert_not_called()
+        normalize.assert_not_called()
+        artwork.assert_not_called()
+
+    def test_interrupted_worker_stops_between_phases(self):
+        # Interruption requested mid-pipeline halts the worker before the next
+        # phase: results are not normalized and no artwork cache pass runs.
+        worker = manager_qml.CatalogWorker('gimp', 'Flatpak')
+        flags = {'n': 0}
+
+        def interruption():
+            flags['n'] += 1
+            return flags['n'] > 1  # first check passes, second check halts
+
+        with patch.object(worker, 'isInterruptionRequested', side_effect=interruption), \
+             patch.object(manager_qml.flathub_catalog, 'search',
+                          return_value=self.sample()) as lookup, \
+             patch.object(manager_qml.catalog_metadata, 'normalize_rows') as normalize, \
+             patch.object(manager_qml.catalog_artwork, 'cache_results') as artwork:
+            worker.run()
+        lookup.assert_called_once()      # first phase ran
+        normalize.assert_not_called()    # halted before normalize
+        artwork.assert_not_called()
+
+    def test_shutdown_requests_interruption_and_joins_promptly(self):
+        # shutdownCatalog requests cooperative interruption and joins the worker;
+        # with the in-flight call released, the join is prompt (bounded latency).
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+
+        def search(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return self.sample()
+
+        with patch.object(manager_qml.flathub_catalog, 'search', side_effect=search):
+            self.bridge.searchCatalog('gimp')
+            self.assertTrue(entered.wait(5))
+            worker = self.bridge._catalog_worker
+            self.assertIsNotNone(worker)
+            release.set()
+            start = time.monotonic()
+            self.bridge.shutdownCatalog()
+            elapsed = time.monotonic() - start
+        self.assertFalse(worker.isRunning())
+        self.assertLess(elapsed, 5)
+
+    def test_worker_suppresses_failure_when_interrupted_after_exception(self):
+        # A cancellation that surfaces as an exception after interruption was
+        # requested is an intentional stop, not a failed catalog query.
+        worker = manager_qml.CatalogWorker('gimp', 'DEB')
+        failed, setup = [], []
+        worker.failed.connect(lambda query, message: failed.append((query, message)))
+        worker.setup_required.connect(setup.append)
+        with patch.object(worker, 'isInterruptionRequested',
+                          side_effect=[False, True]), \
+             patch.object(manager_qml.repository_catalog, 'ready',
+                          return_value=True), \
+             patch.object(manager_qml.repository_catalog, 'search',
+                          side_effect=RuntimeError('Repository query cancelled.')):
+            worker.run()
+        self.assertEqual(failed, [])
+        self.assertEqual(setup, [])
+
+    def test_shutdown_aborts_in_flight_repository_query(self):
+        # shutdownCatalog interrupts a real DEB/RPM repository query running
+        # inside the worker; the subprocess watchdog kills the whole process
+        # group so the join finishes promptly and no descendant survives.
+        import shlex
+        import signal
+        import threading
+        root = self.root / 'repo-cancel'
+        bin_dir = root / 'bin'
+        bin_dir.mkdir(parents=True)
+        pids_file = root / 'pids.txt'
+        script = bin_dir / 'distrobox'
+        script.write_text(
+            '#!/bin/sh\n'
+            'sleep 60 &\n'
+            'child=$!\n'
+            f'echo "$$ $child" > {shlex.quote(str(pids_file))}\n'
+            'wait "$child"\n')
+        script.chmod(0o755)
+
+        def pid_values():
+            try:
+                return [int(part) for part in pids_file.read_text().split()]
+            except (OSError, ValueError):
+                return []
+
+        def process_alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+
+        try:
+            import container_backend
+            with patch.dict(container_backend.ENV, {
+                    'PATH': str(bin_dir) + os.pathsep
+                            + container_backend.ENV['PATH']}), \
+                 patch.object(manager_qml.repository_catalog, 'ready',
+                              return_value=True), \
+                 patch.object(manager_qml.catalog_artwork, 'cache_results',
+                              return_value={}):
+                self.bridge.searchCatalog('gimp', 'DEB')
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and len(pid_values()) < 2:
+                    time.sleep(0.02)
+                pids = pid_values()
+                self.assertEqual(len(pids), 2)
+                worker = self.bridge._catalog_worker
+                self.assertIsNotNone(worker)
+                start = time.monotonic()
+                self.bridge.shutdownCatalog()
+                elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 5)
+            self.assertFalse(worker.isRunning())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and any(process_alive(p) for p in pids):
+                time.sleep(0.02)
+            for pid in pids:
+                self.assertFalse(process_alive(pid),
+                                 f'descendant pid {pid} survived shutdown')
+        finally:
+            for pid in pid_values():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_shutdown_detaches_worker_that_misses_join_then_releases_it(self):
+        # A worker still busy when the shutdown wait expires is detached from
+        # the widget and retained until finished, so QObject teardown cannot
+        # destroy a running QThread.
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+
+        def search(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return self.sample()
+
+        try:
+            with patch.object(manager_qml.flathub_catalog, 'search', side_effect=search), \
+                 patch.object(manager_qml, 'CATALOG_SHUTDOWN_WAIT_MS', 0):
+                self.bridge.searchCatalog('gimp')
+                self.assertTrue(entered.wait(5))
+                worker = self.bridge._catalog_worker
+                self.assertIsNotNone(worker)
+                self.bridge.shutdownCatalog()
+                self.assertTrue(worker.isRunning())
+                self.assertIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+                self.assertIsNone(worker.parent())
+                release.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and worker.isRunning():
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and \
+                        worker in manager_qml._DETACHED_CATALOG_WORKERS:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+            self.assertNotIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+        finally:
+            release.set()
+
+    def test_shutdown_detach_race_forgets_worker_already_finished(self):
+        # If the worker finishes between the timed-out wait and connecting
+        # `finished`, shutdownCatalog must not leave it in the detached list.
+        worker = MagicMock()
+        worker.isRunning.return_value = True
+        worker.wait.return_value = False
+        worker.isFinished.return_value = True
+        with patch.object(manager_qml, 'CATALOG_SHUTDOWN_WAIT_MS', 1), \
+             patch.object(self.bridge, '_catalog_worker', worker):
+            self.bridge.shutdownCatalog()
+        worker.requestInterruption.assert_called_once_with()
+        worker.wait.assert_called_once_with(1)
+        worker.setParent.assert_called_once_with(None)
+        worker.finished.connect.assert_called_once()
+        self.assertNotIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+
     def test_install_from_flathub_uses_existing_confirmation_dialog(self):
         with patch.object(manager, 'UrlInstallDialog') as dialog, \
              patch.object(self.bridge, 'refresh') as refresh:
@@ -1016,6 +1324,13 @@ class CatalogModelTests(QmlManagerBase):
                 break
             time.sleep(0.01)
 
+    def assert_cancellable_call(self, mock_call, *args):
+        """A repository-catalog call carries the worker's interruption predicate."""
+        mock_call.assert_called_once()
+        self.assertEqual(mock_call.call_args.args, args)
+        self.assertEqual(set(mock_call.call_args.kwargs), {'cancelled'})
+        self.assertTrue(callable(mock_call.call_args.kwargs['cancelled']))
+
     def test_deb_and_rpm_show_real_repository_results(self):
         for source, kind in (('DEB', 'deb'), ('RPM', 'rpm')):
             with self.subTest(source=source), \
@@ -1027,7 +1342,7 @@ class CatalogModelTests(QmlManagerBase):
                               return_value=self.repository_rows(source)) as lookup:
                 self.bridge.searchCatalog('gimp', source)
                 self.wait_for_catalog()
-            lookup.assert_called_once_with(kind, 'gimp')
+            self.assert_cancellable_call(lookup, kind, 'gimp')
             self.assertFalse(self.bridge.catalogLoading)
             self.assertEqual(self.bridge.catalogModel.count, 1)
             self.assertEqual(self.bridge.catalogModel.data(
@@ -1049,7 +1364,7 @@ class CatalogModelTests(QmlManagerBase):
                               return_value={}):
                 self.bridge.searchCatalog('', source)
                 self.wait_for_catalog()
-            browse.assert_called_once_with(kind)
+            self.assert_cancellable_call(browse, kind)
             self.assertEqual(self.bridge.catalogModel.count, 24)
             self.assertTrue(self.bridge.catalogHasMore)
             self.bridge.loadMoreCatalog()
@@ -1069,7 +1384,7 @@ class CatalogModelTests(QmlManagerBase):
                           return_value={}):
             self.bridge.searchCatalog('gimp', source)
             self.wait_for_catalog()
-            typed.assert_called_once_with('deb', 'gimp')
+            self.assert_cancellable_call(typed, 'deb', 'gimp')
             self.bridge.searchCatalog('', source)
             self.wait_for_catalog()
         self.assertFalse(self.bridge.catalogLoading)
@@ -1140,7 +1455,7 @@ class CatalogModelTests(QmlManagerBase):
                           return_value=QtWidgets.QMessageBox.StandardButton.Yes):
             self.bridge.prepareCatalogSource('DEB')
             self.wait_for_catalog()
-        prepare.assert_called_once_with('deb')
+        self.assert_cancellable_call(prepare, 'deb')
         self.assertFalse(self.bridge.catalogSetupRequired)
 
     def test_repository_install_requires_catalog_membership_and_workflow(self):
@@ -1381,13 +1696,16 @@ class BridgeUpdateTests(QmlManagerBase):
 
     def test_available_update_notifies_per_user_settings(self):
         manager_qml.settings.update('notifications', True)
-        self.process.readAll.return_value = QtCore.QByteArray(
-            b'APPINSTALL_UPDATE=v1.4.1\n')
-        self.bridge._update_operation = 'check'
-        with patch.object(manager_qml.subprocess, 'run') as run:
-            self.bridge._update_finished(0, QtCore.QProcess.ExitStatus.NormalExit)
-        run.assert_called_once()
-        self.assertIn('notify-send', run.call_args[0][0])
+        # GUI-F11: notify-send now runs asynchronously via QProcess instead of
+        # a blocking subprocess.run, so assert the QProcess is started with it.
+        started = []
+        with patch.object(manager_qml.QtCore, 'QProcess') as qprocess:
+            instance = qprocess.return_value
+            instance.start = lambda program, args=(): started.append(
+                (program, list(args)))
+            self.bridge._notify_update('v1.4.1')
+        self.assertTrue(any(program == 'notify-send' for program, _ in started))
+        self.assertTrue(any('v1.4.1' in ' '.join(args) for _, args in started))
 
     def test_notifications_disabled_means_no_notify_send(self):
         manager_qml.settings.update('notifications', False)
@@ -1589,7 +1907,8 @@ class CloseGuardTests(QmlManagerBase):
         self.bridge._update_process.waitForFinished = Mock()
         self.assertTrue(self.bridge.allowClose())
         self.bridge._update_process.kill.assert_called_once_with()
-        self.bridge._update_process.waitForFinished.assert_called_once_with(1000)
+        # GUI-F20: the close grace is short (the tree is already killed).
+        self.bridge._update_process.waitForFinished.assert_called_once_with(200)
 
     def test_batch_with_running_pipeline_rejects_close_once(self):
         dialog = Mock()
@@ -1603,6 +1922,33 @@ class CloseGuardTests(QmlManagerBase):
         dialog.process = None
         self.bridge._batch_dialog = dialog
         self.assertTrue(self.bridge.allowClose())
+
+    # --- GUI-F8: a running inventory loader is joined, never destroyed ---
+
+    def test_running_loader_is_joined_before_close(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        loader.wait.return_value = True
+        self.bridge._loader = loader
+        self.assertTrue(self.bridge.allowClose())
+        loader.requestInterruption.assert_called_once_with()
+        loader.wait.assert_called_once_with(3000)
+
+    def test_loader_that_cannot_finish_blocks_close(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        loader.wait.return_value = False
+        self.bridge._loader = loader
+        self.assertFalse(self.bridge.allowClose())
+        self.assertIn('inventory load', self.bridge._status_text)
+
+    def test_shutdown_inventory_loader_joins_running_thread(self):
+        loader = Mock()
+        loader.isRunning.return_value = True
+        self.bridge._loader = loader
+        self.bridge.shutdownInventoryLoader()
+        loader.requestInterruption.assert_called_once_with()
+        loader.wait.assert_called_once_with(5000)
 
 
 class SmokeLaunchTests(unittest.TestCase):
@@ -2407,6 +2753,191 @@ class ShortcutMenuContractTests(unittest.TestCase):
         self.assertIn('HasDesktopShortcutRole', self.bridge)
         self.assertIn('canAddShortcut', self.bridge)
         self.assertIn('hasDesktopShortcut', self.bridge)
+
+
+class WorkerLifetimeTests(QmlManagerBase):
+    """GUI-F17: workers and loaders are parented to the Bridge, so completed
+    ones must be released explicitly or they accumulate as child QObjects for
+    the whole session. These tests drive repeated operations and assert the
+    live worker count stays bounded."""
+
+    def _settle(self, rounds=12):
+        import time
+        for _ in range(rounds):
+            self.app.processEvents()
+            time.sleep(0.005)
+
+    def _wait_loader_done(self):
+        import time
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            loader = self.bridge._loader
+            if loader is None or not loader.isRunning():
+                self._settle()  # drain queued finished + deferred-delete events
+                return
+            time.sleep(0.01)
+        self.fail('inventory loader never finished')
+
+    def test_repeated_refresh_does_not_accumulate_loader_threads(self):
+        QtCore = manager_qml.QtCore
+        self.bridge.refresh()
+        self._wait_loader_done()
+        baseline = len(self.bridge.findChildren(QtCore.QThread))
+        for _ in range(6):
+            self.bridge.refresh()
+            self._wait_loader_done()
+        live = len(self.bridge.findChildren(QtCore.QThread))
+        self.assertLessEqual(
+            live, baseline + 1,
+            f'completed loaders accumulated: baseline={baseline}, live={live}')
+
+    def test_reap_when_finished_releases_a_completed_worker(self):
+        # A real worker class wired through the shared reaper is freed from its
+        # parent once finished, instead of lingering as a child QObject.
+        import time
+        QtCore = manager_qml.QtCore
+        parent = QtCore.QObject()
+        try:
+            worker = manager_qml.UpdateScanWorker([], parent=parent)
+            manager_qml._reap_when_finished(worker)
+            self.assertIn(worker, parent.findChildren(QtCore.QThread))
+            worker.start()
+            deadline = time.monotonic() + 5
+            while worker.isRunning() and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self._settle()
+            self.assertNotIn(worker, parent.findChildren(QtCore.QThread),
+                             'completed worker was not released')
+        finally:
+            parent.deleteLater()
+            self._settle()
+
+
+class FlatpakProcessTests(QmlManagerBase):
+    """GUI-F21: flatpak / self-update subprocesses run in their own process
+    group and are reaped on cancel and on app termination, so a killed AppInstall
+    never orphans a package transaction and the desktop group is never signalled."""
+
+    def test_isolated_command_uses_setsid_when_available(self):
+        with patch.object(manager_qml.shutil, 'which', return_value='/usr/bin/setsid'):
+            exe, args = manager_qml.isolated_command('flatpak', ['update', 'ref'])
+        self.assertEqual(exe, '/usr/bin/setsid')
+        self.assertEqual(args, ['flatpak', 'update', 'ref'])
+
+    def test_isolated_command_falls_back_without_setsid(self):
+        with patch.object(manager_qml.shutil, 'which', return_value=None):
+            exe, args = manager_qml.isolated_command('flatpak', ['update', 'ref'])
+        self.assertEqual(exe, 'flatpak')
+        self.assertEqual(args, ['update', 'ref'])
+
+    def test_terminate_process_tree_signals_own_group_with_sigterm(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg, \
+             patch.object(manager_qml.QtCore.QTimer, 'singleShot') as single:
+            result = manager_qml.terminate_process_tree(fake)
+        self.assertTrue(result)
+        killpg.assert_called_once_with(9001, manager_qml.signal.SIGTERM)
+        fake.kill.assert_not_called()
+        single.assert_called_once()  # SIGKILL escalation scheduled, GUI not blocked
+
+    def test_terminate_process_tree_escalates_to_sigkill_after_grace(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        # Still running when the grace period elapses -> escalate to SIGKILL.
+        fake.state.return_value = \
+            manager_qml.QtCore.QProcess.ProcessState.Running
+        captured = {}
+
+        def capture_single(ms, callback):
+            captured['callback'] = callback
+
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg, \
+             patch.object(manager_qml.QtCore.QTimer, 'singleShot',
+                          side_effect=capture_single):
+            manager_qml.terminate_process_tree(fake, grace_ms=50)
+            killpg.assert_called_once_with(9001, manager_qml.signal.SIGTERM)
+            # Fire the scheduled escalation while killpg is still patched.
+            captured['callback']()
+        killpg.assert_any_call(9001, manager_qml.signal.SIGKILL)
+
+    def test_terminate_process_tree_never_signals_desktop_group(self):
+        # pgid equals the AppInstall process group -> only the process is killed.
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        with patch.object(manager_qml.os, 'getpgid', return_value=100), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            result = manager_qml.terminate_process_tree(fake)
+        self.assertFalse(result)
+        killpg.assert_not_called()
+        fake.kill.assert_called_once()
+
+    def test_reap_process_sigterm_then_sigkill(self):
+        fake = MagicMock()
+        fake.processId.return_value = 4242
+        # SIGTERM does not stop it within the grace -> blocking escalation.
+        fake.waitForFinished.side_effect = [False, True]
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            manager_qml._reap_process(fake, grace_ms=10)
+        calls = [c[0] for c in killpg.call_args_list]
+        self.assertEqual(calls[0], (9001, manager_qml.signal.SIGTERM))
+        self.assertEqual(calls[1], (9001, manager_qml.signal.SIGKILL))
+
+    def test_terminate_child_processes_reaps_running_subprocesses(self):
+        # GUI-F21 kill-before-close: a running flatpak and update subprocess are
+        # group-terminated at shutdown, so neither is orphaned.
+        flatpak = self.bridge._flatpak_process
+        update = self.bridge._update_process
+        running = manager_qml.QtCore.QProcess.ProcessState.Running
+        flatpak.state = Mock(return_value=running)
+        update.state = Mock(return_value=running)
+        flatpak.processId = Mock(return_value=111)
+        update.processId = Mock(return_value=222)
+        flatpak.waitForFinished = Mock(return_value=True)
+        update.waitForFinished = Mock(return_value=True)
+        with patch.object(manager_qml.os, 'getpgid', return_value=9001), \
+             patch.object(manager_qml.os, 'getpgrp', return_value=100), \
+             patch.object(manager_qml.os, 'killpg') as killpg:
+            self.bridge.terminate_child_processes()
+        self.assertEqual(killpg.call_count, 2)  # one group signal per subprocess
+        self.assertTrue(all(c[0][0] == 9001 for c in killpg.call_args_list))
+        self.assertTrue(self.bridge._flatpak_cancelled)
+
+    def test_terminate_child_processes_is_safe_when_nothing_runs(self):
+        # No subprocess running -> no signals sent, no crash.
+        with patch.object(manager_qml.os, 'killpg') as killpg:
+            self.bridge.terminate_child_processes()
+        killpg.assert_not_called()
+
+    def test_cancel_running_flatpak_update_terminates_the_tree(self):
+        # Cancellation terminates the flatpak process group rather than SIGKILLing
+        # only the direct child, so descendants are not orphaned.
+        self.bridge._flatpak_process.state = Mock(
+            return_value=manager_qml.QtCore.QProcess.ProcessState.Running)
+        with patch.object(QtWidgets.QMessageBox, 'question',
+                          return_value=QtWidgets.QMessageBox.StandardButton.Yes), \
+             patch.object(manager_qml, 'terminate_process_tree') as terminate:
+            self.bridge._flatpak_active_key = 'flatpak:org.test'
+            self.bridge.cancelRunningFlatpakUpdate()
+        terminate.assert_called_once_with(self.bridge._flatpak_process)
+
+    def test_cancel_declined_leaves_the_process_running(self):
+        self.bridge._flatpak_process.state = Mock(
+            return_value=manager_qml.QtCore.QProcess.ProcessState.Running)
+        with patch.object(QtWidgets.QMessageBox, 'question',
+                          return_value=QtWidgets.QMessageBox.StandardButton.No), \
+             patch.object(manager_qml, 'terminate_process_tree') as terminate:
+            self.bridge.cancelRunningFlatpakUpdate()
+        terminate.assert_not_called()
 
 
 if __name__ == '__main__':

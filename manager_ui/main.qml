@@ -411,6 +411,9 @@ ApplicationWindow {
                 id: searchField
                 Layout.fillWidth: true
                 placeholderText: qsTr("Search applications…")
+                // GUI-F22: a placeholder alone is not announced by screen
+                // readers; give the field an explicit accessible name.
+                Accessible.name: qsTr("Search applications")
                 font.pixelSize: 14
                 color: Theme.colors.text
                 placeholderTextColor: Theme.colors.textSecondary
@@ -1308,17 +1311,6 @@ ApplicationWindow {
                     leftPadding: 12
                     rightPadding: 12
                 }
-                Button {
-                    id: catalogRetry
-                    parent: catalogHeading
-                    objectName: "catalogRetry"
-                    text: qsTr("Refresh")
-                    visible: !bridge.catalogLoading && bridge.catalogModel.count === 0
-                             && !bridge.catalogSetupRequired
-                    enabled: !bridge.catalogLoading
-                    onClicked: bridge.searchCatalog(catalogSearchField.text, window.catalogSource)
-                    implicitHeight: 36
-                }
                 Timer {
                     id: catalogTimer
                     interval: 480
@@ -1521,6 +1513,19 @@ ApplicationWindow {
                     elide: Text.ElideRight
                     Layout.maximumWidth: 430
                     textFormat: Text.PlainText
+                }
+                // GUI-F16: declared as a real child of the heading row it
+                // renders in, instead of being declared in the search row and
+                // reparented here at runtime.
+                Button {
+                    id: catalogRetry
+                    objectName: "catalogRetry"
+                    text: qsTr("Refresh")
+                    visible: !bridge.catalogLoading && bridge.catalogModel.count === 0
+                             && !bridge.catalogSetupRequired
+                    enabled: !bridge.catalogLoading
+                    onClicked: bridge.searchCatalog(catalogSearchField.text, window.catalogSource)
+                    implicitHeight: 36
                 }
             }
 

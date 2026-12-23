@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -96,6 +97,42 @@ class DetectionTests(unittest.TestCase):
                        'manager_qml.py': '# code\n'})
         self.assertEqual(engine.detect(archive)['kind'], 'appinstall-portable')
 
+    def test_renamed_arch_package_detected_by_content(self):
+        # E-F13: a root-level .PKGINFO makes it an Arch package even when the
+        # archive name does not end in .pkg.tar.{zst,xz}.
+        archive = self.root / 'mystery-renamed.tar.gz'
+        _tar(archive, {
+            '.PKGINFO': 'pkgname = cool\npkgver = 1.2\npkgrel = 1\narch = x86_64\n',
+            'usr/bin/cool': '#!/bin/sh\necho cool\n',
+        }, mode='w:gz')
+        self.assertEqual(engine.detect(archive)['kind'], 'arch-package')
+
+    def test_archive_listing_is_memoised_and_invalidated(self):
+        # E-F16: repeated listings of an unchanged archive are served from the
+        # cache; a changed file (new size/mtime) invalidates it.
+        engine._ARCHIVE_LISTING_CACHE.clear()
+        archive = self.root / 'cached.tar.gz'
+        _tar(archive, {'a/file.txt': 'one\n'}, mode='w:gz')
+        first = engine.archive_members(archive)
+        second = engine.archive_members(archive)
+        self.assertIs(first, second)  # same cached object, no re-list
+        time.sleep(0.01)
+        _tar(archive, {'a/file.txt': 'two-longer\n', 'b/extra.txt': 'x\n'}, mode='w:gz')
+        third = engine.archive_members(archive)
+        self.assertIsNot(first, third)
+        self.assertEqual(len(third), 2)
+        engine._ARCHIVE_LISTING_CACHE.clear()
+
+    def test_nested_pkginfo_decoy_is_not_an_arch_package(self):
+        # E-F13: only a ROOT-level .PKGINFO counts; a nested decoy inside a
+        # portable archive must not be mistaken for a privileged pacman payload.
+        archive = self.root / 'decoy.tar.gz'
+        _tar(archive, {
+            'payload/.PKGINFO': 'pkgname = decoy\npkgver = 1.0\n',
+            'payload/run.sh': '#!/bin/sh\necho hi\n',
+        }, mode='w:gz')
+        self.assertNotEqual(engine.detect(archive)['kind'], 'arch-package')
+
     def test_zip_symlink_member_is_flagged_not_followed(self):
         archive = self.root / 'linked.zip'
         with zipfile.ZipFile(archive, 'w') as bundle:
@@ -176,6 +213,280 @@ class GenuineAppImageTests(unittest.TestCase):
             engine.install_file(image, install_dir=destination,
                                 confirmer=lambda planned: False)
         self.assertFalse(destination.exists() and any(destination.iterdir()))
+
+    def test_cli_install_without_yes_refuses_without_tty(self):
+        # E-F1: `install_engine.py --install X` with no --yes and no TTY must
+        # refuse instead of installing silently.
+        image = self.make_appimage()
+        destination = self.root / 'Applications'
+        with patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            code = engine.main(['--install', str(image)])
+        self.assertEqual(code, 1)
+        self.assertFalse(destination.exists() and any(destination.iterdir()))
+
+
+class CliConfirmationTests(unittest.TestCase):
+    def test_confirm_cli_refuses_without_tty(self):
+        with patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            with self.assertRaises(engine.InstallationCancelled):
+                engine._confirm_install_cli({'inspection': {'name': 'demo', 'kind': 'appimage'}})
+
+    def test_confirm_cli_accepts_and_declines_on_tty(self):
+        planned = {'inspection': {'name': 'demo', 'kind': 'appimage'}}
+        with patch.object(sys.stdin, 'isatty', return_value=True), \
+             patch.object(sys.stdout, 'isatty', return_value=True), \
+             patch('builtins.input', return_value='y'):
+            self.assertTrue(engine._confirm_install_cli(planned))
+        with patch.object(sys.stdin, 'isatty', return_value=True), \
+             patch.object(sys.stdout, 'isatty', return_value=True), \
+             patch('builtins.input', return_value='n'):
+            self.assertFalse(engine._confirm_install_cli(planned))
+
+    def test_main_yes_auto_confirms_and_passes_confirm_plan(self):
+        captured = {}
+
+        def fake_install_file(path, **kwargs):
+            captured.update(kwargs)
+            return {'kind': 'appimage'}
+
+        with patch.object(engine, 'install_file', side_effect=fake_install_file):
+            self.assertEqual(engine.main(['--yes', '--install', 'demo.tar.gz']), 0)
+        self.assertTrue(captured['confirm_plan'])
+        self.assertTrue(captured['confirmer']({'inspection': {}}))
+
+    def test_main_without_yes_uses_interactive_confirmer(self):
+        captured = {}
+
+        def fake_install_file(path, **kwargs):
+            captured.update(kwargs)
+            return {'kind': 'appimage'}
+
+        with patch.object(engine, 'install_file', side_effect=fake_install_file), \
+             patch.object(sys.stdin, 'isatty', return_value=False), \
+             patch.object(sys.stdout, 'isatty', return_value=False):
+            self.assertEqual(engine.main(['--install', 'demo.tar.gz']), 0)
+        self.assertTrue(captured['confirm_plan'])
+        self.assertIs(captured['confirmer'], engine._confirm_install_cli)
+        with self.assertRaises(engine.InstallationCancelled):
+            captured['confirmer']({'inspection': {'name': 'demo', 'kind': 'appimage'}})
+
+
+class MemberReadTests(unittest.TestCase):
+    """E-F4: the bsdtar member fallback must stream a bounded prefix, never
+    buffer an attacker-sized member into RAM."""
+
+    def test_bsdtar_member_read_is_bounded_and_reaps_process(self):
+        limit = 1000
+        huge = b'x' * (16 * 1024 * 1024)
+
+        class FakeStdout:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+                self.total_read = 0
+                self.closed = False
+
+            def read(self, size):
+                chunk = self.data[self.pos:self.pos + size]
+                self.pos += len(chunk)
+                self.total_read += len(chunk)
+                return chunk
+
+            def close(self):
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, stdout):
+                self.stdout = stdout
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        stdout = FakeStdout(huge)
+        proc = FakeProc(stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            # Not a zip and not a tar, so _member_bytes falls through to bsdtar.
+            path = Path(tmp) / 'not-a-tar.bin'
+            path.write_bytes(b'\x00\x01\x02\x03')
+            with patch.object(engine.subprocess, 'Popen', return_value=proc):
+                data = engine._member_bytes(path, 'member', limit=limit)
+        self.assertEqual(len(data), limit + 1)
+        self.assertEqual(data, b'x' * (limit + 1))
+        # Only the bounded prefix was pulled from the pipe, and the child was
+        # killed, its stdout closed and it was reaped.
+        self.assertLessEqual(stdout.total_read, limit + 1)
+        self.assertTrue(stdout.closed)
+        self.assertTrue(proc.killed)
+
+
+class NativeDispatchTests(unittest.TestCase):
+    """E-F3: the native deb/rpm dispatch must pass the real installed version,
+    refuse downgrades, and never install with a blank installed version."""
+
+    def test_native_installed_version_queries_manager(self):
+        def result(code, text):
+            return type('R', (), {'returncode': code, 'stdout': text})()
+        with patch.object(engine.subprocess, 'run') as run:
+            run.return_value = result(0, '2.0.0\n')
+            self.assertEqual(engine._native_installed_version('deb', 'demo'), '2.0.0')
+            run.return_value = result(0, '1.0-1\n')
+            self.assertEqual(engine._native_installed_version('rpm', 'demo'), '1.0-1')
+            run.return_value = result(1, '')
+            self.assertEqual(engine._native_installed_version('deb', 'demo'), '')
+
+    def test_downgrade_refused_for_deb(self):
+        def result(code):
+            return type('R', (), {'returncode': code})()
+        with patch.object(engine.subprocess, 'run') as run:
+            run.return_value = result(0)  # dpkg: version < installed
+            with self.assertRaises(RuntimeError):
+                engine._refuse_native_downgrade('deb', '1.0', '2.0')
+            run.return_value = result(1)  # dpkg: version >= installed
+            engine._refuse_native_downgrade('deb', '3.0', '2.0')
+            engine._refuse_native_downgrade('deb', '1.0', '')
+
+    def test_native_rpm_downgrade_refused(self):
+        # Recheck 3: RPM compares via rpm.vercmp; '-1' (older) is refused.
+        older = type('R', (), {'returncode': 0, 'stdout': '-1\n'})()
+        with patch.object(engine.subprocess, 'run', return_value=older) as run:
+            with self.assertRaises(RuntimeError):
+                engine._refuse_native_downgrade('rpm', '1.0', '2.0')
+        self.assertIn('vercmp', run.call_args.args[0][-1])
+
+    def test_native_rpm_newer_version_allowed(self):
+        newer = type('R', (), {'returncode': 0, 'stdout': '1\n'})()
+        with patch.object(engine.subprocess, 'run', return_value=newer):
+            engine._refuse_native_downgrade('rpm', '3.0', '2.0')  # no raise
+
+    def test_native_rpm_malformed_version_skips_comparison(self):
+        # The whitelist blocks injection; a malformed version skips rpm compare.
+        with patch.object(engine.subprocess, 'run') as run:
+            engine._refuse_native_downgrade('rpm', '1.0"); rm -rf /; echo "', '2.0')
+        run.assert_not_called()
+
+    def test_install_file_surfaces_duplicate_appimage_with_options(self):
+        # E-F12: a duplicate AppImage is surfaced with the explicit options
+        # (reinstall / cancel / intentional separate), and force is passed through.
+        import contextlib
+        import appimage_backend
+        info = {'kind': 'appimage', 'file': '/tmp/x.AppImage', 'sha256': 'a' * 64,
+                'size': 10, 'name': 'X'}
+        planned = {'inspection': info, 'backend': 'appimage',
+                   'mutating_supported': True, 'blocked_until': None}
+        seen = {}
+
+        def fake_install(*args, **kwargs):
+            seen.update(kwargs)
+            raise appimage_backend.DuplicateAppImage('X is already installed.',
+                                                     same_content=True)
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged'
+
+        with patch.object(engine, 'plan', return_value=planned), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(appimage_backend, 'install', side_effect=fake_install):
+            with self.assertRaises(RuntimeError) as caught:
+                engine.install_file('/tmp/x.AppImage', confirm_plan=False)
+        self.assertIn('separate installation', str(caught.exception))
+        self.assertFalse(seen.get('force'))
+        seen.clear()
+        with patch.object(engine, 'plan', return_value=planned), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(appimage_backend, 'install', side_effect=fake_install):
+            with self.assertRaises(RuntimeError):
+                engine.install_file('/tmp/x.AppImage', confirm_plan=False, force=True)
+        self.assertTrue(seen.get('force'))
+
+    def _native_planned(self):
+        info = {'kind': 'deb', 'name': 'demo', 'version': '1.0', 'file': '/tmp/x.deb',
+                'sha256': 'a' * 64, 'size': 10}
+        return {'inspection': info, 'backend': 'native-deb',
+                'mutating_supported': True, 'blocked_until': None}
+
+    def test_flatpak_probe_timeout_is_bounded(self):
+        # E-F10: a hung `flatpak info` probe must not block the install; the
+        # install proceeds and the uncertainty is surfaced as a warning.
+        info = {'file': '/tmp/app.flatpak', 'kind': 'flatpak',
+                'package_id': 'flatpak:org.example.App', 'version': '1.0',
+                'sha256': 'a' * 64, 'size': 10}
+        launched = []
+
+        def fake_run(args, **kwargs):
+            if list(args)[:2] == ['flatpak', 'info']:
+                raise subprocess.TimeoutExpired(list(args), 60)
+            return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+        def fake_flatpak(args, **kwargs):
+            launched.append(list(args))
+
+        import launch_monitor
+        with patch.object(engine.subprocess, 'run', side_effect=fake_run), \
+             patch.object(engine, '_flatpak_bundle_ref',
+                          return_value='app/org.example.App/x86_64/stable'), \
+             patch.object(engine, '_run_flatpak', side_effect=fake_flatpak), \
+             patch.object(engine, '_verify'), \
+             patch.object(launch_monitor, 'native_flatpak_export', return_value=None), \
+             patch.object(launch_monitor, 'adopt_flatpak'):
+            result = engine._install_flatpak_inner(info, 'flatpak')
+        # _run_flatpak prepends 'flatpak', so the patched recorder sees the bare
+        # subcommand ('install', ...).
+        self.assertTrue(any(cmd[:1] == ['install'] for cmd in launched))
+        self.assertTrue(any('refs in time' in warning for warning in result['warnings']))
+
+    def test_native_install_blocks_downgrade_before_installing(self):
+        import contextlib
+        import native_backend
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged-package'
+
+        calls = []
+        downgrade = type('R', (), {'returncode': 0})()  # dpkg: 1.0 < 2.0
+        with patch.object(engine, 'plan', return_value=self._native_planned()), \
+             patch.object(engine, '_native_installed_version', return_value='2.0'), \
+             patch.object(engine.subprocess, 'run', return_value=downgrade), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(engine, '_native_manager', return_value='apt-get'), \
+             patch.object(engine, '_verify'), \
+             patch.object(native_backend, 'install', side_effect=lambda i: calls.append(i)):
+            with self.assertRaises(RuntimeError):
+                engine.install_file('/tmp/x.deb')
+        self.assertEqual(calls, [])
+
+    def test_native_install_passes_installed_version(self):
+        import contextlib
+        import native_backend
+
+        @contextlib.contextmanager
+        def fake_staged(*a, **k):
+            yield '/tmp/staged-package'
+
+        captured = []
+
+        def install(info):
+            captured.append(info)
+
+        not_downgrade = type('R', (), {'returncode': 1})()  # dpkg: 1.0 not < 0.9
+        with patch.object(engine, 'plan', return_value=self._native_planned()), \
+             patch.object(engine, '_native_installed_version', return_value='0.9'), \
+             patch.object(engine.subprocess, 'run', return_value=not_downgrade), \
+             patch.object(engine, '_staged_package_copy', fake_staged), \
+             patch.object(engine, '_native_manager', return_value='apt-get'), \
+             patch.object(engine, '_verify'), \
+             patch.object(native_backend, 'install', side_effect=install):
+            engine.install_file('/tmp/x.deb')
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]['installed'], '0.9')
+        self.assertEqual(captured[0]['version'], '1.0')
 
 
 class GenuineDebTests(unittest.TestCase):

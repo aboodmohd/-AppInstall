@@ -156,7 +156,14 @@ class UpdateBridgeTests(unittest.TestCase):
             self.bridge._flatpak_preflight_ready([candidate()])
         start.assert_called_once()
         cmd, argv = start.call_args.args
-        self.assertEqual(cmd, "flatpak")
+        argv = list(argv)
+        # GUI-F21: the update runs through the setsid isolation wrapper when it
+        # is available, so "flatpak" may sit at argv[0] behind a setsid launcher.
+        # Assert the flatpak contract either way.
+        if cmd != "flatpak":
+            self.assertTrue(cmd.endswith("setsid"), f"unexpected launcher {cmd}")
+            self.assertEqual(argv[0], "flatpak")
+            argv = argv[1:]
         self.assertEqual(argv[0], "update")
         self.assertIn("--user", argv)
         self.assertIn("--no-deps", argv)

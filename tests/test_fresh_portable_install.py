@@ -225,6 +225,66 @@ print(rm.read_trust_state()["sequence"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not silently reset', result.stderr)
 
+    # --- U-F2 regression: a fresh authenticated install must never silently
+    # discard its trust evidence when a differing floor already exists. ---
+
+    def evidence_path(self):
+        return self.home / '.local/state/appinstall/authenticated-install.json'
+
+    def build_evidence(self, sequence, manifest_sha256):
+        # Build a schema-valid evidence record describing the installed release.
+        portable = next(item for item in json.loads(
+            (self.case / 'release-50.json').read_text())['artifacts']
+            if item['family'] == 'portable')
+        return {
+            'schema': 1, 'authenticated': True, 'sequence': sequence,
+            'manifest_sha256': manifest_sha256, 'release': self.version,
+            'tag': 'v' + self.version, 'source_commit': 'a' * 40,
+            'archive': {'name': portable['name'], 'size': portable['size'],
+                        'sha256': portable['sha256']},
+            'authorized_fingerprint': None, 'authorized_public_key': None,
+        }
+
+    def write_evidence(self, sequence, manifest_sha256):
+        path = self.evidence_path()
+        path.write_text(json.dumps(self.build_evidence(sequence, manifest_sha256)))
+        path.chmod(0o600)
+        return path
+
+    def run_integration(self):
+        return subprocess.run(
+            [sys.executable, str(ROOT / 'integration.py')],
+            env=self.env, capture_output=True, text=True, timeout=180)
+
+    def test_differing_floor_preserves_evidence_and_refuses(self):
+        manifest, signature = self.release(sequence=50)
+        self.assertEqual(self.install(manifest, signature).returncode, 0)
+        floor = json.loads(self.trust_state().read_text())
+        # A second, differing authenticated install arrives with evidence that
+        # does not match the committed floor (higher sequence, different hash).
+        other_hash = hashlib.sha256(b'differing').hexdigest()
+        evidence = self.write_evidence(floor['sequence'] + 1, other_hash)
+        before = evidence.read_bytes()
+        result = self.run_integration()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('differing trust floor', result.stderr)
+        # The evidence must still be on disk, byte-for-byte, and the floor untouched.
+        self.assertTrue(evidence.is_file())
+        self.assertEqual(evidence.read_bytes(), before)
+        self.assertEqual(json.loads(self.trust_state().read_text()), floor)
+
+    def test_matching_floor_consumes_evidence(self):
+        manifest, signature = self.release(sequence=50)
+        self.assertEqual(self.install(manifest, signature).returncode, 0)
+        floor = json.loads(self.trust_state().read_text())
+        # Re-running the source registration with evidence that matches the
+        # existing floor is the interrupted-write recovery case: consume it.
+        evidence = self.write_evidence(floor['sequence'], floor['manifest_sha256'])
+        result = self.run_integration()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(evidence.exists())
+        self.assertEqual(json.loads(self.trust_state().read_text())['sequence'], 50)
+
 
 if __name__ == '__main__':
     unittest.main()

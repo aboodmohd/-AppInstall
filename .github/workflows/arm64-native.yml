@@ -476,7 +476,7 @@ jobs:
               }))
           PY
           run_installer() {
-            APPINSTALL_TEST_RELEASES_JSON="$fixture/local.json" \
+            APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_RELEASES_JSON="$fixture/local.json" \
               bash "$fixture/signed/install-trust-test.sh" --yes --no-optional "$@"
           }
           run_installer --dry-run --no-defaults | tee "$fixture/dry.log"

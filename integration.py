@@ -309,6 +309,13 @@ with registration_transaction() as (transaction, container_guard):
                     defaults.pop(mime, None)
                 else:
                     defaults[mime] = previous
+        # E-F17: if associations.json is missing/partial, a mime that AppInstall
+        # still owns must not keep AppInstall's desktop as its default after
+        # uninstall — clear it so no stale managed default is left behind.
+        for mime in mimes:
+            if mime not in old and \
+                    defaults.get(mime) == 'io.github.aboodmohd.AppInstall.desktop;':
+                defaults.pop(mime, None)
         # Do not remove managed application records, data, or launch logs.
         # Lock inodes are stable rendezvous points. Unlinking one even while
         # unlocked can split a waiter and a new operation across two inodes.
@@ -381,10 +388,34 @@ with registration_transaction() as (transaction, container_guard):
         # transaction committed; it never replaces an existing floor.
         evidence = release_manifest.authenticated_install_path()
         if os.path.lexists(evidence):
-            incoming = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
-                                 (root / 'appinstall').read_bytes())[1].decode()
+            # E-F11: a missing/unparseable VERSION line must produce a clean
+            # error, not a TypeError from indexing a None match.
+            version_match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                                      (root / 'appinstall').read_bytes())
+            if not version_match:
+                raise SystemExit(
+                    'AppInstall authenticated install could not read the release '
+                    'version from the packaged launcher; nothing was recorded.')
+            incoming = version_match[1].decode()
             try:
-                release_manifest.initialize_authenticated_trust(evidence, incoming)
+                recorded = release_manifest.initialize_authenticated_trust(evidence, incoming)
+                if not recorded:
+                    # False means the floor/era already existed. The evidence is
+                    # only redundant when the existing floor matches it; a
+                    # differing floor must never silently destroy the proof.
+                    floor = release_manifest.read_trust_state()
+                    try:
+                        retained = json.loads(evidence.read_text(encoding='utf-8'))
+                    except (OSError, ValueError):
+                        retained = {}
+                    matches = (isinstance(retained, dict)
+                               and floor.get('sequence') == retained.get('sequence')
+                               and floor.get('manifest_sha256') == retained.get('manifest_sha256')
+                               and floor.get('release') == retained.get('release'))
+                    if not matches:
+                        raise release_manifest.TrustStateError(
+                            'A differing trust floor already exists; '
+                            'authenticated install evidence was preserved.')
                 os.unlink(evidence)
             except release_manifest.TrustStateError as error:
                 raise SystemExit(

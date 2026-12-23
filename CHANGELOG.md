@@ -1,5 +1,19 @@
 # AppInstall Changelog
 
+## 2.0.2 — Update recovery, installation checks and manager shutdown
+
+- Added authenticated trust recovery for native and portable installations.
+  Doctor reports unresolved upgrades and inconsistent update trust records.
+- Required confirmation for CLI installs, checked installed versions before
+  native DEB/RPM upgrades and distinguished duplicate AppImages from updates.
+- Bounded archive reads and container commands. Recognized Fedora's split
+  `repo id` header without expanding the list of allowed repositories.
+- Moved diagnostics and uninstall work off the UI thread. Cancelling a
+  repository search now stops its subprocess group during manager shutdown.
+- Included missing release verification and transaction modules in native
+  packages. All 18 workflows passed on the pre-bump revision `b0794a7`,
+  including native ARM64, Arch lifecycle and PyQt6 fallback checks.
+
 ## 2.0.1 — Ember Split install experience & hardening (published stable release)
 
 - Ember Split installation flow hosted in native Qt Quick dialogs: literal

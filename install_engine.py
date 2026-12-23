@@ -100,12 +100,15 @@ def _zip_members(path):
         raise ValueError('Archive has too many entries')
     members = []
     with zipfile.ZipFile(path) as archive:
-        for info in archive.infolist()[:MAX_MEMBERS]:
+        # E-F17: read one entry past the cap so "more than MAX_MEMBERS" can be
+        # distinguished from "exactly MAX_MEMBERS" (the tar/bsdtar paths already
+        # allow exactly MAX_MEMBERS; the old >= check wrongly rejected them).
+        for info in archive.infolist()[:MAX_MEMBERS + 1]:
             mode = (info.external_attr >> 16) & 0xFFFF
             members.append({'name': info.filename, 'size': info.file_size,
                             'mode': mode, 'is_dir': info.is_dir(),
                             'is_link': (mode & 0o170000) == 0o120000})
-    if len(members) >= MAX_MEMBERS:
+    if len(members) > MAX_MEMBERS:
         raise ValueError('Archive has too many entries')
     return members
 
@@ -155,21 +158,41 @@ def _bsdtar_members(path):
              'is_link': False} for n in names]
 
 
+# E-F16: memoise passive archive listings per (path, size, mtime) so the
+# detect/inspect/plan passes of one process do not re-list the same archive
+# several times. A changed file invalidates the entry; the cache is bounded.
+_ARCHIVE_LISTING_CACHE = {}
+_ARCHIVE_LISTING_CACHE_LIMIT = 8
+
+
 def archive_members(path):
     """List archive members passively. Raises ValueError when unlistable."""
     path = Path(path)
-    if zipfile.is_zipfile(path):
-        return _zip_members(path)
     try:
-        return _tar_members(path)
-    except ValueError as error:
-        if 'too many' in str(error):
-            raise  # never re-list an over-cap archive through bsdtar
-        return _bsdtar_members(path)
-    except (tarfile.TarError, OSError, EOFError):
-        # zstd-compressed tars and exotic variants: fall back to bsdtar still
-        # listing (never extracting) the archive.
-        return _bsdtar_members(path)
+        info = path.stat()
+        cache_key = (str(path.resolve(strict=False)), info.st_size, info.st_mtime_ns)
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _ARCHIVE_LISTING_CACHE:
+        return _ARCHIVE_LISTING_CACHE[cache_key]
+    if zipfile.is_zipfile(path):
+        members = _zip_members(path)
+    else:
+        try:
+            members = _tar_members(path)
+        except ValueError as error:
+            if 'too many' in str(error):
+                raise  # never re-list an over-cap archive through bsdtar
+            members = _bsdtar_members(path)
+        except (tarfile.TarError, OSError, EOFError):
+            # zstd-compressed tars and exotic variants: fall back to bsdtar
+            # still listing (never extracting) the archive.
+            members = _bsdtar_members(path)
+    if cache_key is not None:
+        if len(_ARCHIVE_LISTING_CACHE) >= _ARCHIVE_LISTING_CACHE_LIMIT:
+            _ARCHIVE_LISTING_CACHE.pop(next(iter(_ARCHIVE_LISTING_CACHE)))
+        _ARCHIVE_LISTING_CACHE[cache_key] = members
+    return members
 
 
 def _member_bytes(path, name, limit=MEMBER_READ_LIMIT):
@@ -193,25 +216,36 @@ def _member_bytes(path, name, limit=MEMBER_READ_LIMIT):
         # (e.g. --use-compress-program=... executes during inspection).
         if name.startswith('-'):
             raise ValueError(f'Unsafe archive member name: {name!r}')
+        # E-F4: stream only ``limit + 1`` bytes from bsdtar instead of
+        # communicate()-ing the whole member. A crafted multi-gigabyte member
+        # must not be buffered into RAM just to slice off the first bytes.
         proc = subprocess.Popen(['bsdtar', '-xOf', str(Path(path).resolve()), '--', name],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        chunks = []
+        received = 0
         try:
-            data, _ = proc.communicate(timeout=LIST_TIMEOUT)
-            return data[:limit + 1]
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                data, _ = proc.communicate(timeout=10)
-            except Exception:
-                return b''
-            return data[:limit + 1]
+            while received <= limit:
+                chunk = proc.stdout.read(min(65536, limit + 1 - received))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+            return b''.join(chunks)[:limit + 1]
         except Exception:
+            return b''
+        finally:
             try:
                 proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            try:
                 proc.wait(timeout=10)
             except Exception:
                 pass
-            return b''
 
 
 def _is_own_portable(members):
@@ -262,14 +296,27 @@ def detect(path, url_hint=None):
         except (ValueError, OSError, zipfile.BadZipFile) as error:
             raise UnknownFormatError(f'{path.name}: archive cannot be listed: {error}')
         names = [m['name'] for m in members]
-        # Arch packages are privileged (pacman): require a root-level
-        # .PKGINFO in a .pkg.tar.{zst,xz} package, never a nested decoy
-        # .PKGINFO inside an arbitrary portable archive.
-        def _root_pkginfo(n):
-            return (n[2:] if n.startswith('./') else n) == '.PKGINFO'
-        if any(_root_pkginfo(n) for n in names) and \
-                path.name.lower().endswith(('.pkg.tar.zst', '.pkg.tar.xz')):
-            return found('arch-package', 'archive-listing-pkginfo', 'listed-content')
+        # E-F13: Arch packages are identified by their content, not their file
+        # name. A root-level .PKGINFO whose bytes look like a pacman control
+        # file is an Arch package even when the archive has been renamed; a
+        # nested decoy .PKGINFO inside an arbitrary portable archive still does
+        # not match (only a root-level entry is considered).
+        def _root_pkginfo_member():
+            for member in members:
+                member_name = member['name']
+                stripped = member_name[2:] if member_name.startswith('./') else member_name
+                if stripped == '.PKGINFO':
+                    return member
+            return None
+        pkginfo_member = _root_pkginfo_member()
+        if pkginfo_member is not None:
+            try:
+                pkginfo_head = _member_bytes(path, pkginfo_member['name'],
+                                             4096).decode('utf-8', 'replace')
+            except (ValueError, OSError):
+                pkginfo_head = ''
+            if 'pkgname' in pkginfo_head or 'pkgver' in pkginfo_head:
+                return found('arch-package', 'archive-listing-pkginfo', 'listed-content')
         if _is_own_portable(members):
             return found('appinstall-portable', 'archive-listing-own-dist', 'listed-content')
         if is_zip and any(n.startswith(('objects/', 'refs/')) or n in ('metadata', 'summary')
@@ -538,6 +585,60 @@ def _native_manager(kind):
         return None
 
 
+def _native_installed_version(kind, name):
+    """Version a native package manager currently holds for ``name`` ('' if none).
+
+    E-F3: the native install path used to hardcode ``installed: ''``, which
+    disabled the already-installed check, the upgrade-vs-install decision and
+    every downgrade guard downstream.
+    """
+    try:
+        if kind == 'deb':
+            probe = subprocess.run(['dpkg-query', '-W', '-f=${Version}', name],
+                                   capture_output=True, text=True)
+        else:
+            probe = subprocess.run(['rpm', '-q', '--queryformat', '%{VERSION}-%{RELEASE}', name],
+                                   capture_output=True, text=True)
+    except OSError:
+        return ''
+    if probe.returncode:
+        return ''
+    return probe.stdout.strip()
+
+
+_RPM_VERSION_RE = re.compile(r'^[A-Za-z0-9._:+~^-]+$')
+
+
+def _refuse_native_downgrade(kind, version, installed):
+    """Raise when ``version`` is older than the installed ``installed``.
+
+    E-F3 / recheck 3: DEB compares via ``dpkg --compare-versions``; RPM
+    compares via ``rpm.vercmp``. Both version strings are validated against a
+    strict whitelist before any interpolation, so a crafted version cannot
+    inject into the comparison. If the RPM tooling is unavailable the manager's
+    own ordering applies (the audit marks dnf/zypper environment-dependent).
+    """
+    if not installed:
+        return
+    if kind == 'deb':
+        probe = subprocess.run(['dpkg', '--compare-versions', version, 'lt', installed],
+                               capture_output=True)
+        if probe.returncode == 0:
+            raise RuntimeError('Downgrades are not supported.')
+    elif kind == 'rpm':
+        if not (_RPM_VERSION_RE.fullmatch(version) and _RPM_VERSION_RE.fullmatch(installed)):
+            return
+        try:
+            probe = subprocess.run(
+                ['rpm', '--eval',
+                 f'%{{lua:print(rpm.vercmp("{version}", "{installed}"))}}'],
+                capture_output=True, text=True)
+        except OSError:
+            return
+        if probe.returncode == 0 and probe.stdout.strip() == '-1':
+            raise RuntimeError('Downgrades are not supported.')
+
+
 def plan(path, *, preview=False):
     """Build the installation plan for a file without side effects (except
     the DEB/RPM preview staging already performed by the CONTAINER preview
@@ -617,13 +718,24 @@ def _install_flatpak(info, kind):
 
 
 def _flatpak_bundle_ref(source):
-    """Read the local bundle itself; flatpak info only queries installed refs."""
+    """Read the local bundle itself; flatpak info only queries installed refs.
+
+    E-F17: reading a bundle's ref needs PyGObject + Flatpak introspection. When
+    that optional dependency is absent, say exactly what to install (it ships as
+    the ``python-gobject`` optdepend) instead of a generic verification error, so
+    the bundle path degrades with actionable guidance rather than a cryptic crash.
+    """
     try:
         import gi
         gi.require_version('Flatpak', '1.0')
         from gi.repository import Flatpak, Gio
     except (ImportError, ValueError) as error:
-        raise VerificationError('Bundle review requires PyGObject and Flatpak introspection data.') from error
+        raise VerificationError(
+            'Flatpak bundle review requires PyGObject and the Flatpak 1.0 '
+            'introspection data, which are not available here. Install your '
+            'distribution\'s python-gobject / gir1.2-flatpak-1.0 packages (the '
+            'AppInstall "python-gobject" optional dependency) and retry, or '
+            'install the application from a .flatpakref instead.') from error
     bundle = Flatpak.BundleRef.new(Gio.File.new_for_path(str(source)))
     return bundle.format_ref() if bundle.get_kind() == Flatpak.RefKind.APP else ''
 
@@ -650,12 +762,30 @@ def _install_flatpak_inner(info, kind):
         ref = f'app/{appid}/{arch}/{branch}'
     if not ref or not _APPID.fullmatch(appid):
         raise VerificationError('Could not verify the Flatpak application identity.')
-    probe = subprocess.run(['flatpak', 'info', '--user', ref], capture_output=True)
-    already = probe.returncode == 0
     warnings = []
+    try:
+        probe = subprocess.run(['flatpak', 'info', '--user', ref],
+                               capture_output=True, timeout=60)
+        already = probe.returncode == 0
+    except subprocess.TimeoutExpired:
+        # E-F10: bound the pre-install probe so a hung flatpak cannot block the
+        # install indefinitely. Proceed (flatpak install validates the ref and
+        # is idempotent) and surface the uncertainty as a warning.
+        already = False
+        warnings.append('Could not query the installed Flatpak refs in time; the '
+                        'install will validate the reference.')
     if not already:
         _run_flatpak(['install', '--user', '--noninteractive', '-y', source])
-    _verify(info, dict(application_id=appid, ref=ref))
+    try:
+        _verify(info, dict(application_id=appid, ref=ref))
+    except VerificationError as error:
+        # E-F10: the package was installed but could not be verified. Fail loud
+        # (never silently track an unverified install) but say so, and point at
+        # repair rather than reporting an untracked bare failure.
+        raise VerificationError(
+            'The Flatpak application was installed but could not be verified '
+            f'({error}). Run "appinstall doctor" to inspect it, or remove it with '
+            'flatpak --user uninstall and try again.') from error
     try:
         import launch_monitor
         export = launch_monitor.native_flatpak_export(appid)
@@ -1043,7 +1173,7 @@ def _verify(info, outcome):
 
 
 def install_file(path, *, confirmer=None, chooser=None, extract=False,
-                 install_dir=None, confirm_plan=True):
+                 install_dir=None, confirm_plan=True, force=False):
     """Plan, confirm, install through the selected backend, then verify.
 
     Returns the verified outcome. Raises InstallationCancelled when the
@@ -1064,7 +1194,17 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
         import appimage_backend
         destination = Path(install_dir) if install_dir else _default_appimage_dir()
         with _staged_package_copy(info['file'], info['sha256'], info['size']) as staged:
-            entry = appimage_backend.install(str(staged), str(destination), fallback=extract)
+            try:
+                entry = appimage_backend.install(str(staged), str(destination),
+                                                 fallback=extract, force=force)
+            except appimage_backend.DuplicateAppImage as error:
+                # E-F12: surface the structured duplicate signal with the
+                # explicit options instead of a bare failure.
+                option = ('separate installation (force) is available'
+                          if not force else 'pass --force again to confirm')
+                raise RuntimeError(
+                    f'{error} Options: reinstall the existing copy, cancel, or '
+                    f'an intentional {option}.') from error
         outcome = {'kind': kind, 'desktop': str(entry)}
         _verify(info, outcome)
         return outcome
@@ -1075,10 +1215,12 @@ def install_file(path, *, confirmer=None, chooser=None, extract=False,
     if kind in ('deb', 'rpm'):
         if planned['backend'].startswith('native-'):
             import native_backend
+            installed = _native_installed_version(kind, info['name'])
+            _refuse_native_downgrade(kind, info['version'], installed)
             with _staged_package_copy(info['file'], info.get('sha256'),
                                       info.get('size', 0)) as staged:
                 native_backend.install({'file': str(staged), 'manager': _native_manager(kind),
-                                        'installed': '', 'version': info['version'],
+                                        'installed': installed, 'version': info['version'],
                                         'name': info['name']})
             outcome = {'kind': kind, 'backend': planned['backend']}
             _verify(info, outcome)
@@ -1139,7 +1281,11 @@ def update_managed(key, new_path):
     else:
         raise RuntimeError(f'Managed file updates are not supported for {fmt} applications; '
                            'use the backend update path (Flatpak/native/container).')
-    outcome = install_file(new_path, extract=extract,
+    # E-F12: this is the sanctioned replace-existing path. The new generation
+    # carries the same application identity as the installed one, so the
+    # duplicate/upgrade detector must be bypassed here — otherwise every managed
+    # update would be refused as a "duplicate".
+    outcome = install_file(new_path, extract=extract, force=True,
                            confirmer=lambda planned: True)
     # Cleanup steps are independent: each failure is reported, never
     # strands the old registry record (phantom), and the old registry
@@ -1194,12 +1340,36 @@ def update_managed(key, new_path):
             'warnings': warnings}
 
 
+def _confirm_install_cli(planned):
+    """Interactive confirmation for the CLI ``--install`` path.
+
+    E-F1: without this, ``--install`` without ``--yes`` passed a null confirmer
+    and ``confirm_plan=False``, so the engine installed silently. Require an
+    explicit answer on a TTY; refuse outright when there is no TTY.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise InstallationCancelled(
+            'Refusing to install without confirmation: re-run with --yes to '
+            'accept the install plan non-interactively.')
+    info = planned.get('inspection', {})
+    label = info.get('name') or info.get('file') or planned.get('backend') or 'this package'
+    print(f"Install {label} ({info.get('kind', 'unknown')})?")
+    try:
+        answer = input('Proceed? [y/N] ').strip().lower()
+    except EOFError:
+        answer = ''
+    return answer in ('y', 'yes')
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     extract = '--extract' in argv
     preview = '--preview' in argv or extract
     yes = '--yes' in argv
-    flags = {'--extract', '--preview', '--yes'}
+    # E-F12: --force is the explicit "intentional separate installation" for an
+    # AppImage whose identity/content is already managed.
+    force = '--force' in argv
+    flags = {'--extract', '--preview', '--yes', '--force'}
     args = [a for a in argv if a not in flags]
     if args and args[0] == '--update':
         if len(args) != 3:
@@ -1223,9 +1393,9 @@ def main(argv=None):
         elif action == '--plan':
             print(json.dumps(plan(target, preview=preview), indent=2, default=str))
         else:
-            outcome = install_file(target, extract=extract,
-                                   confirmer=(lambda p: True) if yes else None,
-                                   confirm_plan=yes)
+            outcome = install_file(target, extract=extract, force=force,
+                                   confirmer=(lambda p: True) if yes else _confirm_install_cli,
+                                   confirm_plan=True)
             print(json.dumps(outcome, indent=2, default=str))
     except Exception as error:
         print(f'install_engine: {error}', file=sys.stderr)

@@ -118,9 +118,14 @@ automatic host-native package manager changes are made by Discover.
 `My Applications` and the accepted View/Tools/Settings/Help layout remain
 unchanged.
 
-The current release is v2.0.0. See
-[RELEASE_NOTES.md](RELEASE_NOTES.md) for the release history and the current
-supported scope.
+**v2.0.2** adds a way to repair update trust without reinstalling, prompts
+before CLI installation, and stops outstanding repository searches when the
+manager closes. AppImage installs now distinguish identical files from
+possible upgrades. The [pre-bump qualification run](https://github.com/aboodmohd/-AppInstall/actions/runs/51387652926)
+passed 1,463 tests with two environment-specific skips. See the
+[release notes](RELEASE_NOTES.md) for details and the
+[latest stable release](https://github.com/aboodmohd/-AppInstall/releases/latest)
+for published downloads.
 
 ## Install AppInstall
 
@@ -142,10 +147,11 @@ If your distro is not in the native list, AppInstall also has a
 DEB/RPM. The published portable release is authenticated: install it together
 with the signed release manifest so that your first update has a trust floor.
 
-Download these four files from the latest stable release page
-(`appinstall-2.0.0-portable.tar.gz`, `appinstall-release.json`,
+Download these four files from the same published release page
+(`appinstall-2.0.2-portable.tar.gz`, `appinstall-release.json`,
 `appinstall-release.json.asc`, `SHA256SUMS`), then install as your regular
-desktop user:
+desktop user. The example uses v2.0.2; if it is not yet published, use the
+version of the latest stable release throughout:
 
 ```bash
 # Independently verify the manifest signature BEFORE running any downloaded
@@ -156,13 +162,13 @@ export GNUPGHOME="$(mktemp -d)"
 gpg --import /path/to/AppInstall-release-key.asc
 gpg --verify appinstall-release.json.asc appinstall-release.json
 # Verify only the portable artifact you downloaded.
-grep '  appinstall-2.0.0-portable.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf appinstall-2.0.0-portable.tar.gz
-cd appinstall-2.0.0
+grep '  appinstall-2.0.2-portable.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf appinstall-2.0.2-portable.tar.gz
+cd appinstall-2.0.2
 bash ./install-user.sh \
   --release-manifest ../appinstall-release.json \
   --release-signature ../appinstall-release.json.asc \
-  --release-archive ../appinstall-2.0.0-portable.tar.gz
+  --release-archive ../appinstall-2.0.2-portable.tar.gz
 ~/.local/bin/abood-appinstall --manage
 ```
 

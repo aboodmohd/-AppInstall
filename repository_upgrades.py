@@ -11,10 +11,12 @@ containers, or operate on packages outside the AppInstall registry.
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
 import subprocess
+import time
 
 import container_backend as backend
 import repository_catalog
@@ -30,6 +32,53 @@ REMOVE_RE = re.compile(
 APT_INSTALL_RE = re.compile(r"(?m)^Inst\s+([A-Za-z0-9][A-Za-z0-9+_.-]*)\s+")
 DNF_REVIEW_RE = re.compile(r"(?im)^\s*(?:Upgrading|Transaction Summary)\s*:?")
 DNF_ABORT_RE = re.compile(r"(?i)Operation aborted|Is this ok|Operation cancelled")
+
+
+# U-F4: an interrupted DEB/RPM package upgrade (power loss / kill during the
+# apt/dnf transaction) has no resume journal in the package manager itself. A
+# small pending-upgrade marker lets AppInstall — and `appinstall doctor` —
+# detect that an upgrade was started but never verified, instead of leaving the
+# record silently demoted to needs-repair on the next open.
+def pending_upgrade_path():
+    return backend.state_dir() / 'pending-upgrade.json'
+
+
+def _write_pending_upgrade(plan, kind):
+    payload = {
+        'schema': 1,
+        'key': plan.key,
+        'container': plan.container,
+        'kind': kind,
+        'package_spec': plan.package_spec,
+        'installed_version': plan.installed_version,
+        'target_version': plan.target_version,
+        'started_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+    path = pending_upgrade_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.' + os.urandom(4).hex() + '.tmp')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+        json.dump(payload, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _clear_pending_upgrade():
+    try:
+        pending_upgrade_path().unlink()
+    except OSError:
+        pass
+
+
+def pending_upgrade():
+    """The recorded pending-upgrade payload, or None when none is present."""
+    try:
+        value = json.loads(pending_upgrade_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 class UpgradeBlocked(RuntimeError):
@@ -256,6 +305,10 @@ class RepositoryUpgradeService:
             engine.registry[plan.key]["status"] = "updating"
             engine.save()
             started = True
+            # U-F4: record the in-flight transaction so a kill/power loss is
+            # detectable; cleared once the upgrade is verified (or on a clean
+            # failure, which is already captured as needs-repair).
+            _write_pending_upgrade(plan, kind)
             if kind == "deb":
                 cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
                        "apt-get", "--assume-yes", "--no-remove", "--only-upgrade",
@@ -283,6 +336,7 @@ class RepositoryUpgradeService:
             engine.registry[plan.key]["status"] = "installed"
             engine.registry[plan.key]["last_upgrade_version"] = actual
             engine.save()
+            _clear_pending_upgrade()
             return UpgradeResult(
                 key=plan.key, version=actual, status="installed",
                 message="Verified package update. AppInstall-managed launchers preserved.",
@@ -292,6 +346,10 @@ class RepositoryUpgradeService:
                 engine.registry[plan.key]["status"] = "needs-repair"
                 engine.registry[plan.key]["last_upgrade_error"] = str(exc)[:500]
                 engine.save()
+            # A clean failure is captured as needs-repair; drop the in-flight
+            # marker so only a killed/interrupted transaction leaves one behind.
+            if started:
+                _clear_pending_upgrade()
             raise
         finally:
             engine.close()

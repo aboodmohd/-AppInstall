@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -94,6 +95,91 @@ def _journal_checks(checks):
                  repair=_guided('Recovery runs automatically in the owning subsystem on its '
                                 'next operation; quarantined evidence must be reviewed manually. '
                                 'AppInstall will not delete it.'))
+
+
+def _pending_upgrade_check(checks):
+    """U-F4: surface an interrupted DEB/RPM package upgrade.
+
+    A pending-upgrade marker is left behind only when an upgrade was started
+    but never verified (a kill/power loss); a clean failure is already recorded
+    as needs-repair on the registry record. Read-only detection with guidance.
+    """
+    try:
+        import repository_upgrades
+        pending = repository_upgrades.pending_upgrade()
+    except Exception as error:
+        _finding(checks, 'pending-upgrade', 'system', 'unknown',
+                 f'Pending-upgrade check unavailable: {error.__class__.__name__}.')
+        return
+    if not pending:
+        _finding(checks, 'pending-upgrade', 'system', 'pass',
+                 'No interrupted package upgrade is pending.')
+        return
+    key = pending.get('key') or 'an application'
+    target = pending.get('target_version') or 'a newer version'
+    _finding(checks, 'pending-upgrade', 'system', 'fail',
+             f'Package upgrade of {key} to {target} was started but never verified '
+             '(interrupted). The record may need repair.',
+             repair=_guided('Re-run the update for this application from the Updates tab to '
+                            'complete or re-verify it, or mark it for repair. AppInstall will '
+                            'not guess the package-manager state; the container and your data '
+                            'are untouched.'))
+
+
+def _installed_appinstall_version():
+    """Best-effort installed AppInstall version ('' when none is detectable)."""
+    home = Path.home()
+    launcher = home / '.local/bin/abood-appinstall'
+    if launcher.is_file() and not launcher.is_symlink():
+        try:
+            import portable_update
+            return portable_update.installed_version(launcher)
+        except Exception:
+            pass
+    native = Path('/usr/lib/abood-appinstall/appinstall')
+    if native.is_file() and not native.is_symlink():
+        match = re.search(rb'(?m)^VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$',
+                          native.read_bytes()[:131072])
+        if match:
+            return match.group(1).decode()
+    return ''
+
+
+def _trust_state_checks(checks):
+    """U-F3: detect the trust-floor / installed-version mismatch (the trap state)
+    that previously only surfaced as a failed update check, and point at the
+    re-anchor remediation instead of the dead-end recover-trust path. Read-only.
+    """
+    import release_manifest
+    try:
+        floor = release_manifest.read_trust_state()
+    except release_manifest.TrustStateError:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 'No trust floor is established for this user (fresh or legacy install).')
+        return
+    except Exception as error:
+        _finding(checks, 'trust-floor', 'system', 'unknown',
+                 f'Trust floor could not be read ({error.__class__.__name__}).')
+        return
+    floor_release = floor.get('release') or ''
+    installed = _installed_appinstall_version()
+    if not installed:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 'Trust floor present; no AppInstall installation was detected to compare against.')
+        return
+    if floor_release and floor_release != installed:
+        _finding(checks, 'trust-floor', 'system', 'fail',
+                 f'The trust floor is anchored to {floor_release} but AppInstall {installed} '
+                 'is installed; signed updates are blocked until trust is re-anchored.',
+                 repair=_guided('Re-anchor trust to the installed version\'s official signed '
+                                'release — this re-verifies the release and advances the floor '
+                                'without reinstalling. Both installers use --reanchor-trust '
+                                '(the portable updater also accepts the --re-anchor-trust alias); '
+                                'native runs it via install.sh. If a signed update is pending '
+                                'recovery, run --recover-trust first.'))
+    else:
+        _finding(checks, 'trust-floor', 'system', 'pass',
+                 f'Trust floor is consistent with the installed AppInstall version ({installed}).')
 
 
 def _environment_checks(checks, inventory):
@@ -227,6 +313,8 @@ def run_doctor(app_id=None, include_storage=False):
 
     section('registry', lambda: _registry_checks(checks))
     section('journals', lambda: _journal_checks(checks))
+    section('trust-floor', lambda: _trust_state_checks(checks))
+    section('pending-upgrade', lambda: _pending_upgrade_check(checks))
     section('duplicate-installation', lambda: _duplicate_installation_check(checks))
     inventory = []
     try:

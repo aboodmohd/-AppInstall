@@ -89,8 +89,9 @@ fi
 grep -q 'FUSE is unavailable' "$work/blocked-after.out"
 ! grep -q 'Traceback' "$work/blocked-after.out"
 echo 'CHANGED_FUSE_STANDALONE_ACTIONABLE_REFUSAL_PASS'
-as_tester "$home" python3 "$repo/appimage_backend.py" "$work/FuseMatrix.AppImage" \
-  "$home/Apps-extracted-2" --extract >/dev/null
+as_tester "$home" env PYTHONPATH="$repo" python3 -P -c \
+  'import appimage_backend, sys; appimage_backend.install(*sys.argv[1:], fallback=True, force=True)' \
+  "$work/FuseMatrix.AppImage" "$home/Apps-extracted-2"
 launch_entry "$(ls "$home"/data/applications/appinstall-*.desktop | grep -v "$(basename "$entry")" | head -1)" "$home" &&
   echo 'EXTRACTED_RUNS_WITHOUT_FUSE'
 chmod 644 /dev/fuse

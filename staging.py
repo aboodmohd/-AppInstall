@@ -9,11 +9,22 @@ Rules:
   (mode & 0o077 == 0 after creation/chmod).
 - Free space must cover the caller's expected bytes **plus** the reserve.
 """
+import json
 import os
 from pathlib import Path
+import re
 
 MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _RAM_TYPES = ('tmpfs', 'ramfs')
+
+# E-F17: /proc/mounts octal-escapes space, tab, newline and backslash as
+# \040, \011, \012 and \134. Decode every escape in one pass (a literal
+# backslash only ever appears encoded, so there is no double-decode hazard).
+_MOUNT_ESCAPE = re.compile(r'\\([0-7]{3})')
+
+
+def _decode_mount_field(field):
+    return _MOUNT_ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), field)
 
 
 def _mounts():
@@ -25,7 +36,7 @@ def _mounts():
     for line in lines:
         fields = line.split()
         if len(fields) >= 3:
-            mounts.append((fields[1].replace('\\040', ' '), fields[2]))
+            mounts.append((_decode_mount_field(fields[1]), fields[2]))
     return mounts
 
 
@@ -160,6 +171,7 @@ def usage_report(data_home=None, state_home=None, cache_home=None):
     areas = {
         'portable-apps': data_home / 'appinstall' / 'portable-apps',
         'containers': data_home / 'appinstall' / 'containers',
+        'package-cache': data_home / 'appinstall' / 'containers' / 'packages',
         'launcher-backups': state_home / 'appinstall' / 'launcher-backups',
         'launch-history': state_home / 'appinstall' / 'launches',
         'staging': state_home / 'appinstall' / 'staging',
@@ -186,6 +198,36 @@ def usage_report(data_home=None, state_home=None, cache_home=None):
                      or child.name.startswith('appinstall-inspect-')):
                 size, count, _ = _tree_usage(child)
                 candidates.append({'path': str(child), 'bytes': size, 'files': count})
+    # E-F6: content-addressed package-cache entries left by passive previews
+    # that were never installed are reclaimable. List the ones no registry
+    # record references (the actual deletion lives in container_backend's
+    # prune_package_cache so the grace window and lock stay in one place).
+    package_cache = areas['package-cache']
+    if package_cache.is_dir() and not package_cache.is_symlink():
+        try:
+            registry = json.loads(
+                (data_home / 'appinstall' / 'containers' / 'registry.json').read_text())
+        except (OSError, ValueError):
+            registry = {}
+        referenced = set()
+        if isinstance(registry, dict):
+            for record in registry.values():
+                if isinstance(record, dict) and isinstance(record.get('sha256'), str):
+                    referenced.add(record['sha256'].lower())
+        try:
+            entries = sorted(package_cache.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.name.split('.', 1)[0].lower() in referenced:
+                continue
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                continue
+            candidates.append({'path': str(entry), 'bytes': size, 'files': 1})
     try:
         free = free_bytes(data_home if data_home.exists() else Path.home())
     except OSError:

@@ -168,12 +168,38 @@ def read_export_file(path):
             return handle.read()
 
 
-def registry():
-    path = data_root()/'launchers.json'
+class CorruptRegistryError(ValueError):
+    """E-F5: the launcher registry exists but cannot be decoded.
+
+    Subclasses ValueError so the existing ``except (OSError, ValueError, ...)``
+    guards around registry reads (e.g. launcher-existence checks) keep their
+    graceful behaviour; the message carries the repair guidance instead of an
+    opaque JSONDecodeError.
+    """
+
+
+def read_registry_records(path):
+    """Read launchers.json into a dict, raising actionable guidance on corruption."""
     try:
-        return json.loads(read_export_file(path))
+        raw = read_export_file(path)
     except FileNotFoundError:
         return {}
+    try:
+        records = json.loads(raw)
+    except (ValueError, UnicodeError) as error:
+        raise CorruptRegistryError(
+            'The AppInstall launcher registry is corrupt and was left untouched. '
+            'Run "appinstall doctor" for repair guidance, or restore launchers.json '
+            'from a backup before continuing. (' + str(error) + ')') from error
+    if not isinstance(records, dict):
+        raise CorruptRegistryError(
+            'The AppInstall launcher registry is not a JSON object and was left '
+            'untouched. Run "appinstall doctor" for repair guidance.')
+    return records
+
+
+def registry():
+    return read_registry_records(data_root()/'launchers.json')
 
 
 def _marked_standalone_entries():
@@ -253,10 +279,7 @@ def update_registry(key, value=None, *, expected_transaction=None):
                      0o600, dir_fd=directory)
     with os.fdopen(fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            records = json.loads(read_export_file(root/'launchers.json'))
-        except FileNotFoundError:
-            records = {}
+        records = read_registry_records(root/'launchers.json')
         if expected_transaction is not None and (
                 not isinstance(records.get(key), dict) or
                 records[key].get('export_attempt') != expected_transaction):

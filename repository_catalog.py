@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -32,6 +33,10 @@ SEARCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _+.-]{1,79}\Z")
 
 class CatalogNotReady(RuntimeError):
     """The user has not prepared this AppInstall-managed package repository."""
+
+
+class RepositoryQueryCancelled(RuntimeError):
+    """An in-flight repository query was aborted by cancellation."""
 
 
 def kind_for(source):
@@ -71,7 +76,22 @@ def ready(kind):
         return False
 
 
-def _run(kind, args, timeout=65):
+_QUERY_POLL_INTERVAL = 0.05
+
+
+def _kill_tree(process):
+    """Kill the new-session query child and every descendant in its group."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _run(kind, args, timeout=65, cancelled=None):
     info = _identity(kind)
     if not ready(kind):
         raise CatalogNotReady(
@@ -80,27 +100,68 @@ def _run(kind, args, timeout=65):
     argv = ["distrobox", "enter", "--name", info["container"],
             "--no-tty", "--", *args]
     try:
-        result = subprocess.run(argv, env=backend.ENV, capture_output=True,
-                                text=True, errors="replace", timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as error:
+        process = subprocess.Popen(argv, env=backend.ENV, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True,
+                                   errors="replace", start_new_session=True)
+    except OSError as error:
         raise RuntimeError("Repository query failed: " + str(error)) from error
-    if result.returncode:
-        raise RuntimeError("Repository query failed: " + (result.stdout + result.stderr)[-2000:])
-    if len(result.stdout) > 4 * 1024 * 1024:
+    # communicate() drains both pipes (a catalog query can exceed the pipe
+    # buffer, so a manual read loop could deadlock) and waits for the child.
+    # It cannot be interrupted mid-call, so a watchdog polls ``cancelled`` and
+    # the deadline and kills the child, which unwinds communicate(). This makes
+    # a query abortable on shutdown / superseding search instead of blocking
+    # uninterruptibly until its timeout (the GUI-F15 / catalog-shutdown fix).
+    stop = threading.Event()
+    outcome = []
+
+    def _watch():
+        deadline = time.monotonic() + timeout
+        while not stop.wait(_QUERY_POLL_INTERVAL):
+            if cancelled is not None and cancelled():
+                outcome.append("cancelled")
+                break
+            if time.monotonic() >= deadline:
+                outcome.append("timeout")
+                break
+        if outcome:
+            # Kill the whole group even when the session leader has already
+            # exited: a background descendant may still hold the output pipe
+            # open, and only a group kill releases it.
+            _kill_tree(process)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        stdout, stderr = process.communicate()
+    finally:
+        stop.set()
+    if outcome and outcome[0] == "cancelled":
+        raise RepositoryQueryCancelled("Repository query cancelled.")
+    if outcome and outcome[0] == "timeout":
+        raise RuntimeError("Repository query failed: the query exceeded its "
+                           + str(timeout) + " second time limit.")
+    if process.returncode:
+        raise RuntimeError("Repository query failed: "
+                           + ((stdout or "") + (stderr or ""))[-2000:])
+    if len(stdout or "") > 4 * 1024 * 1024:
         raise RuntimeError("Repository returned too much metadata.")
-    return result.stdout
+    return stdout
 
 
-def prepare(kind):
-    """Explicitly authorized setup; package index refresh runs in a worker."""
+def prepare(kind, cancelled=None):
+    """Explicitly authorized setup; package index refresh runs in a worker.
+
+    ``cancelled`` (optional predicate) lets a shutdown or superseding request
+    kill the in-flight refresh instead of waiting out the command timeout."""
     info = _identity(kind)
     engine = backend.Engine()
+    extra = {} if cancelled is None else {"cancelled": cancelled}
     try:
-        engine.ensure(info)  # Rootless ownership and repository validation.
+        engine.ensure(info, **extra)  # Rootless ownership and repository validation.
         if kind == "deb":
-            engine.enter(info, ["sudo", "apt-get", "update"])
+            engine.enter(info, ["sudo", "apt-get", "update"], **extra)
         else:
-            engine.enter(info, ["sudo", "dnf", "makecache", "--refresh"])
+            engine.enter(info, ["sudo", "dnf", "makecache", "--refresh"], **extra)
     finally:
         engine.close()
     if not ready(kind):
@@ -197,17 +258,21 @@ def _browse_results(kind, content):
     return sorted(filtered, key=_browse_rank)[:SEARCH_LIMIT]
 
 
-def browse(kind):
+def browse(kind, cancelled=None):
     """Browse real graphical-looking packages without a typed search term.
 
     Does not create containers, install anything, or modify metadata.
     This is a relevance-ranked selection, NOT a claim of popular/download data.
+    ``cancelled`` is an optional zero-argument predicate; when it returns true
+    the in-flight repository query is killed and a RuntimeError is raised so a
+    shutdown or superseding search is not blocked until the query timeout.
     """
     _identity(kind)
     if not ready(kind):
         raise CatalogNotReady("Repository not yet prepared. Select Enable repository.")
     if kind == "deb":
-        output = _run(kind, ["apt-cache", "search", BROWSE_APT_PATTERN], timeout=90)
+        output = _run(kind, ["apt-cache", "search", BROWSE_APT_PATTERN], timeout=90,
+                      cancelled=cancelled)
     else:
         fmt = "--queryformat=%{name}\t%{summary}\t%{version}\t%{arch}\\n"
         query = [
@@ -215,7 +280,9 @@ def browse(kind):
             fmt, "--file=" + BROWSE_DNF_FILE,
         ]
         try:
-            output = _run(kind, query, timeout=120)
+            output = _run(kind, query, timeout=120, cancelled=cancelled)
+        except RepositoryQueryCancelled:
+            raise
         except RuntimeError:
             # Some rpm metadata mirrors do not publish filelists to libdnf5;
             # fall back to real matching package names, never fake app cards.
@@ -228,11 +295,11 @@ def browse(kind):
         output = _run(kind, [
             "dnf", "repoquery", "--available", "--latest-limit=1",
             fmt, *BROWSE_DNF_GLOBS,
-        ], timeout=90)
+        ], timeout=90, cancelled=cancelled)
     return _browse_results(kind, output)
 
 
-def search(kind, query):
+def search(kind, query, cancelled=None):
     _identity(kind)
     if not ready(kind):
         raise CatalogNotReady("Repository not yet prepared. Select Enable repository.")
@@ -242,17 +309,18 @@ def search(kind, query):
     query = query.strip()
     if kind == "deb":
         # APT accepts regexes; escape user input before passing as argv.
-        output = _run(kind, ["apt-cache", "search", "--names-only", re.escape(query)])
+        output = _run(kind, ["apt-cache", "search", "--names-only", re.escape(query)],
+                      cancelled=cancelled)
     else:
         # The glob is a single argv element, never passed through a shell.
         output = _run(kind, [
             "dnf", "repoquery", "--available", "--latest-limit=1",
             "--queryformat=%{name}\t%{summary}\t%{version}\t%{arch}\\n",
-            "*" + query + "*"])
+            "*" + query + "*"], cancelled=cancelled)
     return _rows(kind, output)
 
 
-def package_info(kind, name):
+def package_info(kind, name, cancelled=None):
     """Re-query the exact package from the same repository as the transaction."""
     info = _identity(kind)
     validate_name(name)
@@ -262,7 +330,8 @@ def package_info(kind, name):
     if not allowed:
         raise RuntimeError("Unsupported host architecture.")
     if kind == "deb":
-        text = _run(kind, ["apt-cache", "show", "--no-all-versions", name])
+        text = _run(kind, ["apt-cache", "show", "--no-all-versions", name],
+                    cancelled=cancelled)
         fields, last = {}, None
         for line in text.splitlines():
             if not line.strip() and fields:
@@ -282,7 +351,7 @@ def package_info(kind, name):
     else:
         text = _run(kind, ["dnf", "repoquery", "--available", "--latest-limit=1",
                            "--queryformat=%{name}\t%{version}-%{release}\t%{arch}\t%{summary}\\n",
-                           name])
+                           name], cancelled=cancelled)
         matches = [parts for line in text.splitlines()
                    if len(parts := line.split("\t", 3)) == 4
                    and parts[0] == name and parts[2] in allowed]

@@ -286,5 +286,37 @@ class ApplyTests(RegistryFixture):
         self.assertEqual(engine.registry["rpm:gimp"]["version"], "3.2-1")
 
 
+class PendingUpgradeJournalTests(unittest.TestCase):
+    """U-F4: the in-flight package-upgrade marker round-trips and is cleared."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.env = patch.dict(os.environ, {
+            'XDG_DATA_HOME': str(Path(self.temp.name) / 'data'),
+            'XDG_STATE_HOME': str(Path(self.temp.name) / 'state'),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _plan(self):
+        return upgrades.UpgradePlan(
+            key='deb:gimp', kind='deb', name='gimp', container='debian-apps',
+            image='docker.io/library/debian:13', installed_version='3.0-1',
+            target_version='3.2-1', architecture='amd64', preview='preview',
+            preview_sha256='sha', package_spec='gimp')
+
+    def test_write_read_clear_round_trip(self):
+        self.assertIsNone(upgrades.pending_upgrade())
+        upgrades._write_pending_upgrade(self._plan(), 'deb')
+        pending = upgrades.pending_upgrade()
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending['key'], 'deb:gimp')
+        self.assertEqual(pending['kind'], 'deb')
+        self.assertEqual(pending['target_version'], '3.2-1')
+        upgrades._clear_pending_upgrade()
+        self.assertIsNone(upgrades.pending_upgrade())
+
+
 if __name__ == "__main__":
     unittest.main()

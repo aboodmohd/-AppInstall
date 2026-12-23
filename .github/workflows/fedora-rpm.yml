@@ -36,7 +36,8 @@ jobs:
           from unittest.mock import patch
           import repository_catalog as catalog
 
-          def host_dnf(kind, args, timeout=120):
+          def host_dnf(kind, args, timeout=120, cancelled=None):
+              assert cancelled is None
               assert kind == "rpm" and args[0] == "dnf"
               process = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
               if process.returncode:
@@ -149,7 +150,7 @@ jobs:
           }))
           PY
           runuser -u appinstall-ci -- env \
-            APPINSTALL_TEST_OS_RELEASE=/etc/os-release \
+            APPINSTALL_TEST_HOOKS=1 APPINSTALL_TEST_OS_RELEASE=/etc/os-release \
             APPINSTALL_TEST_RELEASES_JSON=/tmp/signed-release/fedora-release-fixture.json \
             bash /tmp/signed-release/install-trust-test.sh --yes --no-defaults --no-optional
           version="$(sed -n 's/^pkgver=//p' PKGBUILD)"

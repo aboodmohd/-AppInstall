@@ -26,6 +26,8 @@ jobs:
             kind: fedora
     container:
       image: ${{ matrix.image }}
+      # Reap orphaned grandchildren after process-group cancellation.
+      options: --init
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -35,12 +37,12 @@ jobs:
         if: matrix.kind == 'arch'
         run: |
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm python pyside6 squashfs-tools libarchive xdg-utils
+          pacman -S --needed --noconfirm python python-coverage pyside6 squashfs-tools libarchive xdg-utils
 
       - name: Install Fedora dependencies
         if: matrix.kind == 'fedora'
         run: |
-          dnf -y install python3 python3-pyside6 squashfs-tools bsdtar xdg-utils
+          dnf -y install python3 python3-coverage python3-pyside6 squashfs-tools bsdtar xdg-utils
 
       - name: Validate shell and run source tests
         run: |

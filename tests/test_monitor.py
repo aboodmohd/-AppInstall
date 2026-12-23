@@ -361,6 +361,25 @@ class MonitorTests(unittest.TestCase):
         self.environment=patch.dict(os.environ,{'XDG_DATA_HOME':str(self.root/'data'),'XDG_STATE_HOME':str(self.root/'state')})
         self.environment.start()
     def tearDown(self):self.environment.stop();self.temp.cleanup()
+
+    def test_corrupt_registry_raises_actionable_guidance(self):
+        # E-F5: a corrupt launchers.json yields clear repair guidance instead
+        # of an opaque JSONDecodeError, and the file is left untouched.
+        root = m.data_root()
+        root.mkdir(parents=True, exist_ok=True)
+        corrupt = root/'launchers.json'
+        corrupt.write_text('{not json')
+        with self.assertRaises(m.CorruptRegistryError) as caught:
+            m.registry()
+        self.assertIn('doctor', str(caught.exception))
+        self.assertEqual(corrupt.read_text(), '{not json')
+        with self.assertRaises(m.CorruptRegistryError):
+            m.update_registry('test:key', {'key': 'test:key'})
+        corrupt.write_text('[1,2,3]')
+        with self.assertRaises(m.CorruptRegistryError):
+            m.registry()
+        corrupt.unlink()
+        self.assertEqual(m.registry(), {})
     def fake_flatpak(self):
         """Flatpak is absent in CI; make Exec validation hermetic."""
         return patch.object(m.shutil, 'which', return_value='/usr/bin/flatpak')

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -173,6 +174,60 @@ class InstallerTests(unittest.TestCase):
                 spec.loader.exec_module(module)
             except Exception as e:
                 self.fail(f'Failed to import {modname}: {e}')
+
+
+class IntegrationSubprocessCoverageTests(unittest.TestCase):
+    """Recheck 6: integration.py reports 0% in the main coverage run because the
+    suite invokes it as a subprocess, which coverage does not trace by default.
+    This proves subprocess coverage IS collectable for it (COVERAGE_PROCESS_START
+    + a sitecustomize hook) and that integration.py is genuinely traced.
+    """
+
+    def test_integration_subprocess_coverage_is_collected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / 'home'
+            home.mkdir()
+            hookdir = tmp / 'hook'
+            hookdir.mkdir()
+            (hookdir / 'sitecustomize.py').write_text(
+                'import coverage\ncoverage.process_startup()\n')
+            rcfile = tmp / '.coveragerc'
+            rcfile.write_text(f'[run]\nparallel = true\nsource = {ROOT}\n')
+            data_file = tmp / '.coverage-sub'
+            bin_stubs = tmp / 'bin'
+            bin_stubs.mkdir()
+            for tool in ('kdialog', 'zenity', 'notify-send'):
+                stub = bin_stubs / tool
+                stub.write_text('#!/bin/sh\nexit 1\n')
+                stub.chmod(0o755)
+            env = dict(os.environ,
+                       HOME=str(home),
+                       XDG_DATA_HOME=str(home / 'data'),
+                       XDG_STATE_HOME=str(home / 'state'),
+                       XDG_CONFIG_HOME=str(home / 'config'),
+                       PATH=str(bin_stubs) + os.pathsep + os.environ['PATH'],
+                       PYTHONPATH=str(hookdir),
+                       COVERAGE_PROCESS_START=str(rcfile),
+                       COVERAGE_FILE=str(data_file))
+            run = subprocess.run([sys.executable, str(ROOT / 'integration.py')],
+                                 env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            produced = sorted(tmp.glob('.coverage-sub.*'))
+            self.assertTrue(produced, 'subprocess coverage data was not produced')
+            cov_env = dict(env, COVERAGE_FILE=str(data_file))
+            combine = subprocess.run(
+                [sys.executable, '-m', 'coverage', 'combine', '--rcfile', str(rcfile),
+                 *[str(p) for p in produced]],
+                env=cov_env, capture_output=True, text=True)
+            self.assertEqual(combine.returncode, 0, combine.stderr)
+            report = subprocess.run(
+                [sys.executable, '-m', 'coverage', 'report', '--rcfile', str(rcfile),
+                 '--include=integration.py'],
+                env=cov_env, capture_output=True, text=True)
+            self.assertEqual(report.returncode, 0, report.stderr)
+            self.assertIn('integration.py', report.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,12 +14,15 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import uuid
 from urllib.parse import urlparse
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -72,72 +75,252 @@ def registry_record(key):
     return record if isinstance(record, dict) else None
 
 
+def referenced_package_digests(registry=None):
+    """Lower-cased sha256 digests referenced by any container registry record."""
+    if registry is None:
+        try:
+            registry = json.loads((state_dir()/'registry.json').read_text())
+        except (OSError, ValueError):
+            registry = {}
+    digests = set()
+    if isinstance(registry, dict):
+        for record in registry.values():
+            if isinstance(record, dict) and isinstance(record.get('sha256'), str):
+                digests.add(record['sha256'].lower())
+    return digests
+
+
+def prune_package_cache(grace_seconds=86400, now=None, registry=None):
+    """E-F6: bound the content-addressed package cache.
+
+    Passive previews stage a cache entry (``packages/<sha256>.<kind>``) that is
+    never installed; without pruning this grows without bound. Remove entries
+    that no registry record references and that are older than the grace
+    window. Referenced entries are always kept, and nothing is deleted inside
+    the grace window. Returns the removed file names.
+    """
+    packages = state_dir()/'packages'
+    if not packages.is_dir() or packages.is_symlink():
+        return []
+    referenced = referenced_package_digests(registry)
+    now = time.time() if now is None else now
+    removed = []
+    for entry in sorted(packages.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        stem = entry.name.split('.', 1)[0].lower()
+        if stem in referenced:
+            continue
+        try:
+            if now - entry.stat().st_mtime < grace_seconds:
+                continue
+            entry.unlink()
+            removed.append(entry.name)
+        except OSError:
+            continue
+    return removed
+
+
+# Bounded lifetime for streamed (PROGRESS) container commands. The non-stream
+# path already relies on subprocess.run's timeout; the streaming path below
+# enforces the same wall-clock bound so a silent child cannot hang the GUI.
+PROGRESS_TIMEOUT = 600
+
+
+def _terminate(process):
+    """Best-effort kill + reap + pipe close; never raises."""
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        pass
+    try:
+        process.stdout.close()
+    except OSError:
+        pass
+
+
+_CANCEL_POLL = 0.05
+
+
+def _kill_tree(process):
+    """Kill the new-session child and all descendants that share its group."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _run_cancellable(args, kwargs, cancelled):
+    """Run a command to completion but kill it if ``cancelled()`` turns true or
+    the timeout elapses. Used for the background repository-index refresh so a
+    shutdown or superseding search is not blocked until the command's own
+    timeout (the catalog-shutdown fix). The child starts a new session so a
+    watchdog kill terminates its whole process group (distrobox/podman/apt/dnf
+    descendants cannot hold the output pipes open). ``communicate`` drains the
+    pipes, so a chatty child cannot deadlock. Only used when a caller supplies
+    ``cancelled``; every other ``command`` caller keeps the plain
+    ``subprocess.run`` path."""
+    kwargs = dict(kwargs)
+    timeout = kwargs.pop('timeout', 120)
+    process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               start_new_session=True, **kwargs)
+    stop = threading.Event()
+    outcome = []
+
+    def _watch():
+        deadline = time.monotonic() + timeout
+        while not stop.wait(_CANCEL_POLL):
+            if cancelled():
+                outcome.append('cancelled')
+                break
+            if time.monotonic() >= deadline:
+                outcome.append('timeout')
+                break
+        if outcome:
+            # Kill the whole group even when the session leader has already
+            # exited: a background descendant may still hold the output pipe
+            # open, and only a group kill releases it.
+            _kill_tree(process)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        content = process.communicate()[0] or b''
+    finally:
+        stop.set()
+    if outcome and outcome[0] == 'cancelled':
+        raise RuntimeError('Container command cancelled.')
+    if outcome and outcome[0] == 'timeout':
+        raise subprocess.TimeoutExpired(args, timeout)
+    return process.returncode, content
+
+
 def command(args, **kwargs):
     reporter = PROGRESS.get()
+    cancelled = kwargs.pop('cancelled', None)
     if reporter and 'input' not in kwargs:
+        timeout = kwargs.pop('timeout', PROGRESS_TIMEOUT)
         process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
         chunks = []
-        for line in iter(process.stdout.readline,b''):
-            chunks.append(line); reporter(line.decode(errors='replace').rstrip())
-        process.stdout.close()
-        status = process.wait(); content = b''.join(chunks)
+        # E-F2 / recheck: a streaming read blocks inside readline, so a
+        # between-line deadline check cannot catch a child that produces no
+        # output and hangs (or one that chatters past the limit). A watchdog
+        # kills the child at the deadline; readline then sees EOF and the loop
+        # unwinds into the timeout error, with full child/pipe cleanup either
+        # way.
+        timed_out = []
+
+        def _fire():
+            timed_out.append(True)
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(timeout, _fire)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            for line in iter(process.stdout.readline, b''):
+                chunks.append(line); reporter(line.decode(errors='replace').rstrip())
+            process.stdout.close()
+            if timed_out:
+                raise RuntimeError('Container command exceeded its time limit.')
+            status = process.wait(timeout=5)
+            content = b''.join(chunks)
+        except BaseException:
+            # Reporter or I/O failure (or timeout): never orphan the child,
+            # its stdout pipe, or a zombie. E-F2 cleanup guarantee.
+            watchdog.cancel()
+            _terminate(process)
+            raise
+        else:
+            watchdog.cancel()
     else:
         kwargs.setdefault('timeout', 120)
-        result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
-        status,content = result.returncode,result.stdout
+        if cancelled is not None:
+            status, content = _run_cancellable(args, kwargs, cancelled)
+        else:
+            result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+            status, content = result.returncode, result.stdout
     if status:
         raise RuntimeError(content.decode(errors='replace')[-12000:])
     return content
 
 
 def archive(data, option, member=None):
-    # Member names come from untrusted packages: a leading-dash name would
-    # be parsed by bsdtar as an option (e.g. --use-compress-program=...
-    # executes a command during passive inspection). Reject those and
-    # terminate option parsing with -- regardless.
+    # ``data`` is either raw bytes (piped to bsdtar via stdin) or a path to an
+    # on-disk archive (E-F7: the streamed payload temp file, listed/extracted
+    # directly so it is never buffered into RAM). Member names come from
+    # untrusted packages: a leading-dash name would be parsed by bsdtar as an
+    # option (e.g. --use-compress-program=... executes a command during passive
+    # inspection). Reject those and terminate option parsing with -- regardless.
     if member is not None and member.startswith('-'):
         raise ValueError(f'Unsafe archive member name: {member!r}')
-    args = ['bsdtar', option, '-'] + (['--', member] if member else [])
+    file_mode = isinstance(data, (str, Path))
+    target = str(data) if file_mode else '-'
+    args = ['bsdtar', option, target] + (['--', member] if member else [])
     if option == '-tf':
         # Stream the listing with a hard entry cap instead of buffering an
-        # attacker-sized listing in RAM.
-        process = subprocess.Popen(args, env=ENV, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # attacker-sized listing in RAM. E-F14: the child, both pipes and the
+        # zombie are cleaned up on every exit path (success, cap breach, or a
+        # bsdtar/I/O failure), not just the cap-breach branch.
+        process = subprocess.Popen(
+            args, env=ENV,
+            stdin=subprocess.DEVNULL if file_mode else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
-            process.stdin.write(data)
-            process.stdin.close()
-        except BrokenPipeError:
-            pass
-        lines = []
-        for line in process.stdout:
-            lines.append(line)
-            if len(lines) > 100000:
-                process.kill()
-                process.wait()
-                raise ValueError('Archive listing exceeds 100000 entries')
-        status = process.wait()
-        if status:
-            raise RuntimeError(b''.join(lines).decode(errors='replace')[-12000:])
-        return b''.join(lines)
+            if not file_mode:
+                try:
+                    process.stdin.write(data)
+                except BrokenPipeError:
+                    pass
+                # Signal EOF to bsdtar; without closing stdin it waits for more
+                # input while we wait for its listing, deadlocking the pipe.
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+            lines = []
+            for line in process.stdout:
+                lines.append(line)
+                if len(lines) > 100000:
+                    raise ValueError('Archive listing exceeds 100000 entries')
+            status = process.wait()
+            if status:
+                raise RuntimeError(b''.join(lines).decode(errors='replace')[-12000:])
+            return b''.join(lines)
+        finally:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+    if file_mode:
+        return command(args)
     return command(args, input=data)
-
-
-def deb_members(data):
-    if not data.startswith(b'!<arch>\n'):
-        raise ValueError('Invalid DEB archive')
-    offset, members = 8, {}
-    while offset < len(data):
-        header = data[offset:offset+60]
-        if len(header) != 60 or header[58:] != b'`\n':
-            raise ValueError('Corrupt DEB member')
-        size = int(header[48:58])
-        name = header[:16].decode().strip().rstrip('/')
-        offset += 60
-        if size < 0 or offset+size > len(data):
-            raise ValueError('Truncated DEB member')
-        members[name] = data[offset:offset+size]
-        offset += size + size % 2
-    return members
 
 
 def rpm_header(data, offset):
@@ -159,57 +342,310 @@ def rpm_header(data, offset):
     return tags, end
 
 
+# E-F7: package inspection loads the file into memory; cap it so a hostile or
+# accidentally huge package cannot exhaust RAM. A clean refusal beats an OOM.
+MAX_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _read_package(path, limit):
+    size = path.stat().st_size
+    if size > limit:
+        raise ValueError('Package is too large to inspect safely (' + str(size) +
+                         ' bytes; limit ' + str(limit) + ').')
+    with path.open('rb') as stream:
+        data = stream.read()
+    if len(data) > limit:
+        raise ValueError('Package grew beyond the inspectable size limit while reading.')
+    return data
+
+
+# E-F7: genuine streaming inspection. The whole package is never held in RAM;
+# only bounded metadata (the DEB control member / the RPM header region) and a
+# 1 MiB chunk buffer live in memory. The (large) payload is streamed to a
+# temporary file on disk and listed/extracted through bsdtar from there.
+
+_STREAM_CHUNK = 1024 * 1024
+_MAX_CONTROL_BYTES = 16 * 1024 * 1024  # a control.tar member is never huge
+
+
+def _stream_deb(path, limit):
+    """Walk a .deb ar archive incrementally.
+
+    Buffers only the (small) control.tar.* member; streams data.tar.* to a
+    temporary file; hashes every byte exactly once. Returns
+    ``(sha256, size, debian_binary, control_bytes, payload_path)``. On success
+    the caller owns ``payload_path`` and must unlink it; on any failure this
+    function unlinks its own temp file before re-raising, so a malformed package
+    never leaves one behind.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    control = bytearray()
+    debian_binary = b''
+    payload_path = None
+    payload_stream = None
+    saw_payload = False
+    success = False
+
+    def feed(chunk):
+        nonlocal size
+        if not chunk:
+            return
+        size += len(chunk)
+        if size > limit:
+            raise ValueError('Package is too large to inspect safely '
+                             '(exceeds ' + str(limit) + ' bytes).')
+        digest.update(chunk)
+
+    def read_exactly(stream, count):
+        buf = bytearray()
+        while len(buf) < count:
+            chunk = stream.read(min(_STREAM_CHUNK, count - len(buf)))
+            if not chunk:
+                raise ValueError('Truncated DEB member')
+            buf.extend(chunk)
+        return bytes(buf)
+
+    try:
+        with path.open('rb') as stream:
+            magic = stream.read(8)
+            if magic != b'!<arch>\n':
+                raise ValueError('Invalid DEB archive')
+            feed(magic)
+            while True:
+                header = stream.read(60)
+                if not header:
+                    break  # clean end of archive
+                feed(header)
+                if len(header) < 60 or header[58:] != b'`\n':
+                    raise ValueError('Corrupt DEB member')
+                member_size = int(header[48:58])
+                name = header[:16].decode().strip().rstrip('/')
+                if member_size < 0:
+                    raise ValueError('Invalid DEB member size')
+                if name.startswith('control.tar'):
+                    if member_size > _MAX_CONTROL_BYTES:
+                        raise ValueError('DEB control member is implausibly large')
+                    body = read_exactly(stream, member_size)
+                    feed(body)
+                    control.extend(body)
+                elif name.startswith('data.tar'):
+                    if saw_payload:
+                        raise ValueError('Duplicate DEB payload member')
+                    saw_payload = True
+                    payload_stream = tempfile.NamedTemporaryFile(
+                        prefix='.appinstall-deb-payload-', delete=False)
+                    payload_path = payload_stream.name
+                    remaining = member_size
+                    while remaining > 0:
+                        chunk = stream.read(min(_STREAM_CHUNK, remaining))
+                        if not chunk:
+                            raise ValueError('Truncated DEB payload member')
+                        payload_stream.write(chunk)
+                        feed(chunk)
+                        remaining -= len(chunk)
+                    payload_stream.flush()
+                elif name == 'debian-binary':
+                    debian_binary = read_exactly(stream, member_size)
+                    feed(debian_binary)
+                else:
+                    remaining = member_size
+                    while remaining > 0:
+                        chunk = stream.read(min(_STREAM_CHUNK, remaining))
+                        if not chunk:
+                            raise ValueError('Truncated DEB member')
+                        feed(chunk)
+                        remaining -= len(chunk)
+                if member_size % 2:
+                    feed(stream.read(1))
+        # Post-stream validation lives inside the protected region so a bad
+        # version / missing control / missing payload unlinks any payload that
+        # was already streamed instead of leaking it.
+        if debian_binary != b'2.0\n':
+            raise ValueError('Unsupported DEB version')
+        if not control:
+            raise ValueError('DEB has no control archive')
+        if payload_path is None:
+            raise ValueError('DEB has no payload archive')
+        success = True
+    finally:
+        if payload_stream is not None:
+            try:
+                payload_stream.close()
+            except OSError:
+                pass
+        if not success and payload_path is not None:
+            # A malformed package must never leave the streamed payload behind.
+            try:
+                os.unlink(payload_path)
+            except OSError:
+                pass
+    return digest.hexdigest(), size, debian_binary, bytes(control), payload_path
+
+
+def _stream_rpm(path, limit):
+    """Read the RPM lead + header region (bounded) and stream the payload to a
+    temporary file. Returns ``(sha256, size, tags, payload_path)``; on success
+    the caller owns ``payload_path`` and must unlink it, and on any failure this
+    function unlinks its own temp file before re-raising.
+    """
+    digest = hashlib.sha256()
+    size = 0
+    payload_path = None
+    payload_stream = None
+    success = False
+    try:
+        with path.open('rb') as stream:
+            lead = stream.read(96)
+            if len(lead) < 96 or lead[:4] != b'\xed\xab\xee\xdb':
+                raise ValueError('Invalid RPM magic')
+            digest.update(lead)
+            size += len(lead)
+            # Parse the signature + main headers from a bounded prefix read.
+            head = stream.read(4 * 1024 * 1024)  # headers are small; hard cap
+            digest.update(head)
+            size += len(head)
+            prefix = lead + head
+            try:
+                # The signature header sits at 96; the main header follows at
+                # the next 8-byte boundary. The payload begins at the END of
+                # the main header — rpm_header returns each header's end.
+                _, signature_end = rpm_header(prefix, 96)
+                main_start = (signature_end + 7) // 8 * 8
+                tags, payload_offset = rpm_header(prefix, main_start)
+            except (ValueError, struct.error) as error:
+                raise ValueError('Invalid RPM header: ' + str(error)) from error
+            if payload_offset < 96:
+                raise ValueError('Invalid RPM payload offset')
+            # ``head`` holds file offsets [96, 96+len(head)); the payload starts
+            # at file offset payload_offset. Write the payload bytes already
+            # buffered in head to the temp file, then continue streaming from
+            # 96+len(head) so every byte is hashed and written exactly once.
+            payload_stream = tempfile.NamedTemporaryFile(
+                prefix='.appinstall-rpm-payload-', delete=False)
+            payload_path = payload_stream.name
+            tail_in_head = head[payload_offset - 96:]
+            if tail_in_head:
+                payload_stream.write(tail_in_head)
+            stream.seek(96 + len(head))
+            while True:
+                chunk = stream.read(_STREAM_CHUNK)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError('Package is too large to inspect safely '
+                                     '(exceeds ' + str(limit) + ' bytes).')
+                digest.update(chunk)
+                payload_stream.write(chunk)
+            payload_stream.flush()
+        success = True
+    finally:
+        if payload_stream is not None:
+            try:
+                payload_stream.close()
+            except OSError:
+                pass
+        if not success and payload_path is not None:
+            # A malformed package must never leave the streamed payload behind.
+            try:
+                os.unlink(payload_path)
+            except OSError:
+                pass
+    if payload_path is None:
+        raise ValueError('RPM payload is missing')
+    return digest.hexdigest(), size, tags, payload_path
+
+
 def inspect_package(file):
     path = Path(file).resolve(strict=True)
     kind = path.suffix.lower().lstrip('.')
     if kind not in SPECS:
         raise ValueError('Expected a .deb or .rpm file')
     require_backend_tools('bsdtar')
-    data = path.read_bytes()
-    if kind == 'deb':
-        members = deb_members(data)
-        if members.get('debian-binary') != b'2.0\n':
-            raise ValueError('Unsupported DEB version')
-        control = next((v for k,v in members.items() if k.startswith('control.tar')), None)
-        payload = next((v for k,v in members.items() if k.startswith('data.tar')), None)
-        if control is None or payload is None:
-            raise ValueError('DEB has no control or payload archive')
-        names = archive(control, '-tf').decode().splitlines()
-        member = next((n for n in names if n.lstrip('./') == 'control'), None)
-        if not member:
-            raise ValueError('Missing DEB control metadata')
-        fields = {}
-        last = None
-        for line in archive(control, '-xOf', member).decode().splitlines():
-            if line.startswith(' ') and last:
-                fields[last] += '\n'+line[1:]
-            elif ':' in line:
-                last,value = line.split(':',1); fields[last] = value.strip()
-        name, version, arch = (fields.get(k,'') for k in ('Package','Version','Architecture'))
-        description = fields.get('Description','')
-        dependencies = fields.get('Pre-Depends','')+' '+fields.get('Depends','')
-        maintainer = fields.get('Maintainer','')
-        files = archive(payload, '-tf').decode().splitlines()
-    else:
-        if data[:4] != b'\xed\xab\xee\xdb':
-            raise ValueError('Invalid RPM magic')
-        _, end = rpm_header(data,96)
-        tags, _ = rpm_header(data, (end+7)//8*8)
-        get = lambda tag: tags.get(tag,[''])[0]
-        name, version, arch = get(1000), get(1001)+'-'+get(1002), get(1022)
-        description = get(1004)+'\n'+get(1005)
-        dependencies = ', '.join(tags.get(1049,[]))
-        maintainer = get(1015)
-        files = archive(data,'-tf').decode().splitlines()
-        payload = data
+    # E-F7: reject an oversized package up front (before any format parsing) so
+    # a huge file is refused with a clear message regardless of its magic, then
+    # stream it; never load it whole into RAM.
+    pre_size = path.stat().st_size
+    if pre_size > MAX_PACKAGE_BYTES:
+        raise ValueError('Package is too large to inspect safely (' + str(pre_size) +
+                         ' bytes; limit ' + str(MAX_PACKAGE_BYTES) + ').')
+    # The payload temp file is owned here from the moment a stream function
+    # returns it. The whole post-stream section (member listing, metadata
+    # extraction, _inspect_finish) is wrapped so the file is unlinked on EVERY
+    # exit path — a bsdtar failure, the member-count cap, a metadata error or a
+    # staging error must not leak it. The stream functions unlink their own file
+    # if they raise before returning, so payload_path stays None there and there
+    # is no double-unlink.
+    payload_path = None
+    try:
+        if kind == 'deb':
+            sha256, data_size, _debian, control, payload_path = _stream_deb(
+                path, MAX_PACKAGE_BYTES)
+            names = archive(control, '-tf').decode().splitlines()
+            member = next((n for n in names if n.lstrip('./') == 'control'), None)
+            if not member:
+                raise ValueError('Missing DEB control metadata')
+            fields = {}
+            last = None
+            for line in archive(control, '-xOf', member).decode().splitlines():
+                if line.startswith(' ') and last:
+                    fields[last] += '\n'+line[1:]
+                elif ':' in line:
+                    last,value = line.split(':',1); fields[last] = value.strip()
+            name, version, arch = (fields.get(k,'') for k in ('Package','Version','Architecture'))
+            description = fields.get('Description','')
+            dependencies = fields.get('Pre-Depends','')+' '+fields.get('Depends','')
+            maintainer = fields.get('Maintainer','')
+            files = archive(payload_path, '-tf').decode().splitlines()
+            payload_source = payload_path
+        else:
+            sha256, data_size, tags, payload_path = _stream_rpm(path, MAX_PACKAGE_BYTES)
+            get = lambda tag: tags.get(tag,[''])[0]
+            name, version, arch = get(1000), get(1001)+'-'+get(1002), get(1022)
+            description = get(1004)+'\n'+get(1005)
+            dependencies = ', '.join(tags.get(1049,[]))
+            maintainer = get(1015)
+            files = archive(payload_path, '-tf').decode().splitlines()
+            payload_source = payload_path
+        return _inspect_finish(path, kind, name, version, arch, description,
+                               dependencies, maintainer, files, payload_source,
+                               sha256, data_size)
+    finally:
+        if payload_path is not None:
+            try:
+                os.unlink(payload_path)
+            except OSError:
+                pass
+
+
+def _inspect_finish(path, kind, name, version, arch, description, dependencies,
+                    maintainer, files, payload_source, sha256, data_size):
+    """Shared tail of inspect_package once metadata + file list are known.
+
+    E-F7: ``payload_source`` is the on-disk temp file holding the streamed
+    payload (member reads go through bsdtar from there, never from RAM);
+    ``sha256``/``data_size`` were produced by the incremental streaming pass.
+    Staging copies the SOURCE FILE to the cache (bounded memory) and verifies
+    the copy by re-hashing.
+    """
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9+_.-]*',name) or not version or not arch:
         raise ValueError('Missing or invalid package metadata')
     host = platform.machine()
     allowed = {'x86_64': {'amd64','x86_64'}, 'aarch64': {'arm64','aarch64'}}.get(host,set()) | {'all','noarch'}
     if arch not in allowed:
         raise ValueError('Unsupported package architecture: '+arch)
-    blocked = ('/lib/modules/', '/boot/', '/systemd/system/', '/init.d/', '/udev/rules.d/')
-    if any(any(part in '/'+file.lstrip('./') for part in blocked) for file in files):
+    # E-F17: match by path-component prefix, not substring (a substring match
+    # false-positived on legitimate paths that merely contain the blocked text,
+    # e.g. /usr/share/boot/... contains "/boot/"). The usr-merge variants are
+    # listed explicitly so system services/modules under /usr/lib are still
+    # caught. Every entry ends with "/", so startswith() means "under that dir".
+    blocked = ('/lib/modules/', '/usr/lib/modules/', '/boot/',
+               '/systemd/system/', '/usr/lib/systemd/system/',
+               '/init.d/', '/etc/init.d/', '/usr/lib/init.d/',
+               '/udev/rules.d/', '/usr/lib/udev/rules.d/', '/etc/udev/rules.d/')
+    if any(('/'+file.lstrip('./')).startswith(part)
+           for file in files for part in blocked):
         raise ValueError('System packages, kernel modules, drivers and services are unsupported.')
     application_name = name
     icon_name = ""
@@ -217,7 +653,7 @@ def inspect_package(file):
     if desktopfiles:
         try:
             preview = configparser.ConfigParser(interpolation=None,strict=False)
-            preview.read_string(archive(payload,'-xOf',desktopfiles[0]).decode())
+            preview.read_string(archive(payload_source,'-xOf',desktopfiles[0]).decode())
             application_name = preview['Desktop Entry'].get('Name',name)
             icon_name = preview['Desktop Entry'].get('Icon','')
         except (configparser.Error,KeyError,UnicodeError):
@@ -225,24 +661,25 @@ def inspect_package(file):
     container,image = SPECS[kind]
     info = dict(file=str(path),kind=kind,name=name,version=version,architecture=arch,
                 description=description,dependencies=dependencies.strip(),maintainer=maintainer,
-                application_name=application_name,container=container,image=image,sha256=hashlib.sha256(data).hexdigest())
+                application_name=application_name,container=container,image=image,sha256=sha256)
     icons = [f for f in files if re.search(r'/(?:icons|pixmaps)/.*\.(?:png|svg|xpm)$','/'+f)]
     packages = state_dir()/'packages'; packages.mkdir(parents=True,exist_ok=True)
-    staged = packages/(info['sha256']+'.'+kind)
+    staged = packages/(sha256+'.'+kind)
     # Existence alone is not proof: a killed earlier write can leave a
     # partial file, and a same-user planter can pre-place foreign bytes
     # under the computable sha256 name. Reuse only after re-hashing the
     # existing file against the inspected digest; otherwise publish
-    # atomically (temp + fsync + replace + dir sync).
+    # atomically (temp + fsync + replace + dir sync). E-F7 stages by copying
+    # the source FILE (bounded memory), then re-hashes the copy.
     def _staged_valid():
         try:
-            if staged.is_symlink() or not staged.is_file() or staged.stat().st_size != len(data):
+            if staged.is_symlink() or not staged.is_file() or staged.stat().st_size != data_size:
                 return False
             digest = hashlib.sha256()
             with open(staged, 'rb') as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                for chunk in iter(lambda: handle.read(_STREAM_CHUNK), b''):
                     digest.update(chunk)
-            return digest.hexdigest() == info['sha256']
+            return digest.hexdigest() == sha256
         except OSError:
             return False
     if not _staged_valid():
@@ -250,8 +687,18 @@ def inspect_package(file):
         fd, tmpname = _tf.mkstemp(prefix='.stage-', dir=str(packages))
         try:
             with os.fdopen(fd, 'wb') as handle:
-                handle.write(data)
+                with path.open('rb') as source:
+                    for chunk in iter(lambda: source.read(_STREAM_CHUNK), b''):
+                        handle.write(chunk)
                 handle.flush(); os.fsync(handle.fileno())
+            # Verify the streamed copy matches the inspected digest before
+            # publishing it under the content-addressed name.
+            digest = hashlib.sha256()
+            with open(tmpname, 'rb') as handle:
+                for chunk in iter(lambda: handle.read(_STREAM_CHUNK), b''):
+                    digest.update(chunk)
+            if digest.hexdigest() != sha256:
+                raise ValueError('Staged package copy does not match the inspected digest.')
             os.replace(tmpname, staged)
             dir_fd = os.open(str(packages), os.O_RDONLY)
             try: os.fsync(dir_fd)
@@ -265,8 +712,8 @@ def inspect_package(file):
     info['icon_name'] = icon_name
     if icons:
         cache = state_dir()/'previews'; cache.mkdir(parents=True,exist_ok=True)
-        icon = cache/(info['sha256']+Path(icons[0]).suffix)
-        imagebytes = archive(payload,'-xOf',icons[0])
+        icon = cache/(sha256+Path(icons[0]).suffix)
+        imagebytes = archive(payload_source,'-xOf',icons[0])
         import catalog_artwork
         if len(imagebytes) < 8*1024*1024 and catalog_artwork.valid_icon_bytes(imagebytes):
             if icon.is_symlink():
@@ -328,8 +775,18 @@ class ExportConflict(RuntimeError):
         self.transaction = transaction
 
 
+class ContainerBusyError(BlockingIOError):
+    """Raised when another AppInstall container operation holds the lock.
+
+    GUI-F4: callers (health checks, status reads) must surface this as a clear
+    "busy" state instead of an opaque BlockingIOError traceback. It subclasses
+    BlockingIOError so existing ``except BlockingIOError`` busy handlers
+    (launch_monitor, integration) keep working unchanged.
+    """
+
+
 class Engine:
-    def __init__(self):
+    def __init__(self, repair_interrupted=True):
         if os.geteuid() == 0:
             raise RuntimeError('Run AppInstall as your normal user; containers must be rootless.')
         from launch_monitor import export_directory, read_export_file
@@ -340,7 +797,12 @@ class Engine:
                               0o600, dir_fd=directory)
         self.lock = os.fdopen(lock_fd, 'w')
         try:
-            fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(self.lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ContainerBusyError(
+                    'Another AppInstall container operation is active. Close it and '
+                    'retry; no registry state was changed.') from error
             try:
                 self.registry = json.loads(read_export_file(self.file))
             except FileNotFoundError:
@@ -352,12 +814,19 @@ class Engine:
         except BaseException:
             self.close()
             raise
-        for record in self.registry.values():
-            if not isinstance(record, dict):
-                continue
-            if record.get('status') in ('installing','removing','updating'):
-                record['status']='needs-repair'
-        self.save()
+        # GUI-F4: rewriting interrupted statuses is a mutating repair step. It
+        # runs only for callers that intend to mutate; read-only opens (health,
+        # status reads) pass repair_interrupted=False and never touch the disk.
+        if repair_interrupted:
+            changed = False
+            for record in self.registry.values():
+                if not isinstance(record, dict):
+                    continue
+                if record.get('status') in ('installing','removing','updating'):
+                    record['status']='needs-repair'
+                    changed = True
+            if changed:
+                self.save()
 
     def close(self):
         self.lock.close()
@@ -366,12 +835,16 @@ class Engine:
         from launch_monitor import atomic_json
         atomic_json(self.file, self.registry)
 
-    def enter(self, info, args):
-        return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args])
+    def enter(self, info, args, cancelled=None):
+        extra = {} if cancelled is None else {'cancelled': cancelled}
+        return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args],
+                       **extra)
 
-    def ensure(self, info):
+    def ensure(self, info, cancelled=None):
         require_backend_tools('podman', 'distrobox', 'bsdtar')
-        if command(['podman','info','--format','{{.Host.Security.Rootless}}']).strip() != b'true':
+        extra = {} if cancelled is None else {'cancelled': cancelled}
+        if command(['podman','info','--format','{{.Host.Security.Rootless}}'],
+                   **extra).strip() != b'true':
             raise RuntimeError('Podman must run rootless.')
         found = subprocess.run(['podman','container','exists',info['container']],env=ENV).returncode
         ownership = self.root/(info['container']+'.json')
@@ -384,18 +857,31 @@ class Engine:
             packages = self.root/'packages'; packages.mkdir(exist_ok=True)
             command(['distrobox','create','--yes','--no-entry','--name',info['container'],
                      '--image',info['image'],'--home',str(home),
-                     '--volume',str(packages)+':'+str(packages)+':ro'])
+                     '--volume',str(packages)+':'+str(packages)+':ro'], **extra)
             ownership.write_text(json.dumps(dict(image=info['image'])))
         # Initialize Distrobox without a host root prompt.
-        self.enter(info,['true'])
+        self.enter(info,['true'], cancelled=cancelled)
         if info['kind'] == 'deb' and info.get('install_method') == 'repository':
-            paths = self.enter(info, ['find', '/etc/apt', '-maxdepth', '2', '-type', 'f']).decode().splitlines()
+            paths = self.enter(info, ['find', '/etc/apt', '-maxdepth', '2', '-type', 'f'],
+                               cancelled=cancelled).decode().splitlines()
             for path in paths:
                 if path.endswith(('.list', '.sources')):
-                    validate_apt_sources(self.enter(info, ['cat', path]).decode())
+                    validate_apt_sources(self.enter(info, ['cat', path],
+                                                    cancelled=cancelled).decode())
         elif info['kind'] != 'deb':
-            repos = self.enter(info,['dnf','repolist','--enabled']).decode()
-            ids = [line.split()[0] for line in repos.splitlines() if line.strip() and not line.lower().startswith(('repo id','updating','repositories'))]
+            repos = self.enter(info,['dnf','repolist','--enabled'],
+                               cancelled=cancelled).decode()
+            # Match the split header in full: "repo" alone can be a real ID.
+            header_markers = {'repoid', 'updating', 'repositories'}
+            ids = []
+            for line in repos.splitlines():
+                line = line.strip()
+                if not line or line.lower().split() == ['repo', 'id', 'repo', 'name']:
+                    continue
+                first = line.split()[0]
+                if re.sub(r'[^a-z0-9]', '', first.lower()) in header_markers:
+                    continue
+                ids.append(first)
             if any(repo not in ('fedora','updates','fedora-cisco-openh264') for repo in ids):
                 raise RuntimeError('Container contains unrecognized repositories. Review enabled repositories before continuing.\n'+repos)
 

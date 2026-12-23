@@ -884,11 +884,16 @@ def repair_launcher(app):
 
 
 def container_health_report(app):
-    """Health report for a container-backed app (deb/rpm), or None otherwise."""
+    """Health report for a container-backed app (deb/rpm), or None otherwise.
+
+    Opens the registry read-only (repair_interrupted=False): a health check must
+    never rewrite interrupted statuses. Raises ContainerBusyError when another
+    container operation holds the lock.
+    """
     if app['format'] not in ('deb', 'rpm'):
         return None
     from container_backend import Engine
-    engine = Engine()
+    engine = Engine(repair_interrupted=False)
     try:
         return engine.container_health(app['key'])
     finally:
@@ -975,6 +980,26 @@ class InventoryLoader(QThread):
         try:
             self.done.emit(load_inventory_cached())
         except Exception as error:  # pragma: no cover - defensive UI guard
+            self.failed.emit(str(error))
+
+
+class AppUpdateWorker(QThread):
+    """Run a backend app update off the GUI thread.
+
+    ``flatpak update`` can block for minutes (up to the 600 s backend timeout);
+    running it inline froze the whole window. This keeps the GUI responsive.
+    """
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, app, parent=None):
+        super().__init__(parent)
+        self._app = app
+
+    def run(self):
+        try:
+            self.done.emit(update_app(self._app))
+        except Exception as error:
             self.failed.emit(str(error))
 
 
@@ -1742,6 +1767,10 @@ def terminate_update_tree(process):
 class ManagerWindow(QMainWindow):
     """Main window of the Installed Applications Manager."""
 
+    # Emitted when a detected failed update clears the pending update tag, so
+    # any embedded view (e.g. the QML bridge) can reset its update banner.
+    updateTagChanged = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle('AppInstall — My Applications')
@@ -1753,6 +1782,7 @@ class ManagerWindow(QMainWindow):
         self.cards = {}
         self.favorites = set(settings.read().get('favorites', []))
         self.loader = None
+        self._update_worker = None
         self.setAcceptDrops(True)
         self.batch_dialog = None
         self._inventory_revision = inventory_signature()
@@ -1899,12 +1929,11 @@ class ManagerWindow(QMainWindow):
         self.status.setStyleSheet('color: palette(text); font-size: 12px;')
         root.addWidget(self.status)
 
-        # Empty state (hidden by default).
-        self.empty = QLabel('No AppInstall-managed applications found. Install a file to begin.')
-        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setStyleSheet('color: palette(text); font-size: 14px;')
-        self.empty.hide()
-        root.addWidget(self.empty)
+        # GUI-F19: the empty state is the single widget already added to
+        # content_stack above (index 1). A second, shadowing duplicate used to
+        # be created and added to root here, so self.empty pointed at a dead
+        # widget and hide() targeted the wrong one. The stacked index alone
+        # decides list-vs-empty visibility.
 
     def _apply_style(self):
         self.setStyleSheet(ui_style.primary_button_stylesheet(self) + ui_style.ghost_button_stylesheet(self))
@@ -1924,7 +1953,9 @@ class ManagerWindow(QMainWindow):
         self.status.setText('Loading applications…')
         self.list.clear()
         self.cards.clear()
-        self.empty.hide()
+        # GUI-F19: show the list page while reloading; the stacked index (not a
+        # hide() on the shared empty widget) controls list-vs-empty visibility.
+        self.content_stack.setCurrentIndex(0)
         self.loader = InventoryLoader(self)
         self.loader.done.connect(self._loaded)
         self.loader.failed.connect(self._load_failed)
@@ -2128,12 +2159,28 @@ class ManagerWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
             return
-        try:
-            message = update_app(app)
-            QMessageBox.information(self, 'AppInstall', message)
-            self.refresh()
-        except Exception as error:
-            QMessageBox.warning(self, 'AppInstall', 'Update failed: '+str(error))
+        worker = getattr(self, '_update_worker', None)
+        if worker is not None and worker.isRunning():
+            QMessageBox.information(
+                self, 'AppInstall', 'An application update is already running.')
+            return
+        worker = AppUpdateWorker(app, self)
+        self._update_worker = worker
+        worker.done.connect(self._app_update_finished)
+        worker.failed.connect(self._app_update_failed)
+        self.setUpdatesEnabled(False)
+        worker.start()
+
+    def _app_update_finished(self, message):
+        self._update_worker = None
+        self.setUpdatesEnabled(True)
+        QMessageBox.information(self, 'AppInstall', message)
+        self.refresh()
+
+    def _app_update_failed(self, error):
+        self._update_worker = None
+        self.setUpdatesEnabled(True)
+        QMessageBox.warning(self, 'AppInstall', 'Update failed: '+str(error))
 
     def _uninstall_app(self, app):
         if not can_uninstall(app):
@@ -2280,6 +2327,7 @@ class ManagerWindow(QMainWindow):
             except OSError:
                 pass
             import re
+            from update_engine import classify_update_failure
             match = re.search(r'^APPINSTALL_UPDATE=(v[0-9]+\.[0-9]+\.[0-9]+)$', output, re.M)
             if ok and match:
                 self.update_tag = match[1]
@@ -2290,7 +2338,7 @@ class ManagerWindow(QMainWindow):
             elif ok:
                 self.update_status.setText('AppInstall is up to date')
             else:
-                category, title, action = update_engine.classify_update_failure(output)
+                category, title, action = classify_update_failure(output)
                 self.update_status.setText('Update check failed: ' + category)
                 if self.update_manual:
                     self._show_update_details(
@@ -2316,12 +2364,14 @@ class ManagerWindow(QMainWindow):
         """Best-effort desktop notification; headless-safe."""
         if not settings.read().get('notifications', False):
             return
+        # GUI-F11: run notify-send asynchronously via QProcess so a wedged
+        # notification daemon cannot freeze the GUI; QProcess reaps the child.
         try:
-            subprocess.run(
-                ['notify-send', 'AppInstall',
-                 f'Version {tag} is available'],
-                capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
+            process = QProcess(self)
+            process.finished.connect(process.deleteLater)
+            process.start('notify-send',
+                          ['AppInstall', f'Version {tag} is available'])
+        except (OSError, RuntimeError):
             pass
 
     def _show_update_details(self, title, text):
@@ -2341,6 +2391,12 @@ class ManagerWindow(QMainWindow):
             if not loader.wait(3000):
                 event.ignore()
                 return
+        worker = getattr(self, '_update_worker', None)
+        if worker is not None and worker.isRunning():
+            # flatpak update cannot be interrupted safely; refuse to close while
+            # it runs so the worker thread is never orphaned.
+            event.ignore()
+            return
         if self.batch_dialog is not None and self.batch_dialog.process is not None:
             self.batch_dialog.reject()
             event.ignore()

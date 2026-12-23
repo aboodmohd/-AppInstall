@@ -75,6 +75,16 @@ def write(values):
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
+    # E-F17: fsync the directory so the rename itself is durable across a
+    # power loss, not just the file contents.
+    try:
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        pass
     return clean
 
 

@@ -598,7 +598,7 @@ SUPPORTED_IDS="arch cachyos fedora"
 # Optional backends offered after core installation (pacman package names).
 OPTIONAL_PKGS=(flatpak podman distrobox squashfs-tools fuse2 kdialog zenity libnotify)
 
-INSTALLER_VERSION="2.0.1"
+INSTALLER_VERSION="2.0.2"
 
 # ---------------------------------------------------------------------------
 # Flags / state. Defaults respect pre-existing environment values so the test
@@ -615,11 +615,21 @@ ALLOW_ARCH_LIKE="${ALLOW_ARCH_LIKE:-0}"
 REMOVE_SOURCE_INSTALL="${REMOVE_SOURCE_INSTALL:-0}"
 UNINSTALL="${UNINSTALL:-0}"
 RECOVER_TRUST="${RECOVER_TRUST:-0}"
+REANCHOR_TRUST="${REANCHOR_TRUST:-0}"
 
 # Test hooks (only used by tests/test_install_sh.py and CI; undocumented on
 # purpose so they don't become false compatibility claims in real usage).
-TEST_OS_RELEASE="${APPINSTALL_TEST_OS_RELEASE:-}"
-TEST_RELEASES_JSON="${APPINSTALL_TEST_RELEASES_JSON:-}"
+# U-F6: the hooks stay inert unless APPINSTALL_TEST_HOOKS=1 is also set, so a
+# stray APPINSTALL_TEST_RELEASES_JSON / APPINSTALL_TEST_OS_RELEASE in a
+# production environment cannot redirect release resolution to a local source.
+TEST_HOOKS_ENABLED="${APPINSTALL_TEST_HOOKS:-0}"
+if [[ "$TEST_HOOKS_ENABLED" == 1 ]]; then
+  TEST_OS_RELEASE="${APPINSTALL_TEST_OS_RELEASE:-}"
+  TEST_RELEASES_JSON="${APPINSTALL_TEST_RELEASES_JSON:-}"
+else
+  TEST_OS_RELEASE=""
+  TEST_RELEASES_JSON=""
+fi
 
 STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/appinstall/installer"
 LOG_FILE=""
@@ -863,15 +873,12 @@ api_get() { # path -> stdout
   printf '%s\n' "$out"
 }
 
-# resolve_release -> "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url|next_signature_url"
-resolve_release() {
-  local json
+# Parse a GitHub release JSON document (read from stdin) into the
+# "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url|next_signature_url"
+# contract. argv: <releases-json-path> <family> [expected-tag].
+parse_release_assets() {
   local family="${1:-arch}"
-  if [[ $DESKTOP_CHECK -eq 1 || -n "$DESKTOP_UPDATE" ]]; then
-    json="$(api_get "/repos/${REPO_SLUG}/releases/latest")" || return 4
-  else
-    json="$(api_get "/repos/${REPO_SLUG}/releases/latest")" || return 4
-  fi
+  local expected_tag="${2:-}"
   python3 -c '
 import json, re, sys
 from urllib.parse import urlparse
@@ -882,6 +889,8 @@ try:
         raise ValueError("not a stable release")
     if not re.fullmatch(r"v[0-9][A-Za-z0-9.+_-]*", tag):
         raise ValueError("invalid tag")
+    if len(sys.argv) > 3 and sys.argv[3] and tag != sys.argv[3]:
+        raise ValueError("release tag does not match the requested tag")
     package_pattern = {
         "arch": r"abood-appinstall-[0-9][A-Za-z0-9.+_-]*-any\.pkg\.tar\.zst",
         "debian": r"abood-appinstall_[0-9][A-Za-z0-9.+~-]*_all\.deb",
@@ -913,7 +922,24 @@ try:
     print("|".join((tag, pkg[1], sums[1], pkg[0], manifest_asset[1], signature[1], next_signature)))
 except (ValueError, KeyError, TypeError):
     sys.exit(4)
-' "$TEST_RELEASES_JSON" "$family" <<<"$json" || return 4
+' "$TEST_RELEASES_JSON" "$family" "$expected_tag"
+}
+
+# resolve_release -> latest stable release.
+# Contract: "tag|pkg_url|sums_url|pkg_name|manifest_url|signature_url|next_signature_url"
+resolve_release() {
+  local family="${1:-arch}" json
+  json="$(api_get "/repos/${REPO_SLUG}/releases/latest")" || return 4
+  parse_release_assets "$family" "" <<<"$json"
+}
+
+# resolve_release_for_tag family tag -> the official published stable release for
+# one exact tag (used by --reanchor-trust to re-verify the installed version).
+resolve_release_for_tag() {
+  local family="${1:-arch}" tag="${2:-}" json
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 2
+  json="$(api_get "/repos/${REPO_SLUG}/releases/tags/${tag}")" || return 4
+  parse_release_assets "$family" "$tag" <<<"$json"
 }
 
 # ---------------------------------------------------------------------------
@@ -1340,6 +1366,7 @@ pkg_installed_state_hint() { # installed_version target_version -> words for dry
   case "$(version_relation "$1" "$2" "${3:-arch}")" in
     eq) printf 'skip (already this version)\n' ;;
     gt) printf 'skip (installed %s is newer)\n' "$1" ;;
+    unk) printf 'refuse (cannot compare %s with %s)\n' "$1" "$2" ;;
     *)  printf "upgrade %s -> %s\n" "$1" "$2" ;;
   esac
 }
@@ -1426,6 +1453,83 @@ recover_native_update() { # pending-directory family installed-version-release
   }
   cleanup
   TMP_DIR=""
+}
+
+# Re-anchor the native trust floor to the installed version's official signed
+# release. This re-verifies the signed manifest, checksums and installed payload
+# for the installed version's tag and advances the floor. It installs nothing,
+# stages no evidence and never changes the package. Used to escape a
+# trust-floor/installed-version mismatch without a reinstall (U-F1).
+reanchor_native_trust() { # family installed-version-release
+  local family="${1:-arch}" installed="${2:-}"
+  [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]] ||
+    die 2 "No installed native AppInstall package to re-anchor."
+  local tag="v${installed%-*}"
+  local release pkg_url sums_url pkg_name manifest_url signature_url next_signature_url resolved_tag
+  release="$(resolve_release_for_tag "$family" "$tag")" ||
+    die 4 "The official ${tag} release could not be fetched; nothing was changed."
+  IFS='|' read -r resolved_tag pkg_url sums_url pkg_name manifest_url signature_url next_signature_url <<<"$release"
+  [[ "$resolved_tag" == "$tag" ]] || die 4 "The fetched release tag does not match ${tag}; nothing was changed."
+  local pkg_ver
+  pkg_ver="$(package_version_from_asset "$pkg_name")"
+  [[ "$pkg_ver" == "$installed" ]] ||
+    die 4 "The official ${tag} package does not describe the installed version; nothing was changed."
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    printf '[dry-run] would download:  %s\n' "$manifest_url"
+    printf '[dry-run] would download:  %s\n' "$signature_url"
+    printf '[dry-run] would download:  %s\n' "$sums_url"
+    printf '[dry-run] would download:  %s\n' "$pkg_url"
+    printf '[dry-run] then: verify signature, checksums and installed payload; advance the trust floor to %s without installing.\n' "$tag"
+    printf '[dry-run] done — no changes were made.\n'
+    return 0
+  fi
+
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/appinstall-install-XXXXXX")"
+  info "Downloading the official signed release for ${tag}…"
+  download_to "$manifest_url" "${TMP_DIR}/appinstall-release.json" ||
+    { rm -rf -- "$TMP_DIR"; TMP_DIR=""; die 4 "Signed release manifest download failed; nothing was changed."; }
+  download_to "$signature_url" "${TMP_DIR}/appinstall-release.json.asc" ||
+    { rm -rf -- "$TMP_DIR"; TMP_DIR=""; die 4 "Release signature download failed; nothing was changed."; }
+  download_to "$sums_url" "${TMP_DIR}/SHA256SUMS" ||
+    { rm -rf -- "$TMP_DIR"; TMP_DIR=""; die 4 "Checksum manifest download failed; nothing was changed."; }
+  local next_signature_file=""
+  if [[ -n "$next_signature_url" ]]; then
+    download_to "$next_signature_url" "${TMP_DIR}/appinstall-release.json.next.asc" ||
+      { rm -rf -- "$TMP_DIR"; TMP_DIR=""; die 4 "Rotation signature download failed; nothing was changed."; }
+    next_signature_file="${TMP_DIR}/appinstall-release.json.next.asc"
+  fi
+  info "Verifying the signed release manifest for ${tag}…"
+  if ! verify_signed_release "$TMP_DIR" "$pkg_name" "$tag" "$family" "" "$next_signature_file"; then
+    bad "Release signature verification FAILED. Nothing was changed."
+    rm -rf -- "$TMP_DIR"; TMP_DIR=""
+    return 3
+  fi
+  info "Downloading package to the private temp directory…"
+  download_to "$pkg_url" "${TMP_DIR}/${pkg_name}" ||
+    { rm -rf -- "$TMP_DIR"; TMP_DIR=""; die 4 "Package download failed; nothing was changed."; }
+  if ! verify_checksums "$TMP_DIR" "$pkg_name"; then
+    bad "Checksum verification FAILED. Nothing was changed."
+    rm -rf -- "$TMP_DIR"; TMP_DIR=""
+    return 3
+  fi
+  verify_native_payload "${TMP_DIR}/${pkg_name}" "$family" || {
+    bad "Installed native payload does not match the signed release. Nothing was changed."
+    rm -rf -- "$TMP_DIR"; TMP_DIR=""
+    return 3
+  }
+  [[ "$(installed_version "$family")" == "$installed" ]] || {
+    bad "The installed native version changed during re-anchoring; nothing was changed."
+    rm -rf -- "$TMP_DIR"; TMP_DIR=""
+    return 5
+  }
+  if ! advance_signed_release "$TMP_DIR"; then
+    bad "The trust-state floor could not be recorded. Nothing was installed."
+    rm -rf -- "$TMP_DIR"; TMP_DIR=""
+    return 6
+  fi
+  rm -rf -- "$TMP_DIR"; TMP_DIR=""
+  info "Trust state re-anchored for installed ${tag}. Nothing was installed or changed."
 }
 
 install_package_file() { # verified pkg path
@@ -1538,6 +1642,7 @@ Flags:
   --allow-arch-like        enable other arch-like distros outside the tested list (use at your own risk)
   --uninstall              remove AppInstall; offers restoring previous associations
   --recover-trust          reconcile a locally interrupted signed update
+  --reanchor-trust         re-verify the installed version's official signed release and re-anchor the trust floor (installs nothing)
   --dry-run                show the plan; change nothing
   --help                   show this help
   --version                print installer version
@@ -1568,6 +1673,7 @@ parse_flags() {
       --allow-arch-like) ALLOW_ARCH_LIKE=1 ;;
       --uninstall) UNINSTALL=1 ;;
       --recover-trust) RECOVER_TRUST=1 ;;
+      --reanchor-trust) REANCHOR_TRUST=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --help|-h) usage; exit 0 ;;
       --version) printf 'appinstall-installer %s\n' "$INSTALLER_VERSION"; exit 0 ;;
@@ -1741,6 +1847,14 @@ main() {
     info "No native trust recovery is pending."
     return 0
   fi
+  # Re-anchoring runs before the native-status gate: it is the escape hatch for
+  # a trust-floor/installed-version mismatch that gate would otherwise reject.
+  if [[ $REANCHOR_TRUST -eq 1 ]]; then
+    [[ -z "$installed_rel" ]] &&
+      die 2 "No installed native AppInstall package to re-anchor. Install AppInstall first."
+    reanchor_native_trust "$family" "$installed_rel"
+    return 0
+  fi
   if ! _trust_python native-status "" "" "" "" "$installed_rel"; then
     native_recovery_required "Installed native version and trust floor differ without recovery evidence."
   fi
@@ -1794,13 +1908,19 @@ main() {
         info "Installed AppInstall ${installed_rel} appears newer than stable ${pkg_ver}. Not downgrading."
         already_current=1
         ;;
-      lt|unk)
+      lt)
         if ask "Upgrade the installed AppInstall (${installed_rel} → ${pkg_ver})? Close any running AppInstall window first." y; then
           info "Upgrading: ${installed_rel} → ${pkg_ver}."
         else
           info "Keeping existing version ${installed_rel}; nothing was changed."
           return 0
         fi
+        ;;
+      unk)
+        # U-F7: an unknown relation means the version-comparison tool is
+        # unavailable or the versions are malformed. Refuse to guess an
+        # upgrade direction rather than risk a downgrade or a mis-decision.
+        die 5 "Cannot compare installed AppInstall ${installed_rel} with stable ${pkg_ver} (version-comparison tool unavailable or versions malformed). Refusing to guess; nothing was changed. Install the distribution's vercmp/dpkg/rpm comparison tooling, or use the portable archive (install-user.sh)."
         ;;
     esac
   else
