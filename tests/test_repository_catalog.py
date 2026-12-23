@@ -1,11 +1,42 @@
 """Native DEB/RPM discovery: mocked package tools, no containers or network."""
+import os
+import shlex
+import signal
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import container_backend
 import repository_catalog as catalog
+
+
+def _wait_for_pids(path, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            lines = Path(path).read_text().split()
+            if len(lines) >= 2:
+                return [int(line) for line in lines[:2]]
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.01)
+    raise AssertionError("child pids were not written")
+
+
+def _process_is_dead(pid, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        if state == "Z":
+            return True
+        time.sleep(0.01)
+    return False
 
 
 class RepositoryCatalogTests(unittest.TestCase):
@@ -190,6 +221,159 @@ class RepositoryCatalogTests(unittest.TestCase):
                                               ["sudo", "apt-get", "update"])
         engine.close.assert_called_once()
 
+
+
+
+class RepositoryCancellationTests(unittest.TestCase):
+    """GUI-F15/catalog-shutdown: in-flight repository queries abort promptly
+    and kill their whole process group, including descendants that keep the
+    output pipes open after the session leader exits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.pids = self.root / "pids.txt"
+        self.env = patch.dict(container_backend.ENV, {
+            "PATH": str(self.bin) + os.pathsep + container_backend.ENV["PATH"]})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.ready = patch.object(catalog, "ready", return_value=True)
+        self.ready.start()
+        self.addCleanup(self.ready.stop)
+        self.addCleanup(self._kill_leftovers)
+
+    def _kill_leftovers(self):
+        try:
+            pids = [int(part) for part in self.pids.read_text().split()]
+        except (OSError, ValueError):
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def fake_distrobox(self, leader_exits=False):
+        if leader_exits:
+            body = (
+                "#!/bin/sh\n"
+                "sleep 60 &\n"
+                "echo \"$$ $!\" > " + shlex.quote(str(self.pids)) + "\n"
+                "exit 0\n"
+            )
+        else:
+            body = (
+                "#!/bin/sh\n"
+                "sleep 60 &\n"
+                "child=$!\n"
+                "echo \"$$ $child\" > " + shlex.quote(str(self.pids)) + "\n"
+                "wait \"$child\"\n"
+            )
+        script = self.bin / "distrobox"
+        script.write_text(body)
+        script.chmod(0o755)
+
+    def _cancel_once_children_started(self, cancelled):
+        def trigger():
+            _wait_for_pids(self.pids)
+            cancelled.set()
+        thread = threading.Thread(target=trigger, daemon=True)
+        thread.start()
+        return thread
+
+    def test_cancellation_kills_in_flight_query_and_descendants(self):
+        self.fake_distrobox()
+        cancelled = threading.Event()
+        trigger = self._cancel_once_children_started(cancelled)
+        start = time.monotonic()
+        with self.assertRaises(catalog.RepositoryQueryCancelled):
+            catalog._run("deb", ["apt-cache", "search", "gimp"], timeout=30,
+                         cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - start
+        trigger.join(2)
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        self.assertEqual(len(pids), 2)
+        for pid in pids:
+            self.assertTrue(_process_is_dead(pid),
+                            f"descendant pid {pid} survived cancellation")
+
+    def test_cancellation_kills_descendant_after_leader_exits(self):
+        self.fake_distrobox(leader_exits=True)
+        cancelled = threading.Event()
+        trigger = self._cancel_once_children_started(cancelled)
+        start = time.monotonic()
+        with self.assertRaises(catalog.RepositoryQueryCancelled):
+            catalog._run("deb", ["apt-cache", "search", "gimp"], timeout=30,
+                         cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - start
+        trigger.join(2)
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        self.assertTrue(_process_is_dead(pids[1]),
+                        "background descendant holding the pipe survived")
+
+    def test_timeout_kills_query_group_and_reports_limit(self):
+        self.fake_distrobox()
+        start = time.monotonic()
+        with self.assertRaisesRegex(
+                RuntimeError, r"exceeded its 0\.5 second time limit"):
+            catalog._run("deb", ["apt-cache", "search", "gimp"], timeout=0.5)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        for pid in pids:
+            self.assertTrue(_process_is_dead(pid),
+                            f"descendant pid {pid} survived timeout")
+
+    def test_rpm_browse_cancellation_does_not_fall_back(self):
+        def cancelled():
+            return True
+
+        with patch.object(catalog, "_run",
+                          side_effect=catalog.RepositoryQueryCancelled(
+                              "Repository query cancelled.")) as run:
+            with self.assertRaises(catalog.RepositoryQueryCancelled):
+                catalog.browse("rpm", cancelled=cancelled)
+        run.assert_called_once()
+        self.assertIs(run.call_args.kwargs["cancelled"], cancelled)
+
+    def test_cancellation_predicate_is_forwarded_to_every_query(self):
+        def cancelled():
+            return False
+
+        with patch.object(catalog, "_run", return_value="") as run:
+            catalog.search("deb", "gimp", cancelled=cancelled)
+            catalog.search("rpm", "gimp", cancelled=cancelled)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertIs(call.kwargs["cancelled"], cancelled)
+
+        metadata = ("Package: gimp\nVersion: 3.0.4\nArchitecture: amd64\n"
+                    "Description: editor\n\n")
+        with patch.object(catalog, "_run", return_value=metadata) as run, \
+             patch.object(catalog.platform, "machine", return_value="x86_64"):
+            catalog.package_info("deb", "gimp", cancelled=cancelled)
+        self.assertIs(run.call_args.kwargs["cancelled"], cancelled)
+
+        with patch.object(catalog, "_run", return_value="") as run:
+            catalog.browse("deb", cancelled=cancelled)
+        self.assertIs(run.call_args.kwargs["cancelled"], cancelled)
+
+    def test_prepare_forwards_cancellation_to_engine_calls(self):
+        def cancelled():
+            return False
+
+        engine = Mock()
+        with patch.object(catalog.backend, "Engine", return_value=engine), \
+             patch.object(catalog, "ready", return_value=True):
+            catalog.prepare("deb", cancelled=cancelled)
+        self.assertIs(engine.ensure.call_args.kwargs["cancelled"], cancelled)
+        self.assertIs(engine.enter.call_args.kwargs["cancelled"], cancelled)
+        engine.close.assert_called_once()
 
 
 class RepositoryIconTests(unittest.TestCase):

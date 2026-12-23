@@ -708,11 +708,14 @@ class CatalogWorker(QtCore.QThread):
             if self.source in ("DEB", "RPM"):
                 kind = repository_catalog.kind_for(self.source)
                 if self.initializing:
-                    repository_catalog.prepare(kind)
+                    repository_catalog.prepare(
+                        kind, cancelled=self.isInterruptionRequested)
                 if not repository_catalog.ready(kind):
                     raise repository_catalog.CatalogNotReady("Repository not prepared.")
-                results = (repository_catalog.search(kind, self.query)
-                           if self.query else repository_catalog.browse(kind))
+                results = (repository_catalog.search(
+                               kind, self.query, cancelled=self.isInterruptionRequested)
+                           if self.query else repository_catalog.browse(
+                               kind, cancelled=self.isInterruptionRequested))
             elif self.source == "AppImage":
                 results = (flathub_catalog.appimage_search(self.query)
                            if self.query else flathub_catalog.appimage_browse())
@@ -764,6 +767,11 @@ class CatalogWorker(QtCore.QThread):
         except (flathub_catalog.CatalogError, ValueError) as error:
             self.failed.emit(self.query, str(error))
         except Exception as error:
+            if self.isInterruptionRequested():
+                # The DEB/RPM query was killed mid-flight by a shutdown or a
+                # superseding search (cancellation raises RuntimeError). That is
+                # an intentional stop, not a failure — stay quiet.
+                return
             self.failed.emit(self.query, 'Flathub search failed: ' + str(error))
 
 
@@ -1051,6 +1059,24 @@ def _reap_when_finished(worker):
     are never touched; the single-slot guards prevent replacing a running one.
     """
     worker.finished.connect(worker.deleteLater)
+
+
+# Shutdown grace for the catalog worker join. In-flight DEB/RPM repository
+# commands are killed by their process-group watchdog on interruption, so this
+# only needs to cover ordinary in-thread work.
+CATALOG_SHUTDOWN_WAIT_MS = 10000
+
+# Workers that missed the shutdown join are detached from their parent and
+# retained here until they finish, so QObject destruction cannot delete a
+# running QThread.
+_DETACHED_CATALOG_WORKERS = []
+
+
+def _forget_detached_worker(worker):
+    try:
+        _DETACHED_CATALOG_WORKERS.remove(worker)
+    except ValueError:
+        pass
 
 
 def _app_version():
@@ -2363,25 +2389,31 @@ class Bridge(QtCore.QObject):
     def shutdownCatalog(self):
         """Drain read-only catalog searches before QApplication tears down QThreads.
 
-        GUI-F15: the worker checks ``isInterruptionRequested`` between phases, so
-        the interrupt stops it starting new work, and this requests it then performs
-        a bounded cooperative join. The join is sized to absorb an ordinary
-        in-flight catalog request (each bounded by its own timeout) without making
-        exit hang.
-
-        Residual limit (pre-existing, not introduced by GUI-F15): a single
-        in-flight subprocess call cannot be aborted mid-request. The DEB/RPM
-        repository phases (``apt-get update`` / ``dnf makecache`` / ``repoquery``
-        inside distrobox) carry timeouts up to ~120 s, so quitting during exactly
-        one of those phases can outlast this 10 s join and teardown would still
-        face the destroy-a-running-thread risk. Closing that fully would need those
-        subprocesses made interruptible or a far longer exit wait — both out of
-        scope for this cycle.
+        The worker checks ``isInterruptionRequested`` between phases, so an
+        interrupt stops it from starting new work. DEB/RPM repository access
+        forwards that predicate into the container subprocess layer, whose
+        watchdog kills the child's whole process group when interrupted; an
+        in-flight apt/dnf/repoquery therefore aborts in tens of milliseconds
+        instead of holding the join until the command's own timeout. This
+        performs a bounded cooperative join sized to absorb ordinary in-flight
+        work without making exit hang. If a worker still does not finish (for
+        example an uninterruptible network read bounded by its own timeout), it
+        is detached from this widget and retained until it finishes, so QObject
+        destruction can never destroy a running QThread.
         """
-        if self._catalog_worker is not None and self._catalog_worker.isRunning():
+        worker = self._catalog_worker
+        if worker is not None and worker.isRunning():
             self._catalog_pending = None
-            self._catalog_worker.requestInterruption()
-            self._catalog_worker.wait(10000)
+            worker.requestInterruption()
+            if not worker.wait(CATALOG_SHUTDOWN_WAIT_MS):
+                worker.setParent(None)
+                _DETACHED_CATALOG_WORKERS.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: _forget_detached_worker(w))
+                if worker.isFinished():
+                    # Finished between the timed-out wait and connecting the
+                    # signal: drop the reference now so it cannot leak.
+                    _forget_detached_worker(worker)
 
     # ── theme ────────────────────────────────────────────────────────────
 

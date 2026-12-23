@@ -5,11 +5,13 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -594,3 +596,142 @@ class ContainerTests(unittest.TestCase):
                      if call.args[1] and call.args[1][0] == 'sudo']
         self.assertTrue(any('--simulate' in args and args[-1] == info['file']
                             for args in apt_calls))
+
+
+def _wait_for_pids(path, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            parts = Path(path).read_text().split()
+            if len(parts) >= 2:
+                return [int(part) for part in parts[:2]]
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.01)
+    raise AssertionError('child pids were not written')
+
+
+def _process_is_dead(pid, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        if state == 'Z':
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class ContainerCancellationTests(unittest.TestCase):
+    """Catalog-shutdown fix: a cancellable container command aborts in tens of
+    milliseconds and kills its whole process group, including background
+    descendants that keep the output pipe open after the leader exits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pids = self.root / 'pids.txt'
+        self.addCleanup(self._kill_leftovers)
+
+    def _kill_leftovers(self):
+        try:
+            pids = [int(part) for part in self.pids.read_text().split()]
+        except (OSError, ValueError):
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def _script(self, name, body):
+        path = self.root / name
+        path.write_text('#!/bin/sh\n' + body)
+        path.chmod(0o755)
+        return path
+
+    def _blocking_script(self, leader_exits=False):
+        if leader_exits:
+            return self._script('block-leader-exit', (
+                'sleep 60 &\n'
+                'echo "$$ $!" > ' + repr(str(self.pids)) + '\n'
+                'exit 0\n'))
+        return self._script('block', (
+            'sleep 60 &\n'
+            'child=$!\n'
+            'echo "$$ $child" > ' + repr(str(self.pids)) + '\n'
+            'wait "$child"\n'))
+
+    def _cancel_once_started(self, cancelled):
+        def trigger():
+            _wait_for_pids(self.pids)
+            cancelled.set()
+        thread = threading.Thread(target=trigger, daemon=True)
+        thread.start()
+        return thread
+
+    def test_cancellable_command_kills_child_and_descendants(self):
+        script = self._blocking_script()
+        cancelled = threading.Event()
+        trigger = self._cancel_once_started(cancelled)
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, r'^Container command cancelled\.$'):
+            c.command([str(script)], timeout=30, cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - start
+        trigger.join(2)
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        self.assertEqual(len(pids), 2)
+        for pid in pids:
+            self.assertTrue(_process_is_dead(pid),
+                            f'descendant pid {pid} survived cancellation')
+
+    def test_cancellable_command_kills_descendant_after_leader_exits(self):
+        script = self._blocking_script(leader_exits=True)
+        cancelled = threading.Event()
+        trigger = self._cancel_once_started(cancelled)
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, r'^Container command cancelled\.$'):
+            c.command([str(script)], timeout=30, cancelled=cancelled.is_set)
+        elapsed = time.monotonic() - start
+        trigger.join(2)
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        self.assertTrue(_process_is_dead(pids[1]),
+                        'background descendant holding the pipe survived')
+
+    def test_cancellable_command_timeout_raises_timeout_expired(self):
+        script = self._blocking_script()
+        start = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            c.command([str(script)], timeout=0.5, cancelled=lambda: False)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 5)
+        pids = _wait_for_pids(self.pids)
+        for pid in pids:
+            self.assertTrue(_process_is_dead(pid),
+                            f'descendant pid {pid} survived timeout')
+
+    def test_cancellable_command_returns_output_and_preserves_failure(self):
+        ok = self._script('ok', 'echo hello\n')
+        self.assertEqual(c.command([str(ok)], cancelled=lambda: False), b'hello\n')
+        bad = self._script('bad', 'echo denied >&2\nexit 3\n')
+        with self.assertRaises(RuntimeError) as caught:
+            c.command([str(bad)], cancelled=lambda: False)
+        self.assertIn('denied', str(caught.exception))
+
+    def test_engine_enter_forwards_cancellation_predicate(self):
+        def cancelled():
+            return False
+
+        with patch.object(c, 'command', return_value=b'') as run:
+            c.Engine.enter(object(), {'container': 'debian-apps'}, ['true'],
+                           cancelled=cancelled)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ['distrobox', 'enter', '--name', 'debian-apps',
+                          '--no-tty', '--', 'true'])
+        self.assertIs(run.call_args.kwargs['cancelled'], cancelled)

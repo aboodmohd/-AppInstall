@@ -1111,6 +1111,146 @@ class CatalogModelTests(QmlManagerBase):
         self.assertFalse(worker.isRunning())
         self.assertLess(elapsed, 5)
 
+    def test_worker_suppresses_failure_when_interrupted_after_exception(self):
+        # A cancellation that surfaces as an exception after interruption was
+        # requested is an intentional stop, not a failed catalog query.
+        worker = manager_qml.CatalogWorker('gimp', 'DEB')
+        failed, setup = [], []
+        worker.failed.connect(lambda query, message: failed.append((query, message)))
+        worker.setup_required.connect(setup.append)
+        with patch.object(worker, 'isInterruptionRequested',
+                          side_effect=[False, True]), \
+             patch.object(manager_qml.repository_catalog, 'ready',
+                          return_value=True), \
+             patch.object(manager_qml.repository_catalog, 'search',
+                          side_effect=RuntimeError('Repository query cancelled.')):
+            worker.run()
+        self.assertEqual(failed, [])
+        self.assertEqual(setup, [])
+
+    def test_shutdown_aborts_in_flight_repository_query(self):
+        # shutdownCatalog interrupts a real DEB/RPM repository query running
+        # inside the worker; the subprocess watchdog kills the whole process
+        # group so the join finishes promptly and no descendant survives.
+        import shlex
+        import signal
+        import threading
+        root = self.root / 'repo-cancel'
+        bin_dir = root / 'bin'
+        bin_dir.mkdir(parents=True)
+        pids_file = root / 'pids.txt'
+        script = bin_dir / 'distrobox'
+        script.write_text(
+            '#!/bin/sh\n'
+            'sleep 60 &\n'
+            'child=$!\n'
+            f'echo "$$ $child" > {shlex.quote(str(pids_file))}\n'
+            'wait "$child"\n')
+        script.chmod(0o755)
+
+        def pid_values():
+            try:
+                return [int(part) for part in pids_file.read_text().split()]
+            except (OSError, ValueError):
+                return []
+
+        def process_alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+
+        try:
+            import container_backend
+            with patch.dict(container_backend.ENV, {
+                    'PATH': str(bin_dir) + os.pathsep
+                            + container_backend.ENV['PATH']}), \
+                 patch.object(manager_qml.repository_catalog, 'ready',
+                              return_value=True), \
+                 patch.object(manager_qml.catalog_artwork, 'cache_results',
+                              return_value={}):
+                self.bridge.searchCatalog('gimp', 'DEB')
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and len(pid_values()) < 2:
+                    time.sleep(0.02)
+                pids = pid_values()
+                self.assertEqual(len(pids), 2)
+                worker = self.bridge._catalog_worker
+                self.assertIsNotNone(worker)
+                start = time.monotonic()
+                self.bridge.shutdownCatalog()
+                elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 5)
+            self.assertFalse(worker.isRunning())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and any(process_alive(p) for p in pids):
+                time.sleep(0.02)
+            for pid in pids:
+                self.assertFalse(process_alive(pid),
+                                 f'descendant pid {pid} survived shutdown')
+        finally:
+            for pid in pid_values():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_shutdown_detaches_worker_that_misses_join_then_releases_it(self):
+        # A worker still busy when the shutdown wait expires is detached from
+        # the widget and retained until finished, so QObject teardown cannot
+        # destroy a running QThread.
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+
+        def search(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return self.sample()
+
+        try:
+            with patch.object(manager_qml.flathub_catalog, 'search', side_effect=search), \
+                 patch.object(manager_qml, 'CATALOG_SHUTDOWN_WAIT_MS', 0):
+                self.bridge.searchCatalog('gimp')
+                self.assertTrue(entered.wait(5))
+                worker = self.bridge._catalog_worker
+                self.assertIsNotNone(worker)
+                self.bridge.shutdownCatalog()
+                self.assertTrue(worker.isRunning())
+                self.assertIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+                self.assertIsNone(worker.parent())
+                release.set()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and worker.isRunning():
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and \
+                        worker in manager_qml._DETACHED_CATALOG_WORKERS:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+            self.assertNotIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+        finally:
+            release.set()
+
+    def test_shutdown_detach_race_forgets_worker_already_finished(self):
+        # If the worker finishes between the timed-out wait and connecting
+        # `finished`, shutdownCatalog must not leave it in the detached list.
+        worker = MagicMock()
+        worker.isRunning.return_value = True
+        worker.wait.return_value = False
+        worker.isFinished.return_value = True
+        with patch.object(manager_qml, 'CATALOG_SHUTDOWN_WAIT_MS', 1), \
+             patch.object(self.bridge, '_catalog_worker', worker):
+            self.bridge.shutdownCatalog()
+        worker.requestInterruption.assert_called_once_with()
+        worker.wait.assert_called_once_with(1)
+        worker.setParent.assert_called_once_with(None)
+        worker.finished.connect.assert_called_once()
+        self.assertNotIn(worker, manager_qml._DETACHED_CATALOG_WORKERS)
+
     def test_install_from_flathub_uses_existing_confirmation_dialog(self):
         with patch.object(manager, 'UrlInstallDialog') as dialog, \
              patch.object(self.bridge, 'refresh') as refresh:
@@ -1184,6 +1324,13 @@ class CatalogModelTests(QmlManagerBase):
                 break
             time.sleep(0.01)
 
+    def assert_cancellable_call(self, mock_call, *args):
+        """A repository-catalog call carries the worker's interruption predicate."""
+        mock_call.assert_called_once()
+        self.assertEqual(mock_call.call_args.args, args)
+        self.assertEqual(set(mock_call.call_args.kwargs), {'cancelled'})
+        self.assertTrue(callable(mock_call.call_args.kwargs['cancelled']))
+
     def test_deb_and_rpm_show_real_repository_results(self):
         for source, kind in (('DEB', 'deb'), ('RPM', 'rpm')):
             with self.subTest(source=source), \
@@ -1195,7 +1342,7 @@ class CatalogModelTests(QmlManagerBase):
                               return_value=self.repository_rows(source)) as lookup:
                 self.bridge.searchCatalog('gimp', source)
                 self.wait_for_catalog()
-            lookup.assert_called_once_with(kind, 'gimp')
+            self.assert_cancellable_call(lookup, kind, 'gimp')
             self.assertFalse(self.bridge.catalogLoading)
             self.assertEqual(self.bridge.catalogModel.count, 1)
             self.assertEqual(self.bridge.catalogModel.data(
@@ -1217,7 +1364,7 @@ class CatalogModelTests(QmlManagerBase):
                               return_value={}):
                 self.bridge.searchCatalog('', source)
                 self.wait_for_catalog()
-            browse.assert_called_once_with(kind)
+            self.assert_cancellable_call(browse, kind)
             self.assertEqual(self.bridge.catalogModel.count, 24)
             self.assertTrue(self.bridge.catalogHasMore)
             self.bridge.loadMoreCatalog()
@@ -1237,7 +1384,7 @@ class CatalogModelTests(QmlManagerBase):
                           return_value={}):
             self.bridge.searchCatalog('gimp', source)
             self.wait_for_catalog()
-            typed.assert_called_once_with('deb', 'gimp')
+            self.assert_cancellable_call(typed, 'deb', 'gimp')
             self.bridge.searchCatalog('', source)
             self.wait_for_catalog()
         self.assertFalse(self.bridge.catalogLoading)
@@ -1308,7 +1455,7 @@ class CatalogModelTests(QmlManagerBase):
                           return_value=QtWidgets.QMessageBox.StandardButton.Yes):
             self.bridge.prepareCatalogSource('DEB')
             self.wait_for_catalog()
-        prepare.assert_called_once_with('deb')
+        self.assert_cancellable_call(prepare, 'deb')
         self.assertFalse(self.bridge.catalogSetupRequired)
 
     def test_repository_install_requires_catalog_membership_and_workflow(self):

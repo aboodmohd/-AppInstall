@@ -14,6 +14,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -142,8 +143,70 @@ def _terminate(process):
         pass
 
 
+_CANCEL_POLL = 0.05
+
+
+def _kill_tree(process):
+    """Kill the new-session child and all descendants that share its group."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _run_cancellable(args, kwargs, cancelled):
+    """Run a command to completion but kill it if ``cancelled()`` turns true or
+    the timeout elapses. Used for the background repository-index refresh so a
+    shutdown or superseding search is not blocked until the command's own
+    timeout (the catalog-shutdown fix). The child starts a new session so a
+    watchdog kill terminates its whole process group (distrobox/podman/apt/dnf
+    descendants cannot hold the output pipes open). ``communicate`` drains the
+    pipes, so a chatty child cannot deadlock. Only used when a caller supplies
+    ``cancelled``; every other ``command`` caller keeps the plain
+    ``subprocess.run`` path."""
+    kwargs = dict(kwargs)
+    timeout = kwargs.pop('timeout', 120)
+    process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               start_new_session=True, **kwargs)
+    stop = threading.Event()
+    outcome = []
+
+    def _watch():
+        deadline = time.monotonic() + timeout
+        while not stop.wait(_CANCEL_POLL):
+            if cancelled():
+                outcome.append('cancelled')
+                break
+            if time.monotonic() >= deadline:
+                outcome.append('timeout')
+                break
+        if outcome:
+            # Kill the whole group even when the session leader has already
+            # exited: a background descendant may still hold the output pipe
+            # open, and only a group kill releases it.
+            _kill_tree(process)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        content = process.communicate()[0] or b''
+    finally:
+        stop.set()
+    if outcome and outcome[0] == 'cancelled':
+        raise RuntimeError('Container command cancelled.')
+    if outcome and outcome[0] == 'timeout':
+        raise subprocess.TimeoutExpired(args, timeout)
+    return process.returncode, content
+
+
 def command(args, **kwargs):
     reporter = PROGRESS.get()
+    cancelled = kwargs.pop('cancelled', None)
     if reporter and 'input' not in kwargs:
         timeout = kwargs.pop('timeout', PROGRESS_TIMEOUT)
         process = subprocess.Popen(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
@@ -184,8 +247,11 @@ def command(args, **kwargs):
             watchdog.cancel()
     else:
         kwargs.setdefault('timeout', 120)
-        result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
-        status,content = result.returncode,result.stdout
+        if cancelled is not None:
+            status, content = _run_cancellable(args, kwargs, cancelled)
+        else:
+            result = subprocess.run(args, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kwargs)
+            status, content = result.returncode, result.stdout
     if status:
         raise RuntimeError(content.decode(errors='replace')[-12000:])
     return content
@@ -769,12 +835,16 @@ class Engine:
         from launch_monitor import atomic_json
         atomic_json(self.file, self.registry)
 
-    def enter(self, info, args):
-        return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args])
+    def enter(self, info, args, cancelled=None):
+        extra = {} if cancelled is None else {'cancelled': cancelled}
+        return command(['distrobox','enter','--name',info['container'],'--no-tty','--',*args],
+                       **extra)
 
-    def ensure(self, info):
+    def ensure(self, info, cancelled=None):
         require_backend_tools('podman', 'distrobox', 'bsdtar')
-        if command(['podman','info','--format','{{.Host.Security.Rootless}}']).strip() != b'true':
+        extra = {} if cancelled is None else {'cancelled': cancelled}
+        if command(['podman','info','--format','{{.Host.Security.Rootless}}'],
+                   **extra).strip() != b'true':
             raise RuntimeError('Podman must run rootless.')
         found = subprocess.run(['podman','container','exists',info['container']],env=ENV).returncode
         ownership = self.root/(info['container']+'.json')
@@ -787,17 +857,20 @@ class Engine:
             packages = self.root/'packages'; packages.mkdir(exist_ok=True)
             command(['distrobox','create','--yes','--no-entry','--name',info['container'],
                      '--image',info['image'],'--home',str(home),
-                     '--volume',str(packages)+':'+str(packages)+':ro'])
+                     '--volume',str(packages)+':'+str(packages)+':ro'], **extra)
             ownership.write_text(json.dumps(dict(image=info['image'])))
         # Initialize Distrobox without a host root prompt.
-        self.enter(info,['true'])
+        self.enter(info,['true'], cancelled=cancelled)
         if info['kind'] == 'deb' and info.get('install_method') == 'repository':
-            paths = self.enter(info, ['find', '/etc/apt', '-maxdepth', '2', '-type', 'f']).decode().splitlines()
+            paths = self.enter(info, ['find', '/etc/apt', '-maxdepth', '2', '-type', 'f'],
+                               cancelled=cancelled).decode().splitlines()
             for path in paths:
                 if path.endswith(('.list', '.sources')):
-                    validate_apt_sources(self.enter(info, ['cat', path]).decode())
+                    validate_apt_sources(self.enter(info, ['cat', path],
+                                                    cancelled=cancelled).decode())
         elif info['kind'] != 'deb':
-            repos = self.enter(info,['dnf','repolist','--enabled']).decode()
+            repos = self.enter(info,['dnf','repolist','--enabled'],
+                               cancelled=cancelled).decode()
             # E-F8: dnf4 prints a "repo id" header while dnf5 prints "Repo-id"
             # (and casing varies). Normalise the first token — drop case and
             # non-alphanumerics — so any header variant is skipped instead of
