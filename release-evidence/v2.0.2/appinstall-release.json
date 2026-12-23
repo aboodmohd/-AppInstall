@@ -1,0 +1,38 @@
+{
+  "artifacts": [
+    {
+      "family": "arch",
+      "name": "abood-appinstall-2.0.2-1-any.pkg.tar.zst",
+      "sha256": "582425a6dada80c146238bfd22709bb633f2b2890b03b509f1f0611a2f8070d5",
+      "size": 451770
+    },
+    {
+      "family": "debian",
+      "name": "abood-appinstall_2.0.2-1_all.deb",
+      "sha256": "376e9f82ceb83e5331f8b9c60e8bf698fb6b072d6f18d7b3fe8f1caaf0ee41a0",
+      "size": 363764
+    },
+    {
+      "family": "fedora",
+      "name": "abood-appinstall-2.0.2-1.noarch.rpm",
+      "sha256": "df4b4244bcd41e633e9143d3328b0e282b2bdcbe6deedaac5dff6ddf1e3d425d",
+      "size": 387007
+    },
+    {
+      "family": "portable",
+      "name": "appinstall-2.0.2-portable.tar.gz",
+      "sha256": "63359a612709cd649db293923ca549eb4bdd5dfc3e466c5729b1b1cdb7b9a506",
+      "size": 406129
+    }
+  ],
+  "channel": "stable",
+  "next_key": null,
+  "product": "abood-appinstall",
+  "published_at": "2026-12-23T17:18:26Z",
+  "release": "2.0.2",
+  "repository": "https://github.com/aboodmohd/-AppInstall",
+  "schema": 1,
+  "sequence": 103,
+  "source_commit": "f1cc4ad2aaf30ea4952cdd53931ae85f8aa39a0a",
+  "tag": "v2.0.2"
+}
