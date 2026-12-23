@@ -1,0 +1,73 @@
+name: Publication gate v2.0.2 (verification only)
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: Enter VERIFY_PUBLICATION_V2_0_2 after owner review
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+concurrency:
+  group: appinstall-v2.0.2-publication-gate
+  cancel-in-progress: false
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: f1cc4ad2aaf30ea4952cdd53931ae85f8aa39a0a
+      BUILD_RUN_ID: '51391623084'
+      EVIDENCE: release-evidence/v2.0.2
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify owner tag, main ancestry and exact production build
+        env:
+          APPROVAL: ${{ inputs.approval }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$APPROVAL" = VERIFY_PUBLICATION_V2_0_2
+          test "$GITHUB_REPOSITORY" = aboodmohd/-AppInstall
+          test "$GITHUB_REF" = refs/heads/main
+          git merge-base --is-ancestor "$TARGET_SHA" HEAD
+          test "$(git rev-parse v2.0.2^{commit})" = "$TARGET_SHA"
+          test "$(git tag -l v2.0.2 --format='%(taggername) %(taggeremail)')" = 'aboodmohd <123668866+aboodmohd@users.noreply.github.com>'
+          python3 tools/verify_owner_tag.py --tag v2.0.2 --repository .
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID" |
+            jq -e --arg sha "$TARGET_SHA" '
+              .head_sha == $sha and .head_branch == "main" and .event == "push" and
+              .path == ".github/workflows/release-candidate.yml" and
+              .status == "completed" and .conclusion == "success"'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: appinstall-v2.0.2-release-candidate
+          path: release
+          run-id: '51391623084'
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+      - name: Verify attestations, signed manifest, exact payload and sequence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/verify_attestation.py --source-digest "$TARGET_SHA" \
+            --artifact release/abood-appinstall-2.0.2-1-any.pkg.tar.zst \
+            --artifact release/abood-appinstall_2.0.2-1_all.deb \
+            --artifact release/abood-appinstall-2.0.2-1.noarch.rpm \
+            --artifact release/appinstall-2.0.2-portable.tar.gz
+          manifest="$EVIDENCE/appinstall-release.json"
+          echo "0d249ca744b2e9c078b09fb111495a3f7e93f6d01565ccf92088a127eb678ac5  $manifest" | sha256sum -c -
+          for f in "$manifest" "$manifest.asc"; do
+            test -s "$f" && test ! -L "$f" || exit 1
+            test "$(realpath "$f")" = "$GITHUB_WORKSPACE/$f"
+          done
+          python3 tools/verify_release_assets.py --directory release \
+            --manifest "$manifest" --signature "$manifest.asc" \
+            --tag v2.0.2 --source-commit "$TARGET_SHA"
+          jq -e '.sequence == 103 and .sequence > 102 and .next_key == null' "$manifest"
